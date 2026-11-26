@@ -1,0 +1,1368 @@
+use composition_core::{FitAlign, FitMode, Graph, MergeFormatSource, Node, NodeId, NodeOp, Pixel, PreparedGraph, RenderSettings};
+use composition_node_basic::BasicKernel;
+use composition_node_api::NodeKernel;
+use composition_node_api::{raster_output, Channel, ChannelContract, ChannelDescription, DirtyStamp, ExternalSink, ExternalSource, OutputDescription, Packet, Raster, RasterFormat, Region, RenderRequest, UpstreamRequests, ViewerSink, DIRTY_CHANNEL, RASTER_CHANNEL, RasterInfo};
+use composition_node_registry::NodeRegistry;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+
+const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_CACHE_ENTRIES: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    node: NodeId,
+    output: usize,
+    frame: i32,
+    region: Region,
+    canvas: (u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: usize,
+    pub bytes: usize,
+}
+
+struct PacketCache {
+    items: HashMap<CacheKey, Arc<Packet>>,
+    order: VecDeque<CacheKey>,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+    max_bytes: usize,
+    max_entries: usize,
+}
+
+impl PacketCache {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self { items: HashMap::new(), order: VecDeque::new(), bytes: 0, hits: 0, misses: 0, max_bytes, max_entries }
+    }
+
+    fn get(&mut self, key: &CacheKey) -> Option<Arc<Packet>> {
+        if let Some(value) = self.items.get(key).cloned() {
+            self.hits += 1;
+            self.order.retain(|stored| stored != key);
+            self.order.push_back(*key);
+            Some(value)
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    fn insert(&mut self, key: CacheKey, value: Arc<Packet>) {
+        let size = value.bytes_estimate();
+        if self.max_entries == 0 || size > self.max_bytes {
+            return;
+        }
+        if self.items.contains_key(&key) {
+            return;
+        }
+        while !self.order.is_empty() && (self.items.len() >= self.max_entries || self.bytes.saturating_add(size) > self.max_bytes) {
+            if let Some(old) = self.order.pop_front() {
+                if let Some(removed) = self.items.remove(&old) {
+                    self.bytes = self.bytes.saturating_sub(removed.bytes_estimate());
+                }
+            }
+        }
+        self.bytes = self.bytes.saturating_add(size);
+        self.order.push_back(key);
+        self.items.insert(key, value);
+    }
+
+    fn invalidate_node(&mut self, node: NodeId, output: Option<usize>, frame: Option<i32>, region: Option<Region>) {
+        self.items.retain(|key, _| key.node != node || output.is_some_and(|index| index != key.output) || frame.is_some_and(|index| index != key.frame) || region.is_some_and(|changed| !overlaps(changed, key.region)));
+        self.order.retain(|key| self.items.contains_key(key));
+        self.bytes = self.items.values().map(|value| value.bytes_estimate()).sum();
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+
+    fn stats(&self) -> CacheStats {
+        CacheStats { hits: self.hits, misses: self.misses, entries: self.items.len(), bytes: self.bytes }
+    }
+}
+
+/// A change to one named node output, propagated through connected inputs.
+/// `output=None` identifies a terminal endpoint such as Viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputDirty {
+    pub node: NodeId,
+    pub output: Option<usize>,
+    pub frame: Option<i32>,
+    pub region: Option<Region>,
+    pub revision: u64,
+    pub timestamp_unix_ns: u128,
+}
+
+pub struct DirtySubscription {
+    receiver: mpsc::Receiver<OutputDirty>,
+}
+
+impl DirtySubscription {
+    pub fn try_recv(&self) -> Result<OutputDirty, mpsc::TryRecvError> { self.receiver.try_recv() }
+    pub fn recv_timeout(&self, timeout: std::time::Duration) -> Result<OutputDirty, mpsc::RecvTimeoutError> { self.receiver.recv_timeout(timeout) }
+}
+
+#[derive(Default)]
+struct DirtyBus {
+    listeners: HashMap<(NodeId, Option<usize>), Vec<mpsc::Sender<OutputDirty>>>,
+}
+
+impl DirtyBus {
+    fn subscribe(&mut self, key: (NodeId, Option<usize>)) -> DirtySubscription {
+        let (sender, receiver) = mpsc::channel();
+        self.listeners.entry(key).or_default().push(sender);
+        DirtySubscription { receiver }
+    }
+
+    fn publish(&mut self, event: OutputDirty) {
+        let key = (event.node, event.output);
+        if let Some(listeners) = self.listeners.get_mut(&key) {
+            listeners.retain(|sender| sender.send(event).is_ok());
+        }
+    }
+}
+
+fn overlaps(left: Region, right: Region) -> bool {
+    left.x < right.x.saturating_add(right.width) && right.x < left.x.saturating_add(left.width) && left.y < right.y.saturating_add(right.height) && right.y < left.y.saturating_add(left.height)
+}
+
+struct WriterProgress {
+    frame: i32,
+    width: u32,
+    height: u32,
+    pixels: Vec<Pixel>,
+}
+
+impl WriterProgress {
+    fn new(frame: i32, width: u32, height: u32) -> Result<Self, String> {
+        let count = (width as usize).checked_mul(height as usize).ok_or("Writer preview exceeds the address space")?;
+        Ok(Self { frame, width, height, pixels: vec![Pixel::from_straight([0.0, 0.0, 0.0, 1.0]); count] })
+    }
+
+    fn update(&mut self, region: Region, raster: &composition_node_api::Raster) -> Result<(), String> {
+        let pixels = pixels_for_region(raster, region)?;
+        for row in 0..region.height as usize {
+            let dest = (region.y as usize + row) * self.width as usize + region.x as usize;
+            let start = row * region.width as usize;
+            self.pixels[dest..dest + region.width as usize].copy_from_slice(&pixels[start..start + region.width as usize]);
+        }
+        Ok(())
+    }
+
+    fn region(&self, region: Region) -> Result<composition_node_api::Raster, String> {
+        let mut pixels = Vec::with_capacity(region.width as usize * region.height as usize);
+        for y in region.y..region.y + region.height {
+            let start = y as usize * self.width as usize + region.x as usize;
+            pixels.extend_from_slice(&self.pixels[start..start + region.width as usize]);
+        }
+        composition_node_api::Raster::new(region, pixels)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionContext {
+    Preview,
+    Compute,
+    DiskExport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvaluationContext {
+    pub frame: i32,
+}
+
+impl EvaluationContext {
+    pub fn at_frame(frame: i32) -> Self {
+        Self { frame }
+    }
+}
+
+fn wait_between_stripes(milliseconds: u64, cancelled: &AtomicBool) -> bool {
+    let mut remaining = milliseconds;
+    while remaining > 0 {
+        if cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = remaining.min(10);
+        std::thread::sleep(std::time::Duration::from_millis(step));
+        remaining -= step;
+    }
+    !cancelled.load(Ordering::Acquire)
+}
+
+struct ContainerSource {
+    canvas: (u32, u32),
+    images: HashMap<NodeId, Vec<Pixel>>,
+    external: Option<Arc<dyn ExternalSource>>,
+}
+
+impl ExternalSource for ContainerSource {
+    fn for_graph(&self, graph: Arc<Graph>) -> Option<Arc<dyn ExternalSource>> { self.external.as_ref().and_then(|source| source.for_graph(graph)) }
+
+    fn describe_raster(&self, node: NodeId) -> Result<Option<RasterFormat>, String> {
+        if self.images.contains_key(&node) { return Ok(Some(RasterFormat::rgba32f(Some([self.canvas.0, self.canvas.1])))); }
+        match &self.external { Some(source) => source.describe_raster(node), None => Ok(None) }
+    }
+
+    fn read(&self, node: NodeId, request: RenderRequest) -> Result<Option<Packet>, String> {
+        let Some(image) = self.images.get(&node) else {
+            return match &self.external { Some(source) => source.read(node, request), None => Ok(None) };
+        };
+        request.region.validate(self.canvas)?;
+        let mut pixels = Vec::with_capacity(request.region.width as usize * request.region.height as usize);
+        for y in request.region.y..request.region.y + request.region.height {
+            let index = y as usize * self.canvas.0 as usize + request.region.x as usize;
+            pixels.extend_from_slice(&image[index..index + request.region.width as usize]);
+        }
+        let mut result = Packet::new();
+        result.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
+        Ok(Some(result))
+    }
+}
+
+pub struct PacketExecutor {
+    context: ExecutionContext,
+    prepared: Arc<PreparedGraph>,
+    registry: Arc<NodeRegistry>,
+    source: Arc<dyn ExternalSource>,
+    generation: AtomicU64,
+    source_generation: AtomicU64,
+    cache: Mutex<PacketCache>,
+    subscriptions: Mutex<DirtyBus>,
+    writer_progress: Mutex<HashMap<NodeId, WriterProgress>>,
+    dirty_stamps: Mutex<HashMap<(NodeId, usize), DirtyStamp>>,
+}
+
+impl PacketExecutor {
+    pub fn new(prepared: Arc<PreparedGraph>, source: Arc<dyn ExternalSource>) -> Result<Self, String> {
+        Self::with_context(prepared, source, ExecutionContext::Compute)
+    }
+
+    pub fn with_context(prepared: Arc<PreparedGraph>, source: Arc<dyn ExternalSource>, context: ExecutionContext) -> Result<Self, String> {
+        Self::with_context_registry(prepared, source, context, Arc::new(NodeRegistry::builtin()))
+    }
+
+    pub fn with_registry(prepared: Arc<PreparedGraph>, source: Arc<dyn ExternalSource>, registry: Arc<NodeRegistry>) -> Result<Self, String> {
+        Self::with_context_registry(prepared, source, ExecutionContext::Compute, registry)
+    }
+
+    pub fn with_context_registry(prepared: Arc<PreparedGraph>, source: Arc<dyn ExternalSource>, context: ExecutionContext, registry: Arc<NodeRegistry>) -> Result<Self, String> {
+        prepared.validate()?;
+        Ok(Self { prepared, context, registry, source, generation: AtomicU64::new(1), source_generation: AtomicU64::new(1), cache: Mutex::new(PacketCache::new(DEFAULT_CACHE_BYTES, DEFAULT_CACHE_ENTRIES)), subscriptions: Mutex::new(DirtyBus::default()), writer_progress: Mutex::new(HashMap::new()), dirty_stamps: Mutex::new(HashMap::new()) })
+    }
+
+    pub fn context(&self) -> ExecutionContext {
+        self.context
+    }
+
+    pub fn with_cache_limits(mut self, bytes: usize, entries: usize) -> Self {
+        self.cache = Mutex::new(PacketCache::new(bytes, entries));
+        self
+    }
+
+    pub fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.source_generation.fetch_add(1, Ordering::AcqRel);
+        self.registry.invalidate();
+        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+        self.writer_progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+        self.dirty_stamps.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+    }
+
+    /// A subscriber receives a notification only for the selected output.
+    pub fn subscribe_output(&self, node: NodeId, output: usize) -> Result<DirtySubscription, String> {
+        let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing node {node}"))?;
+        if output >= instance.outputs.len() { return Err(format!("node {node} has no output {output}")); }
+        Ok(self.subscriptions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).subscribe((node, Some(output))))
+    }
+
+    /// Viewer is a sink, so its subscription is to input changes rather than an output.
+    pub fn subscribe_viewer(&self, node: NodeId) -> Result<DirtySubscription, String> {
+        let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing node {node}"))?;
+        if !matches!(instance.op, NodeOp::Viewer) { return Err(format!("node {node} is not a Viewer")); }
+        Ok(self.subscriptions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).subscribe((node, None)))
+    }
+
+    /// A source or kernel emits one event. Connected downstream nodes are notified
+    /// through the graph, and their cached packets are invalidated. Unchanged branches
+    /// retain their cache entries. Downstream invalidation is conservative: until a
+    /// kernel supplies an ROI dependency map, any upstream pixel may affect any ROI.
+    pub fn mark_output_dirty(&self, node: NodeId, output: usize, frame: Option<i32>, region: Option<Region>) -> Result<u64, String> {
+        let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing node {node}"))?;
+        if output >= instance.outputs.len() { return Err(format!("node {node} has no output {output}")); }
+        if let Some(region) = region { region.validate((self.prepared.render.width, self.prepared.render.height))?; }
+        let revision = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let stamp = DirtyStamp::now(revision);
+        let mut pending = VecDeque::from([(node, Some(output), region)]);
+        let mut visited = HashSet::new();
+        let mut notifications = Vec::new();
+        let mut cache = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stamps = self.dirty_stamps.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while let Some((current, port, scope)) = pending.pop_front() {
+            if !visited.insert((current, port)) { continue; }
+            cache.invalidate_node(current, port, frame, scope);
+            if let Some(index) = port { stamps.insert((current, index), stamp); }
+            notifications.push(OutputDirty { node: current, output: port, frame, region: scope, revision, timestamp_unix_ns: stamp.timestamp_unix_ns });
+            for downstream in self.prepared.graph.nodes() {
+                let connected = downstream.inputs.iter().enumerate().any(|(slot, input)| *input == Some(current) && downstream.input_outputs.get(slot).copied().unwrap_or(0) == port.unwrap_or(usize::MAX));
+                if !connected { continue; }
+                if matches!(downstream.op, NodeOp::Viewer) {
+                    pending.push_back((downstream.id, None, None));
+                } else {
+                    for index in 0..downstream.outputs.len() { pending.push_back((downstream.id, Some(index), None)); }
+                }
+            }
+        }
+        drop(stamps);
+        drop(cache);
+        if notifications.iter().any(|event| self.prepared.graph.node(event.node).is_some_and(|node| matches!(node.op, NodeOp::Ofx { .. }))) {
+            self.source_generation.fetch_add(1, Ordering::AcqRel);
+            self.registry.invalidate();
+        }
+        let mut bus = self.subscriptions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for event in notifications { bus.publish(event); }
+        Ok(revision)
+    }
+
+    /// Latest dirty timestamp for a specific output, including events whose
+    /// raster ROI has not yet been requested. No output is created for Viewer.
+    pub fn dirty_stamp(&self, node: NodeId, output: usize) -> Option<DirtyStamp> {
+        self.dirty_stamps.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&(node, output)).copied()
+    }
+
+    fn ensure_dirty_stamp(&self, node: NodeId, output: usize) -> DirtyStamp {
+        let revision = self.generation.load(Ordering::Acquire);
+        *self.dirty_stamps.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry((node, output)).or_insert_with(|| DirtyStamp::now(revision))
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).stats()
+    }
+
+    fn evaluate_container(&self, instance: &Node, output: usize, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
+        let NodeOp::Container { content, .. } = &instance.op else { unreachable!() };
+        let inner = Graph::from_container_content(content).map_err(|error| error.to_string())?;
+        let endpoint = inner.nodes().iter().find(|node| matches!(node.op, NodeOp::ContainerOutput { index } if index == output)).ok_or_else(|| format!("Container {} missing internal Output {}", instance.id, output + 1))?.id;
+        let mut images = HashMap::new();
+        let canvas_region = Region { x: 0, y: 0, width: request.canvas.0, height: request.canvas.1 };
+        for node in inner.nodes() {
+            let NodeOp::ContainerInput { index } = &node.op else { continue; };
+            let pixels = if let Some(upstream) = instance.inputs.get(*index).copied().flatten() {
+                let source_output = instance.input_outputs.get(*index).copied().unwrap_or(0);
+                let upstream_packet = self.evaluate(upstream, source_output, RenderRequest { region: canvas_region, ..request }, generation)?;
+                let raster = upstream_packet.raster(RASTER_CHANNEL).or_else(|_| upstream_packet.raster("RGBA"))?;
+                pixels_for_region(raster, canvas_region)?
+            } else {
+                vec![Pixel::from_straight([0.0, 0.0, 0.0, 0.0]); request.canvas.0 as usize * request.canvas.1 as usize]
+            };
+            images.insert(node.id, pixels);
+        }
+        let mut render = RenderSettings::for_output(endpoint, request.canvas.0, request.canvas.1);
+        render.frame = request.frame;
+        render.first_frame = request.frame;
+        render.last_frame = request.frame;
+        let nested_graph = Arc::new(inner);
+        let external = self.source.for_graph(Arc::clone(&nested_graph));
+        let prepared = Arc::new(PreparedGraph::new((*nested_graph).clone(), render)?);
+        let source = Arc::new(ContainerSource { canvas: request.canvas, images, external });
+        let executor = PacketExecutor::with_context_registry(prepared, source, self.context, Arc::new(self.registry.fresh_scope()))?;
+        executor.request_frame(endpoint, 0, request.frame, request.region)
+    }
+
+    pub fn output_descriptions(&self, node: NodeId) -> Result<Vec<OutputDescription>, String> {
+        let base = self.prepared.graph.node(node).ok_or_else(|| format!("missing node {node}"))?;
+        let mut evaluated = base.clone();
+        evaluated.op = base.operation_at(self.prepared.render.frame);
+        let instance = &evaluated;
+        let kernel = self.registry.get(&instance.op).ok_or_else(|| format!("node {} has no registered kernel", instance.id))?;
+        let mut descriptions = kernel.output_descriptions(instance);
+        if matches!(&instance.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ContainerInput { .. }) {
+            if let Some(format) = self.source.describe_raster(node)? {
+                format.validate()?;
+                for description in &mut descriptions {
+                    for channel in &mut description.channels {
+                        if channel.name == RASTER_CHANNEL {
+                            channel.contract = ChannelContract::Raster(format.clone());
+                        }
+                    }
+                }
+            }
+        } else if matches!(&instance.op, NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. }) {
+            if let Some(source) = instance.inputs.first().and_then(|value| *value) {
+                let index = instance.input_outputs.first().copied().unwrap_or(0);
+                let upstream = self.output_descriptions(source)?;
+                if let Some(source_format) = upstream.get(index).and_then(|description| description.channels.iter().find_map(|channel| match &channel.contract {
+                    ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.clone()),
+                    _ => None,
+                })) {
+                    if let Some(description) = descriptions.first_mut() {
+                        for channel in &mut description.channels {
+                            if channel.name == RASTER_CHANNEL { channel.contract = ChannelContract::Raster(source_format.clone()); }
+                        }
+                        if instance.op.generator_options().is_some_and(|options| options.apply) {
+                            if let Some(source) = upstream.get(index) {
+                                for channel in &source.channels {
+                                    if channel.name != DIRTY_CHANNEL && !description.channels.iter().any(|existing| existing.name == channel.name) { description.channels.push(channel.clone()); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let NodeOp::Fit { width, height, .. } = &instance.op {
+            if let Some(source) = instance.inputs.first().and_then(|value| *value) {
+                let upstream_output = instance.input_outputs.first().copied().unwrap_or(0);
+                let upstream = self.output_descriptions(source)?;
+                if let (Some(downstream), Some(upstream)) = (descriptions.first_mut(), upstream.get(upstream_output)) {
+                    downstream.channels = upstream.channels.clone();
+                }
+                let target = instance.inputs.get(1).and_then(|value| *value).and_then(|source| {
+                    let upstream_output = instance.input_outputs.get(1).copied().unwrap_or(0);
+                    self.output_descriptions(source).ok().and_then(|outputs| outputs.get(upstream_output).cloned()).and_then(|description| {
+                        description.channels.into_iter().find_map(|channel| match channel.contract {
+                            ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => format.dimensions,
+                            _ => None,
+                        })
+                    })
+                }).unwrap_or([*width, *height]);
+                if let Some(description) = descriptions.first_mut() {
+                    for channel in &mut description.channels {
+                        if channel.name == RASTER_CHANNEL {
+                            if let ChannelContract::Raster(format) = &mut channel.contract {
+                                format.dimensions = Some(target);
+                                format.validate()?;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if matches!(&instance.op, NodeOp::Merge { .. } | NodeOp::Over) {
+            let selected = match &instance.op { NodeOp::Merge { format_source, swap, .. } => format_source.input_index() ^ (*swap as usize), _ => MergeFormatSource::B.input_index() };
+            let source = instance.inputs.get(selected).copied().flatten().ok_or_else(|| format!("Merge {} has no connected format source input {}", instance.id, selected + 1))?;
+            let index = instance.input_outputs.get(selected).copied().unwrap_or(0);
+            let upstream = self.output_descriptions(source)?;
+            let inherited = upstream.get(index).ok_or_else(|| format!("Merge {} selected input has no output {index}", instance.id))?;
+            let format = inherited.channels.iter().find_map(|channel| match &channel.contract {
+                ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.clone()),
+                _ => None,
+            }).ok_or_else(|| format!("Merge {} selected input has no raster format", instance.id))?;
+            if format.dimensions.is_none() { return Err(format!("Merge {} selected input has no raster dimensions", instance.id)); }
+            format.validate()?;
+            descriptions = vec![raster_output(instance.outputs.first().map_or("raster", |port| port.name.as_str()), format)];
+            if let Some(description) = descriptions.first_mut() {
+                for channel in &inherited.channels {
+                    if channel.name != RASTER_CHANNEL && channel.name != composition_node_api::RASTER_INFO_CHANNEL && channel.name != DIRTY_CHANNEL {
+                        description.channels.push(channel.clone());
+                    }
+                }
+            }
+        } else if matches!(&instance.op, NodeOp::Ofx { .. }) {
+            let mut inputs = Vec::with_capacity(instance.inputs.len());
+            for (slot, upstream) in instance.inputs.iter().enumerate() {
+                let format = if let Some(source) = upstream {
+                    let output = instance.input_outputs.get(slot).copied().unwrap_or(0);
+                    self.output_descriptions(*source)?.get(output).and_then(|description| description.channels.iter().find_map(|channel| match &channel.contract {
+                        ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.clone()),
+                        _ => None,
+                    }))
+                } else { None };
+                inputs.push(format);
+            }
+            let format = kernel.output_raster_format(instance, &inputs, [self.prepared.render.width, self.prepared.render.height], self.prepared.render.frame)?.ok_or_else(|| format!("OFX node {} does not declare a raster format", instance.id))?;
+            format.validate()?;
+            descriptions = instance.outputs.iter().map(|port| raster_output(&port.name, format.clone())).collect();
+        } else if matches!(&instance.op, NodeOp::Container { .. }) {
+            descriptions = instance.outputs.iter().map(|port| raster_output(&port.name, RasterFormat::rgba32f(Some([self.prepared.render.width, self.prepared.render.height])))).collect();
+        } else if matches!(&instance.op, NodeOp::Write { .. } | NodeOp::Output | NodeOp::ContainerOutput { .. } | NodeOp::Placeholder { .. } | NodeOp::Exposure { .. } | NodeOp::Invert | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. }) {
+            let mut upstream_raster = None;
+            if let Some(source) = instance.inputs.first().and_then(|value| *value) {
+                let upstream_output = instance.input_outputs.first().copied().unwrap_or(0);
+                let upstream = self.output_descriptions(source)?;
+                if let (Some(downstream), Some(upstream)) = (descriptions.first_mut(), upstream.get(upstream_output)) {
+                    downstream.channels = upstream.channels.clone();
+                }
+                upstream_raster = upstream.get(upstream_output).and_then(|out| out.channels.iter().find_map(|channel| {
+                    match &channel.contract {
+                        ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.clone()),
+                        _ => None,
+                    }
+                }));
+            }
+            if let NodeOp::Write { format, force_resolution, .. } = &instance.op {
+                let mut desired = if *force_resolution {
+                    format.clone().or(upstream_raster).unwrap_or_else(|| RasterFormat::rgba32f(None))
+                } else {
+                    upstream_raster.ok_or_else(|| format!("Writer {} cannot determine dimensions from input raster info", instance.id))?
+                };
+                if desired.dimensions.is_none() {
+                    if *force_resolution {
+                        desired.dimensions = Some([self.prepared.render.width, self.prepared.render.height]);
+                    } else {
+                        return Err(format!("Writer {} requires input raster info with dimensions when Force resolution is disabled", instance.id));
+                    }
+                }
+                desired.validate()?;
+                descriptions = vec![raster_output(instance.outputs.first().map_or("raster", |port| port.name.as_str()), desired)];
+            }
+        }
+        // Each output carries a reserved event timestamp channel independently
+        // of which raster or user-defined channels the node produces.
+        for description in &mut descriptions {
+            description.channels.retain(|channel| channel.name != DIRTY_CHANNEL);
+            description.channels.push(ChannelDescription { name: DIRTY_CHANNEL.into(), contract: ChannelContract::Dirty });
+        }
+        Ok(descriptions)
+    }
+
+    pub fn request(&self, node: NodeId, output: usize, region: Region) -> Result<Arc<Packet>, String> {
+        self.request_frame(node, output, self.prepared.render.frame, region)
+    }
+
+    pub fn request_data_frame(&self, node: NodeId, output: usize, frame: i32) -> Result<Arc<Packet>, String> {
+        let [width, height] = self.native_raster_size(node, output).unwrap_or([self.prepared.render.width, self.prepared.render.height]);
+        self.evaluate(node, output, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, frame, canvas: (width, height) }, self.generation.load(Ordering::Acquire))
+    }
+
+    pub fn native_raster_size(&self, node: NodeId, output: usize) -> Result<[u32; 2], String> {
+        let descriptions = self.output_descriptions(node)?;
+        let description = descriptions.get(output).ok_or_else(|| format!("node {node} has no output {output}"))?;
+        description.channels.iter().find_map(|channel| match &channel.contract {
+            ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.dimensions.unwrap_or([self.prepared.render.width, self.prepared.render.height])),
+            _ => None,
+        }).ok_or_else(|| format!("node {node} output {output} has no raster channel"))
+    }
+
+    pub fn request_native_frame(&self, node: NodeId, output: usize, frame: i32, region: Region) -> Result<Arc<Packet>, String> {
+        let [width, height] = self.native_raster_size(node, output)?;
+        let request = RenderRequest { region, frame, canvas: (width, height) };
+        self.evaluate(node, output, request, self.generation.load(Ordering::Acquire))
+    }
+
+    pub fn request_frame(&self, node: NodeId, output: usize, frame: i32, region: Region) -> Result<Arc<Packet>, String> {
+        self.request_with_context(node, output, EvaluationContext::at_frame(frame), region)
+    }
+
+    pub fn request_with_context(&self, node: NodeId, output: usize, context: EvaluationContext, region: Region) -> Result<Arc<Packet>, String> {
+        let render = &self.prepared.render;
+        let request = RenderRequest { region, frame: context.frame, canvas: (render.width, render.height) };
+        self.validate_request(request)?;
+        let generation = self.generation.load(Ordering::Acquire);
+        self.evaluate(node, output, request, generation)
+    }
+
+    fn viewer_input(&self, node: NodeId, frame: i32, region: Region) -> Result<Arc<Packet>, String> {
+        let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Viewer node {node}"))?;
+        if !matches!(instance.op, NodeOp::Viewer) {
+            return Err(format!("node {node} is not a Viewer"));
+        }
+        let request = RenderRequest { region, frame, canvas: (self.prepared.render.width, self.prepared.render.height) };
+        self.validate_request(request)?;
+        let generation = self.generation.load(Ordering::Acquire);
+        let resolver = InputResolver { executor: self, node, generation };
+        let packet = resolver.input(0, request)?;
+        let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
+        if raster.region.x > region.x || raster.region.y > region.y || raster.region.x.saturating_add(raster.region.width) < region.x.saturating_add(region.width) || raster.region.y.saturating_add(raster.region.height) < region.y.saturating_add(region.height) {
+            return Err(format!("Viewer {node} input raster does not cover requested ROI"));
+        }
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Err("render invalidated while presenting Viewer".into());
+        }
+        Ok(packet)
+    }
+
+    pub fn view_region_frame(&self, node: NodeId, frame: i32, region: Region, sink: &dyn ViewerSink) -> Result<(), String> {
+        self.view_region_with_context(node, EvaluationContext::at_frame(frame), region, sink)
+    }
+
+    pub fn view_region_with_context(&self, node: NodeId, context: EvaluationContext, region: Region, sink: &dyn ViewerSink) -> Result<(), String> {
+        let packet = self.viewer_input(node, context.frame, region)?;
+        let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
+        sink.present(node, RenderRequest { region, frame: context.frame, canvas: (self.prepared.render.width, self.prepared.render.height) }, raster)
+    }
+
+    pub fn view_region(&self, node: NodeId, region: Region, sink: &dyn ViewerSink) -> Result<(), String> {
+        self.view_region_frame(node, self.prepared.render.frame, region, sink)
+    }
+
+    pub fn view_pixels_frame_with_info(&self, node: NodeId, frame: i32, region: Region) -> Result<(Vec<Pixel>, Option<[u32; 4]>), String> {
+        let packet = self.viewer_input(node, frame, region)?;
+        let crop = packet.raster_info().and_then(|info| info.crop_bounds);
+        let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
+        Ok((pixels_for_region(raster, region)?, crop))
+    }
+
+    pub fn view_pixels_frame(&self, node: NodeId, frame: i32, region: Region) -> Result<Vec<Pixel>, String> {
+        self.view_pixels_frame_with_info(node, frame, region).map(|(pixels, _)| pixels)
+    }
+
+    fn writer_source_region(&self, node: NodeId, request: RenderRequest, generation: u64) -> Result<Packet, String> {
+        let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Writer node {node}"))?;
+        let NodeOp::Write { border, interpolation, .. } = &instance.op else {
+            return Err(format!("node {node} is not a Writer"));
+        };
+        let mut adapter = instance.clone();
+        adapter.op = NodeOp::Fit {
+            mode: FitMode::Fill,
+            align: FitAlign::Center,
+            border: *border,
+            interpolation: *interpolation,
+            bgcolor: [0.0, 0.0, 0.0, 0.0],
+            width: request.canvas.0,
+            height: request.canvas.1,
+        };
+        let resolver = InputResolver { executor: self, node, generation };
+        let mut packet = BasicKernel.evaluate(&adapter, 0, request, &resolver)?;
+        let info = self.output_descriptions(node)?.into_iter().next().and_then(|description| description.channels.into_iter().find_map(|channel| match channel.contract {
+            ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format),
+            _ => None,
+        })).unwrap_or_else(|| RasterFormat::rgba32f(Some([request.canvas.0, request.canvas.1])));
+        let crop = resolver.input(0, request)?.raster_info().and_then(|metadata| metadata.crop_bounds);
+        let mut metadata = RasterInfo::new(info, [request.canvas.0, request.canvas.1])?;
+        metadata.crop_bounds = crop.map(|[left, top, right, bottom]| [left.min(request.canvas.0), top.min(request.canvas.1), right.min(request.canvas.0), bottom.min(request.canvas.1)]).filter(|bounds| bounds[0] < bounds[2] && bounds[1] < bounds[3]);
+        packet.set_raster_info(metadata)?;
+        Ok(packet)
+    }
+
+    pub fn write_region_frame(&self, node: NodeId, frame: i32, region: Region, sink: &dyn ExternalSink) -> Result<bool, String> {
+        self.require_disk_export()?;
+        let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Write node {node}"))?;
+        let NodeOp::Write { first_frame, last_frame, frame_increment, .. } = &instance.op else {
+            return Err(format!("node {node} is not a Write node"));
+        };
+        if frame < *first_frame || frame > *last_frame || (i64::from(frame) - i64::from(*first_frame)) % i64::from(*frame_increment) != 0 {
+            return Ok(false);
+        }
+        let request = RenderRequest { region, frame, canvas: (self.prepared.render.width, self.prepared.render.height) };
+        self.validate_request(request)?;
+        let generation = self.generation.load(Ordering::Acquire);
+        let packet = self.writer_source_region(node, request, generation)?;
+        let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
+        let mut progress = self.writer_progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !progress.get(&node).is_some_and(|state| state.frame == frame && state.width == request.canvas.0 && state.height == request.canvas.1) {
+            progress.insert(node, WriterProgress::new(frame, request.canvas.0, request.canvas.1)?);
+        }
+        // A completed stripe becomes visible only after the sink confirms it.
+        // The sink must not be called while the preview mutex is held.
+        drop(progress);
+        sink.write(node, request, &packet)?;
+        let mut progress = self.writer_progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        progress.get_mut(&node).ok_or("Writer preview was not initialized")?.update(region, raster)?;
+        drop(progress);
+        self.mark_output_dirty(node, 0, Some(frame), Some(region))?;
+        Ok(true)
+    }
+
+    pub fn has_writer_preview_data(&self, writer: NodeId, frame: i32) -> bool {
+        self.writer_progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&writer).is_some_and(|progress| progress.frame == frame)
+    }
+
+    /// Compute one Writer stripe for a Viewer without touching the filesystem.
+    /// The committed pixels replace the initially black progress raster, and
+    /// `dirty` is emitted only after the ROI has actually finished computing.
+    pub fn preview_write_region_frame(&self, node: NodeId, frame: i32, region: Region) -> Result<bool, String> {
+        if self.context != ExecutionContext::Preview {
+            return Err("Writer preview stripes require the Preview execution context".into());
+        }
+        let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Write node {node}"))?;
+        let NodeOp::Write { first_frame, last_frame, frame_increment, .. } = &instance.op else {
+            return Err(format!("node {node} is not a Write node"));
+        };
+        if frame < *first_frame || frame > *last_frame || (i64::from(frame) - i64::from(*first_frame)) % i64::from(*frame_increment) != 0 {
+            return Ok(false);
+        }
+        let request = RenderRequest { region, frame, canvas: (self.prepared.render.width, self.prepared.render.height) };
+        self.validate_request(request)?;
+        let generation = self.generation.load(Ordering::Acquire);
+        let packet = self.writer_source_region(node, request, generation)?;
+        let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Err("Writer preview invalidated while evaluating input".into());
+        }
+        let mut progress = self.writer_progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !progress.get(&node).is_some_and(|state| state.frame == frame && state.width == request.canvas.0 && state.height == request.canvas.1) {
+            progress.insert(node, WriterProgress::new(frame, request.canvas.0, request.canvas.1)?);
+        }
+        progress.get_mut(&node).ok_or("Writer preview state missing")?.update(region, raster)?;
+        drop(progress);
+        self.mark_output_dirty(node, 0, Some(frame), Some(region))?;
+        Ok(true)
+    }
+
+    /// Called by the host's preview worker. Completion of every stripe
+    /// notifies the subscribed Viewer through the Writer output `dirty` channel.
+    /// A cancellation flag stops superseded graph/frame evaluations.
+    pub fn preview_write_frame_at(&self, node: NodeId, frame: i32, cancelled: &AtomicBool) -> Result<usize, String> {
+        if self.context != ExecutionContext::Preview {
+            return Err("Writer preview requires the Preview execution context".into());
+        }
+        let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Write node {node}"))?;
+        let NodeOp::Write { roi_rows, delay, .. } = &instance.op else {
+            return Err(format!("node {node} is not a Write node"));
+        };
+        if *roi_rows == 0 {
+            return Err("Writer stripe height must be positive".into());
+        }
+        let mut completed = 0;
+        let height = self.prepared.render.height;
+        for y in (0..height).step_by(*roi_rows as usize) {
+            if cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            if y != 0 && !wait_between_stripes(*delay, cancelled) {
+                break;
+            }
+            let region = Region { x: 0, y, width: self.prepared.render.width, height: (*roi_rows).min(height - y) };
+            if self.preview_write_region_frame(node, frame, region)? {
+                completed += 1;
+            }
+        }
+        Ok(completed)
+    }
+
+    pub fn write_frame_at(&self, node: NodeId, frame: i32, sink: &dyn ExternalSink) -> Result<usize, String> {
+        self.write_with_context(node, EvaluationContext::at_frame(frame), sink)
+    }
+
+    pub fn write_with_context(&self, node: NodeId, context: EvaluationContext, sink: &dyn ExternalSink) -> Result<usize, String> {
+        let frame = context.frame;
+        self.require_disk_export()?;
+        let render = &self.prepared.render;
+        let mut written = 0;
+        let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Write node {node}"))?;
+        let (stripe_rows, delay) = match &instance.op {
+            NodeOp::Write { roi_rows, delay, .. } => (*roi_rows, *delay),
+            _ => return Err(format!("node {node} is not a Write node")),
+        };
+        for y in (0..render.height).step_by(stripe_rows as usize) {
+            if y != 0 && delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            let region = Region { x: 0, y, width: render.width, height: stripe_rows.min(render.height - y) };
+            if self.write_region_frame(node, frame, region, sink)? {
+                written += 1;
+            }
+        }
+        Ok(written)
+    }
+
+    pub fn write_frame(&self, node: NodeId, sink: &dyn ExternalSink) -> Result<usize, String> {
+        self.write_frame_at(node, self.prepared.render.frame, sink)
+    }
+
+    pub fn require_disk_export(&self) -> Result<(), String> {
+        if self.context != ExecutionContext::DiskExport {
+            return Err("Write may produce files only in DiskExport context".into());
+        }
+        Ok(())
+    }
+
+    fn validate_external_request(&self, request: RenderRequest) -> Result<(), String> {
+        self.validate_internal_request(request)
+    }
+
+    fn validate_internal_request(&self, request: RenderRequest) -> Result<(), String> {
+        if request.canvas.0 == 0 || request.canvas.1 == 0 || request.canvas.0 > 32768 || request.canvas.1 > 32768 {
+            return Err("invalid source raster canvas size".into());
+        }
+        request.region.validate(request.canvas)?;
+        if request.frame < self.prepared.render.first_frame || request.frame > self.prepared.render.last_frame {
+            return Err(format!("frame {} is outside the prepared graph frame range", request.frame));
+        }
+        Ok(())
+    }
+
+    fn validate_request(&self, request: RenderRequest) -> Result<(), String> {
+        self.validate_internal_request(request)?;
+        if request.canvas != (self.prepared.render.width, self.prepared.render.height) {
+            return Err("top-level request canvas must match the prepared output size".into());
+        }
+        Ok(())
+    }
+
+    fn evaluate(&self, node: NodeId, output: usize, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
+        self.validate_internal_request(request)?;
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Err("render invalidated while evaluating".into());
+        }
+        let source_instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing node {node}"))?;
+        let mut animated_instance = source_instance.clone();
+        animated_instance.op = source_instance.operation_at(request.frame);
+        let instance = &animated_instance;
+        if output >= instance.outputs.len() {
+            return Err(format!("node {node} has no output {output}"));
+        }
+        let key = CacheKey { node, output, frame: request.frame, region: request.region, canvas: request.canvas };
+        if let Some(hit) = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
+            return Ok(hit);
+        }
+        if matches!(instance.op, NodeOp::Viewer) {
+            return Err(format!("Viewer {node} has no output ports"));
+        }
+        let result = if matches!(instance.op, NodeOp::Write { .. }) && !instance.disabled {
+            let progress = self.writer_progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let raster = if let Some(state) = progress.get(&node).filter(|state| state.frame == request.frame) {
+                state.region(request.region)?
+            } else {
+                let count = (request.region.width as usize).checked_mul(request.region.height as usize).ok_or("Writer preview size overflow")?;
+                composition_node_api::Raster::new(request.region, vec![Pixel::from_straight([0.0, 0.0, 0.0, 1.0]); count])?
+            };
+            let mut packet = Packet::new();
+            packet.insert(RASTER_CHANNEL, composition_node_api::Channel::Raster(raster))?;
+            Arc::new(packet)
+        } else if instance.disabled {
+            if output != 0 {
+                return Err(format!("disabled node {node} cannot provide auxiliary output {output}"));
+            }
+            if let Some(upstream) = instance.inputs.first().and_then(|source| *source) {
+                let socket = instance.input_outputs.first().copied().unwrap_or(0);
+                self.evaluate(upstream, socket, request, generation)?
+            } else {
+                let count = (request.region.width as usize).checked_mul(request.region.height as usize).ok_or("disabled raster size overflow")?;
+                let mut packet = Packet::new();
+                packet.insert(RASTER_CHANNEL, composition_node_api::Channel::Raster(composition_node_api::Raster::new(request.region, vec![Pixel::from_straight([0.0, 0.0, 0.0, 1.0]); count])?))?;
+                Arc::new(packet)
+            }
+        } else if matches!(&instance.op, NodeOp::Container { .. }) {
+            self.evaluate_container(instance, output, request, generation)?
+        } else {
+            let kernel = self.registry.get(&instance.op).ok_or_else(|| format!("node {} has no registered kernel", instance.id))?;
+            let resolver = InputResolver { executor: self, node, generation };
+            Arc::new(kernel.evaluate(instance, output, request, &resolver)?)
+        };
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Err("render invalidated while evaluating".into());
+        }
+        for channel in result.channels().values() {
+            if let composition_node_api::Channel::Raster(raster) = channel {
+                raster.region.validate(request.canvas)?;
+                let includes_x = raster.region.x <= request.region.x && raster.region.x.saturating_add(raster.region.width) >= request.region.x.saturating_add(request.region.width);
+                let includes_y = raster.region.y <= request.region.y && raster.region.y.saturating_add(raster.region.height) >= request.region.y.saturating_add(request.region.height);
+                if !includes_x || !includes_y {
+                    return Err(format!("node {node} returned a raster which does not cover its requested ROI"));
+                }
+            }
+        }
+        // A bypassed output also gets its own dirty timestamp, rather than
+        // exposing the upstream output's timestamp.
+        let stamp = self.ensure_dirty_stamp(node, output);
+        let mut result = (*result).clone();
+        if result.channel(RASTER_CHANNEL).is_some() || result.channel("RGBA").is_some() {
+            let format = self.output_descriptions(node)?.get(output).and_then(|description| description.channels.iter().find_map(|channel| match &channel.contract {
+                ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.clone()),
+                _ => None,
+            })).unwrap_or_else(|| RasterFormat::rgba32f(Some([request.canvas.0, request.canvas.1])));
+            let dimensions = composition_node_api::packet_size(&result).or(format.dimensions).unwrap_or([request.canvas.0, request.canvas.1]);
+            let ndc = result.raster_info().and_then(|info| info.ndc_bounds);
+            let crop = result.raster_info().and_then(|info| info.crop_bounds);
+            let mut info = RasterInfo::new(format, dimensions)?;
+            info.ndc_bounds = ndc;
+            info.crop_bounds = crop;
+            result.set_raster_info(info)?;
+        }
+        result.set_dirty(stamp);
+        let result = Arc::new(result);
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Err("render invalidated while evaluating".into());
+        }
+        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, Arc::clone(&result));
+        Ok(result)
+    }
+}
+
+struct InputResolver<'a> {
+    executor: &'a PacketExecutor,
+    node: NodeId,
+    generation: u64,
+}
+
+impl UpstreamRequests for InputResolver<'_> {
+    fn input(&self, slot: usize, request: RenderRequest) -> Result<Arc<Packet>, String> {
+        let instance = self.executor.prepared.graph.node(self.node).ok_or_else(|| format!("missing node {}", self.node))?;
+        let upstream = instance.inputs.get(slot).ok_or_else(|| format!("node {} has no input socket {slot}", self.node))?.ok_or_else(|| format!("node {} input socket {slot} is not connected", self.node))?;
+        let output = instance.input_outputs.get(slot).copied().unwrap_or(0);
+        self.executor.evaluate(upstream, output, request, self.generation)
+    }
+
+    fn external(&self, node: NodeId, request: RenderRequest) -> Result<Option<Arc<Packet>>, String> {
+        if node != self.node {
+            return Err("a node can request external data only for itself".into());
+        }
+        self.executor.validate_external_request(request)?;
+        self.executor.source.read(node, request).map(|value| value.map(Arc::new))
+    }
+
+    fn generation(&self) -> u64 { self.executor.source_generation.load(Ordering::Acquire) }
+
+    fn project_canvas(&self) -> Option<[u32; 2]> { Some([self.executor.prepared.render.width, self.executor.prepared.render.height]) }
+
+    fn input_output_description(&self, slot: usize) -> Result<Option<OutputDescription>, String> {
+        let instance = self.executor.prepared.graph.node(self.node).ok_or_else(|| format!("missing node {}", self.node))?;
+        let Some(upstream) = instance.inputs.get(slot).ok_or_else(|| format!("node {} has no input socket {slot}", self.node))? else {
+            return Ok(None);
+        };
+        let output = instance.input_outputs.get(slot).copied().unwrap_or(0);
+        Ok(self.executor.output_descriptions(*upstream)?.into_iter().nth(output))
+    }
+}
+
+use super::{send_event, Frame, ImageRegion, RegionSource, RenderEngine, RenderEvent, RenderStream, RenderStripe};
+use std::thread;
+
+pub struct RegionSourceAdapter {
+    pub source: Arc<dyn RegionSource>,
+}
+
+impl ExternalSource for RegionSourceAdapter {
+    fn describe_raster(&self, node: NodeId) -> Result<Option<RasterFormat>, String> {
+        self.source.describe_raster(node)
+    }
+
+    fn read(&self, node: NodeId, request: RenderRequest) -> Result<Option<Packet>, String> {
+        let roi = request.region;
+        let region = ImageRegion { x: roi.x, y: roi.y, width: roi.width, height: roi.height };
+        let Some(frame) = self.source.read_region(node, region, request.canvas)? else { return Ok(None) };
+        if frame.width != roi.width || frame.height != roi.height {
+            return Err(format!("external source {node} returned unexpected dimensions"));
+        }
+        let mut packet = Packet::new();
+        packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(roi, frame.pixels.clone())?))?;
+        Ok(Some(packet))
+    }
+}
+
+fn pixels_for_region(raster: &Raster, region: Region) -> Result<Vec<Pixel>, String> {
+    if raster.region.x > region.x || raster.region.y > region.y || raster.region.x.saturating_add(raster.region.width) < region.x.saturating_add(region.width) || raster.region.y.saturating_add(raster.region.height) < region.y.saturating_add(region.height) {
+        return Err("source raster does not cover requested ROI".into());
+    }
+    if raster.region == region {
+        return Ok(raster.pixels.to_vec());
+    }
+    let count = (region.width as usize).checked_mul(region.height as usize).ok_or("ROI pixel count overflow")?;
+    let mut pixels = Vec::with_capacity(count);
+    let start_x = (region.x - raster.region.x) as usize;
+    let start_y = (region.y - raster.region.y) as usize;
+    for row in start_y..start_y + region.height as usize {
+        let first = row * raster.region.width as usize + start_x;
+        pixels.extend_from_slice(&raster.pixels[first..first + region.width as usize]);
+    }
+    Ok(pixels)
+}
+
+impl PacketExecutor {
+    pub fn rgba_region(&self, node: NodeId, output: usize, region: Region) -> Result<Vec<Pixel>, String> {
+        self.rgba_region_frame(node, output, self.prepared.render.frame, region)
+    }
+
+    pub fn rgba_region_frame(&self, node: NodeId, output: usize, frame: i32, region: Region) -> Result<Vec<Pixel>, String> {
+        let packet = self.request_frame(node, output, frame, region)?;
+        let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
+        pixels_for_region(raster, region)
+    }
+}
+
+pub fn render_prepared_pull(prepared: Arc<PreparedGraph>, source: Arc<dyn ExternalSource>) -> Result<Frame, String> {
+    let context = EvaluationContext::at_frame(prepared.render.frame);
+    render_prepared_pull_with_context(prepared, source, context)
+}
+
+pub fn render_prepared_pull_with_context(prepared: Arc<PreparedGraph>, source: Arc<dyn ExternalSource>, context: EvaluationContext) -> Result<Frame, String> {
+    let render = &prepared.render;
+    let (width, height, output, stripe_rows) = (render.width, render.height, render.output, render.stripe_rows);
+    let executor = PacketExecutor::new(Arc::clone(&prepared), source)?;
+    let count = (width as usize).checked_mul(height as usize).ok_or("frame allocation overflow")?;
+    let mut pixels = Vec::with_capacity(count);
+    for y in (0..height).step_by(stripe_rows as usize) {
+        let region = Region { x: 0, y, width, height: stripe_rows.min(height - y) };
+        let pixels_in_roi = if prepared.graph.node(output).is_some_and(|node| matches!(node.op, NodeOp::Viewer)) {
+            executor.view_pixels_frame(output, context.frame, region)?
+        } else {
+            executor.rgba_region_frame(output, 0, context.frame, region)?
+        };
+        pixels.extend(pixels_in_roi);
+    }
+    Ok(Frame { width, height, pixels })
+}
+
+impl RenderEngine {
+    pub fn submit_pull(&self, prepared: Arc<PreparedGraph>, source: Arc<dyn ExternalSource>) -> RenderStream {
+        let context = EvaluationContext::at_frame(prepared.render.frame);
+        self.submit_pull_with_context(prepared, source, context)
+    }
+
+    pub fn submit_pull_with_context(&self, prepared: Arc<PreparedGraph>, source: Arc<dyn ExternalSource>, context: EvaluationContext) -> RenderStream {
+        let revision = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = Arc::clone(&self.generation);
+        let (sender, receiver) = mpsc::sync_channel(2);
+        thread::spawn(move || {
+            let result = (|| {
+                let render = &prepared.render;
+                let (width, height, stripe_rows, output) = (render.width, render.height, render.stripe_rows, render.output);
+                let executor = PacketExecutor::new(Arc::clone(&prepared), source)?;
+                for y in (0..height).step_by(stripe_rows as usize) {
+                    if generation.load(Ordering::Acquire) != revision {
+                        return Err("render cancelled".into());
+                    }
+                    let region = Region { x: 0, y, width, height: stripe_rows.min(height - y) };
+                    let pixels = if prepared.graph.node(output).is_some_and(|node| matches!(node.op, NodeOp::Viewer)) {
+                        executor.view_pixels_frame(output, context.frame, region)?
+                    } else {
+                        executor.rgba_region_frame(output, 0, context.frame, region)?
+                    };
+                    let stripe = RenderStripe { revision, region: ImageRegion { x: region.x, y: region.y, width: region.width, height: region.height }, pixels };
+                    send_event(&sender, RenderEvent::Stripe(stripe), &generation, revision)?;
+                }
+                Ok::<(), String>(())
+            })();
+            let event = match result {
+                Ok(()) => RenderEvent::Completed { revision },
+                Err(reason) if generation.load(Ordering::Acquire) != revision || reason == "render cancelled" => RenderEvent::Cancelled { revision },
+                Err(reason) => RenderEvent::Failed { revision, reason },
+            };
+            if generation.load(Ordering::Acquire) == revision {
+                let _ = send_event(&sender, event, &generation, revision);
+            } else {
+                let _ = sender.try_send(event);
+            }
+        });
+        RenderStream { revision, receiver, generation: Arc::clone(&self.generation) }
+    }
+}
+
+#[cfg(test)]
+mod node_contract_tests {
+    use super::*;
+    use composition_core::{AlphaMode, BoundaryMode, Frame, Graph, NodeOp, Pixel, RenderSettings, SampleFormat};
+
+    #[test]
+    fn writer_delay_zero_and_cancellation_are_immediate() {
+        let cancelled = AtomicBool::new(true);
+        assert!(!wait_between_stripes(1500, &cancelled));
+        cancelled.store(false, Ordering::Release);
+        assert!(wait_between_stripes(0, &cancelled));
+    }
+    use composition_node_api::{ChannelContract, Raster, ViewerSink};
+
+    struct Preview(Mutex<Vec<(NodeId, Region, Vec<Pixel>)>>);
+    impl ViewerSink for Preview {
+        fn present(&self, node: NodeId, request: RenderRequest, raster: &Raster) -> Result<(), String> {
+            self.0.lock().unwrap().push((node, request.region, pixels_for_region(raster, request.region)?));
+            Ok(())
+        }
+    }
+
+    struct Writer(Mutex<Vec<(NodeId, Region, usize)>>);
+    impl ExternalSink for Writer {
+        fn write(&self, node: NodeId, request: RenderRequest, packet: &Packet) -> Result<(), String> {
+            let raster = packet.raster(RASTER_CHANNEL)?;
+            self.0.lock().unwrap().push((node, request.region, raster.pixels.len()));
+            Ok(())
+        }
+    }
+
+    fn setup() -> (PacketExecutor, NodeId, NodeId, NodeId, Arc<PreparedGraph>) {
+        let mut graph = Graph::new();
+        let reader = graph.add(NodeOp::Read { filename: "source".into(), first_frame: 1, last_frame: 3, before: BoundaryMode::Hold, after: BoundaryMode::Hold }, "Read").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        let mut target_format = RasterFormat::rgba32f(Some([4, 5]));
+        target_format.sample_format = SampleFormat::Unsigned16;
+        target_format.alpha_mode = AlphaMode::Straight;
+        let writer = graph.add(NodeOp::Write { filename: "output.png".into(), first_frame: 1, last_frame: 3, frame_increment: 2, format: Some(target_format), force_resolution: true, roi_rows: 2, delay: 0 , border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear }, "Write").unwrap();
+        graph.connect(reader, viewer, 0).unwrap();
+        graph.connect(reader, writer, 0).unwrap();
+        let mut settings = RenderSettings::for_output(viewer, 4, 5);
+        settings.last_frame = 3;
+        settings.stripe_rows = 2;
+        let prepared = Arc::new(PreparedGraph::new(graph, settings).unwrap());
+        let source_frame = Arc::new(Frame { width: 4, height: 5, pixels: vec![Pixel::from_straight([0.3, 0.5, 0.7, 1.0]); 20] });
+        let mut sources = super::super::FrameSources::default();
+        sources.insert(reader, source_frame);
+        let input = Arc::new(RegionSourceAdapter { source: Arc::new(sources) });
+        let executor = PacketExecutor::with_context(Arc::clone(&prepared), input, ExecutionContext::DiskExport).unwrap();
+        (executor, reader, viewer, writer, prepared)
+    }
+
+    #[test]
+    fn frame_context_selects_frame_without_modifying_prepared_graph() {
+        let (executor, reader, viewer, _writer, prepared) = setup();
+        let region = Region { x: 0, y: 0, width: 2, height: 2 };
+        let first = EvaluationContext::at_frame(1);
+        let third = EvaluationContext::at_frame(3);
+        assert!(executor.request_with_context(reader, 0, first, region).is_ok());
+        assert!(executor.request_with_context(reader, 0, third, region).is_ok());
+        let preview = Preview(Mutex::new(Vec::new()));
+        executor.view_region_with_context(viewer, third, region, &preview).unwrap();
+        assert_eq!(executor.cache_stats().entries, 2);
+        assert_eq!(prepared.render.frame, 1);
+    }
+
+    #[test]
+    fn drawing_outputs_carry_raster_and_structured_channels_together() {
+        let mut graph = Graph::new();
+        let curve = graph.add(NodeOp::poly_curve_default(), "Curve").unwrap();
+        let ramp = graph.add(NodeOp::ramp_default(), "Ramp").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(curve, viewer, 0).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(viewer, 32, 32)).unwrap());
+        let executor = PacketExecutor::new(Arc::clone(&prepared), Arc::new(RegionSourceAdapter { source: Arc::new(super::super::FrameSources::default()) })).unwrap();
+        let roi = Region { x:0,y:0,width:1,height:1 };
+        let curve_packet = executor.request_native_frame(curve, 0, prepared.render.frame, roi).unwrap();
+        let ramp_packet = executor.request_data_frame(ramp, 0, prepared.render.frame).unwrap();
+        assert!(matches!(curve_packet.channel("curve"), Some(Channel::Curve(data)) if data.vertices.len() == 3 && data.closed));
+        assert!(matches!(ramp_packet.channel("ramp"), Some(Channel::Ramp(data)) if data.mode == composition_core::RampMode::Linear));
+        assert!(curve_packet.raster(RASTER_CHANNEL).is_ok() && ramp_packet.raster(RASTER_CHANNEL).is_ok());
+        assert!(curve_packet.dirty().is_some() && ramp_packet.dirty().is_some());
+        assert!(executor.output_descriptions(curve).unwrap()[0].channels.iter().any(|channel| channel.contract == ChannelContract::Curve));
+        assert!(executor.output_descriptions(ramp).unwrap()[0].channels.iter().any(|channel| channel.contract == ChannelContract::Ramp));
+    }
+
+    #[test]
+    fn apply_ramp_preserves_curve_in_the_same_packet() {
+        let mut graph = Graph::new();
+        let curve = graph.add(NodeOp::poly_curve_default(), "Curve").unwrap();
+        let mut ramp_op = NodeOp::ramp_default();
+        if let NodeOp::Ramp { options, .. } = &mut ramp_op { options.apply = true; }
+        let ramp = graph.add(ramp_op, "Ramp").unwrap();
+        graph.connect(curve, ramp, 0).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(ramp,32,32)).unwrap());
+        let executor = PacketExecutor::new(prepared, Arc::new(RegionSourceAdapter { source: Arc::new(super::super::FrameSources::default()) })).unwrap();
+        let packet = executor.request_data_frame(ramp,0,1).unwrap();
+        assert!(packet.raster(RASTER_CHANNEL).is_ok());
+        assert!(matches!(packet.channel("curve"), Some(Channel::Curve(_))));
+        assert!(matches!(packet.channel("ramp"), Some(Channel::Ramp(_))));
+        let descriptions = executor.output_descriptions(ramp).unwrap();
+        assert!(descriptions[0].channels.iter().any(|channel| channel.contract == ChannelContract::Curve));
+        assert!(descriptions[0].channels.iter().any(|channel| channel.contract == ChannelContract::Ramp));
+    }
+
+    #[test]
+    fn viewer_has_no_outputs_and_requests_raster_to_display() {
+        let (executor, reader, viewer, _writer, prepared) = setup();
+        assert!(prepared.graph.node(viewer).unwrap().outputs.is_empty());
+        assert!(executor.output_descriptions(viewer).unwrap().is_empty());
+        let roi = Region { x: 1, y: 2, width: 2, height: 2 };
+        assert!(executor.request(viewer, 0, roi).unwrap_err().contains("no output"));
+        let preview = Preview(Mutex::new(Vec::new()));
+        executor.view_region_frame(viewer, 1, roi, &preview).unwrap();
+        executor.view_region_frame(viewer, 1, roi, &preview).unwrap();
+        let delivered = preview.0.lock().unwrap();
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[0].0, viewer);
+        assert_eq!(delivered[0].1, roi);
+        assert_eq!(delivered[0].2.len(), 4);
+        assert_eq!(delivered[0].2[0].straight(), [0.3, 0.5, 0.7, 1.0]);
+        assert!(executor.cache_stats().hits >= 1);
+        drop(delivered);
+        assert_eq!(executor.view_pixels_frame(viewer, 1, roi).unwrap().len(), 4);
+        let read_format = executor.output_descriptions(reader).unwrap();
+        assert_eq!(read_format[0].name, "raster");
+        assert!(matches!(&read_format[0].channels[0].contract, ChannelContract::Raster(format) if format.dimensions == Some([4, 5])));
+        let full = render_prepared_pull(prepared, Arc::new(RegionSourceAdapter { source: Arc::new({
+            let mut frames = super::super::FrameSources::default();
+            frames.insert(reader, Arc::new(Frame { width: 4, height: 5, pixels: vec![Pixel::from_straight([0.3, 0.5, 0.7, 1.0]); 20] }));
+            frames
+        }) })).unwrap();
+        assert_eq!(full.pixels.len(), 20);
+    }
+
+    #[test]
+    fn invert_and_exposure_pull_only_requested_roi_and_preserve_alpha() {
+        let mut graph = Graph::new();
+        let read = graph.add(NodeOp::Read { filename: "memory".into(), first_frame: 1, last_frame: 1, before: BoundaryMode::Hold, after: BoundaryMode::Hold }, "Read").unwrap();
+        let invert = graph.add(NodeOp::Invert, "Invert").unwrap();
+        let exposure = graph.add(NodeOp::Exposure { stops: 1.0 }, "Exposure").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(read, invert, 0).unwrap();
+        graph.connect(invert, exposure, 0).unwrap();
+        graph.connect(exposure, viewer, 0).unwrap();
+        let settings = RenderSettings::for_output(viewer, 2, 2);
+        let prepared = Arc::new(PreparedGraph::new(graph, settings).unwrap());
+        let mut frames = super::super::FrameSources::default();
+        frames.insert(read, Arc::new(Frame { width: 2, height: 2, pixels: vec![Pixel::from_straight([0.2, 0.4, 0.6, 0.5]); 4] }));
+        let source = Arc::new(RegionSourceAdapter { source: Arc::new(frames) });
+        let executor = PacketExecutor::new(prepared, source).unwrap();
+        let roi = Region { x: 1, y: 0, width: 1, height: 1 };
+        let packet = executor.request_frame(exposure, 0, 1, roi).unwrap();
+        let raster = packet.raster(RASTER_CHANNEL).unwrap();
+        assert_eq!(raster.region, roi);
+        assert_eq!(raster.pixels.len(), 1);
+        let rgba = raster.pixels[0].rgba;
+        for (actual, expected) in rgba.iter().zip([0.8, 0.6, 0.4, 0.5]) {
+            assert!((*actual - expected).abs() < 0.00001);
+        }
+        assert!(packet.dirty().is_some());
+        let metadata = packet.raster_info().expect("every evaluated raster output must provide raster info");
+        assert_eq!(metadata.format.dimensions, Some([2, 2]));
+        assert_eq!(metadata.format.pixel_aspect_ratio, Some(1.0));
+        assert_eq!(metadata.channel_count, 4);
+        let output = executor.output_descriptions(exposure).unwrap();
+        assert!(output[0].channels.iter().any(|channel| channel.name == "raster info"));
+        assert!(output[0].channels.iter().any(|value| value.name == DIRTY_CHANNEL));
+        let subscription = executor.subscribe_viewer(viewer).unwrap();
+        let revision = executor.mark_output_dirty(read, 0, Some(1), Some(roi)).unwrap();
+        assert_eq!(subscription.try_recv().unwrap().revision, revision);
+        let presented = executor.view_pixels_frame(viewer, 1, roi).unwrap();
+        assert_eq!(presented.len(), 1);
+    }
+
+    #[test]
+    fn dirty_channel_notifies_the_subscribed_viewer() {
+        let (executor, reader, viewer, _writer, _prepared) = setup();
+        let source_events = executor.subscribe_output(reader, 0).unwrap();
+        let viewer_events = executor.subscribe_viewer(viewer).unwrap();
+        let region = Region { x: 0, y: 0, width: 4, height: 2 };
+        let revision = executor.mark_output_dirty(reader, 0, Some(1), Some(region)).unwrap();
+        let source_event = source_events.try_recv().unwrap();
+        let viewer_event = viewer_events.try_recv().unwrap();
+        assert_eq!(source_event.output, Some(0));
+        assert_eq!(viewer_event.output, None);
+        assert_eq!(source_event.revision, revision);
+        assert_eq!(viewer_event.timestamp_unix_ns, source_event.timestamp_unix_ns);
+        assert!(source_event.timestamp_unix_ns > 0);
+        let output = executor.request_frame(reader, 0, 1, region).unwrap();
+        assert_eq!(output.dirty().unwrap().revision, revision);
+    }
+
+    #[test]
+    fn writer_preview_is_black_until_a_stripe_is_rendered() {
+        let (executor, _reader, _viewer, writer, _prepared) = setup();
+        let first = Region { x: 0, y: 0, width: 4, height: 2 };
+        let pending = Region { x: 0, y: 2, width: 4, height: 2 };
+        let before = executor.rgba_region_frame(writer, 0, 1, first).unwrap();
+        assert!(before.iter().all(|pixel| pixel.straight() == [0.0, 0.0, 0.0, 1.0]));
+        let events = executor.subscribe_output(writer, 0).unwrap();
+        let sink = Writer(Mutex::new(Vec::new()));
+        assert!(executor.write_region_frame(writer, 1, first, &sink).unwrap());
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.region, Some(first));
+        assert!(event.timestamp_unix_ns > 0);
+        let calculated = executor.rgba_region_frame(writer, 0, 1, first).unwrap();
+        assert_eq!(calculated[0].straight(), [0.3, 0.5, 0.7, 1.0]);
+        let not_calculated = executor.rgba_region_frame(writer, 0, 1, pending).unwrap();
+        assert!(not_calculated.iter().all(|pixel| pixel.straight() == [0.0, 0.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn preview_writer_computes_stripes_notifies_viewer_and_does_not_write_to_sink() {
+        let (disk_executor, _reader, viewer, writer, original) = setup();
+        let mut graph = original.graph.clone();
+        graph.connect(writer, viewer, 0).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, original.render.clone()).unwrap());
+        let source = Arc::clone(&disk_executor.source);
+        let executor = PacketExecutor::with_context(prepared, source, ExecutionContext::Preview).unwrap();
+        assert!(!executor.has_writer_preview_data(writer, 1));
+        let notifications = executor.subscribe_viewer(viewer).unwrap();
+        let initial = Region { x: 0, y: 0, width: 4, height: 2 };
+        let bottom = Region { x: 0, y: 2, width: 4, height: 2 };
+        assert_eq!(executor.view_pixels_frame(viewer, 1, initial).unwrap()[0].straight(), [0.0, 0.0, 0.0, 1.0]);
+        assert!(executor.preview_write_region_frame(writer, 1, initial).unwrap());
+        assert!(executor.has_writer_preview_data(writer, 1));
+        assert!(!executor.has_writer_preview_data(writer, 2));
+        let event = notifications.try_recv().unwrap();
+        assert_eq!(event.region, None);
+        assert_eq!(event.frame, Some(1));
+        assert!(event.timestamp_unix_ns > 0);
+        assert_eq!(executor.view_pixels_frame(viewer, 1, initial).unwrap()[0].straight(), [0.3, 0.5, 0.7, 1.0]);
+        assert_eq!(executor.view_pixels_frame(viewer, 1, bottom).unwrap()[0].straight(), [0.0, 0.0, 0.0, 1.0]);
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(executor.preview_write_frame_at(writer, 1, &cancelled).unwrap(), 3);
+        assert_eq!(executor.view_pixels_frame(viewer, 1, bottom).unwrap()[0].straight(), [0.3, 0.5, 0.7, 1.0]);
+        assert!(executor.write_frame_at(writer, 1, &Writer(Mutex::new(Vec::new()))).is_err());
+    }
+
+    #[test]
+    fn downstream_dirty_does_not_evict_full_frame_ofx_cache() {
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::ImageInput, "Input").unwrap();
+        let effect = graph.add(NodeOp::Ofx { plugin_identifier: "unloaded".into(), plugin_path: "unloaded.ofx".into(), inputs: 1, input_names: Vec::new(), parameter_layout: Vec::new(), parameters: Default::default(), controls_description: String::new() }, "OFX").unwrap();
+        let output = graph.add(NodeOp::Output, "Output").unwrap();
+        graph.connect(source, effect, 0).unwrap();
+        graph.connect(effect, output, 0).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(output, 2, 2)).unwrap());
+        let executor = PacketExecutor::new(prepared, Arc::new(RegionSourceAdapter { source: Arc::new(super::super::FrameSources::default()) })).unwrap();
+        let previous = executor.source_generation.load(Ordering::Acquire);
+        executor.mark_output_dirty(output, 0, None, None).unwrap();
+        assert_eq!(executor.source_generation.load(Ordering::Acquire), previous);
+        executor.mark_output_dirty(source, 0, None, None).unwrap();
+        assert!(executor.source_generation.load(Ordering::Acquire) > previous);
+    }
+
+    #[test]
+    fn write_declares_requested_raster_and_streams_selected_frames() {
+        let (executor, _reader, _viewer, writer, _prepared) = setup();
+        let outputs = executor.output_descriptions(writer).unwrap();
+        assert_eq!(outputs.len(), 1);
+        assert!(outputs[0].channels.iter().any(|channel| channel.name == "raster info"));
+        assert!(outputs[0].channels.iter().any(|channel| channel.name == DIRTY_CHANNEL && channel.contract == ChannelContract::Dirty));
+        assert!(matches!(&outputs[0].channels[0].contract, ChannelContract::Raster(format) if format.sample_format == SampleFormat::Unsigned16 && format.dimensions == Some([4, 5])));
+        let sink = Writer(Mutex::new(Vec::new()));
+        assert_eq!(executor.write_frame_at(writer, 1, &sink).unwrap(), 3);
+        assert_eq!(executor.write_frame_at(writer, 2, &sink).unwrap(), 0);
+        assert_eq!(executor.write_frame_at(writer, 3, &sink).unwrap(), 3);
+        let rows = sink.0.lock().unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].1, Region { x: 0, y: 0, width: 4, height: 2 });
+        assert_eq!(rows[1].1, Region { x: 0, y: 2, width: 4, height: 2 });
+        assert_eq!(rows[2].1, Region { x: 0, y: 4, width: 4, height: 1 });
+        assert_eq!(rows[2].2, 4);
+    }
+}
+
+#[cfg(test)]
+mod container_render_tests {
+    use super::*;
+    use composition_core::{new_container_operation, BoundaryMode, Frame, Pixel};
+
+    #[test]
+    fn pass_through_container_preserves_alpha_and_partial_region() {
+        let mut graph = Graph::new();
+        let reader = graph.add(NodeOp::Read { filename: "memory".into(), first_frame: 1, last_frame: 1, before: BoundaryMode::Hold, after: BoundaryMode::Hold }, "Read").unwrap();
+        let container = graph.add(new_container_operation(), "Container").unwrap();
+        graph.connect(reader, container, 0).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(container, 3, 2)).unwrap());
+        let mut sources = super::super::FrameSources::default();
+        let input = vec![Pixel { rgba: [0.0, 0.0, 0.0, 0.0] }, Pixel { rgba: [0.2, 0.3, 0.4, 0.5] }, Pixel { rgba: [0.8, 0.6, 0.2, 1.0] }, Pixel { rgba: [0.0; 4] }, Pixel { rgba: [0.1, 0.2, 0.3, 1.0] }, Pixel { rgba: [0.0; 4] }];
+        sources.insert(reader, Arc::new(Frame { width: 3, height: 2, pixels: input.clone() }));
+        let executor = PacketExecutor::new(prepared, Arc::new(super::super::RegionSourceAdapter { source: Arc::new(sources) })).unwrap();
+        let region = Region { x: 1, y: 0, width: 2, height: 2 };
+        let result = executor.rgba_region_frame(container, 0, 1, region).unwrap();
+        assert_eq!(result.iter().map(|p| p.rgba).collect::<Vec<_>>(), vec![input[1].rgba, input[2].rgba, input[4].rgba, input[5].rgba]);
+    }
+
+    #[test]
+    fn nested_container_evaluates_internal_invert() {
+        let mut graph = Graph::new();
+        let reader = graph.add(NodeOp::Read { filename: "memory".into(), first_frame: 1, last_frame: 1, before: BoundaryMode::Hold, after: BoundaryMode::Hold }, "Read").unwrap();
+        let outer = graph.add(new_container_operation(), "Outer").unwrap();
+        graph.connect(reader, outer, 0).unwrap();
+        let mut inside = graph.scoped(&[outer]).unwrap();
+        let nested = inside.add(new_container_operation(), "Inner").unwrap();
+        let input = inside.nodes().iter().find(|node| matches!(node.op, NodeOp::ContainerInput { .. })).unwrap().id;
+        let output = inside.nodes().iter().find(|node| matches!(node.op, NodeOp::ContainerOutput { .. })).unwrap().id;
+        inside.connect(input, nested, 0).unwrap();
+        inside.connect(nested, output, 0).unwrap();
+        graph.update_container(&[outer], inside).unwrap();
+        let mut deepest = graph.scoped(&[outer, nested]).unwrap();
+        let input = deepest.nodes().iter().find(|node| matches!(node.op, NodeOp::ContainerInput { .. })).unwrap().id;
+        let output = deepest.nodes().iter().find(|node| matches!(node.op, NodeOp::ContainerOutput { .. })).unwrap().id;
+        let invert = deepest.add(NodeOp::Invert, "Invert").unwrap();
+        deepest.connect(input, invert, 0).unwrap();
+        deepest.connect(invert, output, 0).unwrap();
+        graph.update_container(&[outer, nested], deepest).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(outer, 1, 1)).unwrap());
+        let mut sources = super::super::FrameSources::default();
+        sources.insert(reader, Arc::new(Frame { width: 1, height: 1, pixels: vec![Pixel { rgba: [0.1, 0.2, 0.3, 0.5] }] }));
+        let executor = PacketExecutor::new(prepared, Arc::new(super::super::RegionSourceAdapter { source: Arc::new(sources) })).unwrap();
+        let output = executor.rgba_region_frame(outer, 0, 1, Region { x: 0, y: 0, width: 1, height: 1 }).unwrap();
+        for (actual, expected) in output[0].rgba.iter().zip([0.4, 0.3, 0.2, 0.5]) { assert!((actual - expected).abs() < 0.000001); }
+    }
+}

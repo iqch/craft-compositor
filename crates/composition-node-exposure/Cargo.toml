@@ -1,0 +1,10 @@
+[package]
+name = "composition-node-exposure"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Independent pixel-local Exposure kernel"
+
+[dependencies]
+composition-core.workspace = true
+composition-node-api.workspace = true

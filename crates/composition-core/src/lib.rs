@@ -1,0 +1,1632 @@
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt;
+
+const MAX_NODES: usize = 1_024;
+
+pub type NodeId = u64;
+
+pub fn default_writer_roi_rows() -> u32 { 16 }
+pub fn default_writer_force_resolution() -> bool { true }
+pub fn default_generator_width() -> u32 { 1920 }
+pub fn default_generator_height() -> u32 { 1080 }
+pub fn default_checkerboard_cell_size() -> f32 { 64.0 }
+pub fn default_fit_background() -> [f32; 4] { [0.0, 0.0, 0.0, 0.0] }
+
+mod raster;
+mod onscreen;
+mod color_ops;
+mod drawing;
+pub use drawing::{GeneratorOptions, ShapeMode, RampMode, RampVertex, RampData, PolyData, StrokeJoin, gradient_color, gradient_stops, RampOutput, CurveInsertion, curve_insertion, conical_position, ramp_stops, ramp_color, seed_conical_vertices};
+pub use color_ops::{color_correct_pixel, grade_pixel, merge_pixel};
+pub use raster::{AlphaMode, RasterFormat, RasterInfo, SampleFormat};
+pub use onscreen::{ofx_hidden_parameters, parse_ofx_controls, OnscreenControl, OnscreenControlKind, OnscreenGizmo, OnscreenGizmoLayer, OnscreenGizmoShape};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryMode {
+    Hold,
+    Loop,
+    Bounce,
+    Black,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeOperation {
+    Over,
+    Behind,
+    Plus,
+    Multiply,
+    Screen,
+    Difference,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeFormatSource {
+    A,
+    #[default]
+    B,
+}
+
+impl MergeFormatSource {
+    pub fn input_index(self) -> usize {
+        match self { Self::A => 0, Self::B => 1 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitMode {
+    Fit,
+    Fill,
+    Unscaled,
+    #[serde(rename = "vfit", alias = "v_fit")]
+    VFit,
+    #[serde(rename = "hfit", alias = "h_fit")]
+    HFit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitAlign {
+    Start,
+    Center,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitBorderMode {
+    Color,
+    Clamp,
+    Periodic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterpolationMode {
+    NearestPoint,
+    Bilinear,
+    Bicubic,
+}
+
+fn default_fit_border() -> FitBorderMode { FitBorderMode::Color }
+fn default_fit_interpolation() -> InterpolationMode { InterpolationMode::Bilinear }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NodeOp {
+    Solid { rgba: [f32; 4] },
+    Background { rgba: [f32; 4], #[serde(default = "default_generator_width")] width: u32, #[serde(default = "default_generator_height")] height: u32 },
+    Checkerboard { color_a: [f32; 4], color_b: [f32; 4], #[serde(default = "default_checkerboard_cell_size")] cell_size: f32, #[serde(default = "default_generator_width")] width: u32, #[serde(default = "default_generator_height")] height: u32 },
+    Fit { mode: FitMode, align: FitAlign, border: FitBorderMode, #[serde(default = "default_fit_background")] bgcolor: [f32; 4], #[serde(default = "default_fit_interpolation")] interpolation: InterpolationMode, #[serde(default = "default_generator_width")] width: u32, #[serde(default = "default_generator_height")] height: u32 },
+    Crop { x: u32, y: u32, width: u32, height: u32 },
+    Shape { mode: ShapeMode, rgba: [f32; 4], corner_one: [f32; 2], corner_two: [f32; 2], #[serde(flatten)] options: GeneratorOptions },
+    Ramp { mode: RampMode, gradient: RampData, #[serde(flatten)] options: GeneratorOptions },
+    PolyCurve { curve: PolyData, fill: [f32; 4], stroke: [f32; 4], stroke_width: f32, join: StrokeJoin, #[serde(flatten)] options: GeneratorOptions },
+    Pan { #[serde(default)] zoom_origin: [f32; 2], #[serde(default)] zoom: f32, #[serde(default)] zoom_neutral: f32, #[serde(default, rename = "move")] move_by: [f32; 2] },
+    ImageInput,
+    Read { filename: String, first_frame: i32, last_frame: i32, before: BoundaryMode, after: BoundaryMode },
+    Exposure { stops: f32 },
+    Invert,
+    Grade {
+        black_point: [f32; 3], white_point: [f32; 3], lift: [f32; 3], gain: [f32; 3],
+        multiply: [f32; 3], offset: [f32; 3], gamma: [f32; 3],
+        clamp_black: bool, clamp_white: bool, mix: f32,
+    },
+    ColorCorrect { saturation: f32, contrast: f32, gamma: f32, gain: f32, offset: f32, mix: f32 },
+    Over,
+    Merge { operation: MergeOperation, mix: f32, #[serde(default)] format_source: MergeFormatSource, #[serde(default)] swap: bool },
+    Viewer,
+    Output,
+    Write { filename: String, first_frame: i32, last_frame: i32, frame_increment: u32, #[serde(default)] format: Option<RasterFormat>, #[serde(default = "default_writer_force_resolution")] force_resolution: bool, #[serde(default = "default_writer_roi_rows")] roi_rows: u32, #[serde(default)] delay: u64, #[serde(default = "default_fit_border")] border: FitBorderMode, #[serde(default = "default_fit_interpolation")] interpolation: InterpolationMode },
+    Placeholder { inputs: usize, outputs: usize },
+    Container { inputs: usize, outputs: usize, content: serde_json::Value },
+    ContainerInput { index: usize },
+    ContainerOutput { index: usize },
+    Ofx { plugin_identifier: String, plugin_path: String, inputs: usize, #[serde(default)] input_names: Vec<String>, #[serde(default)] parameter_layout: Vec<OfxParameterLayout>, #[serde(default)] parameters: std::collections::BTreeMap<String, serde_json::Value>, #[serde(default, skip_serializing_if = "String::is_empty")] controls_description: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfxParameterLayout {
+    pub name: String,
+    pub parameter_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choice_options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choice_order: Vec<i32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub page_children: Vec<String>,
+}
+
+pub fn new_container_operation() -> NodeOp {
+    let mut graph = Graph::new();
+    let input = graph.add(NodeOp::ContainerInput { index: 0 }, "Input 1").expect("valid container input");
+    let output = graph.add(NodeOp::ContainerOutput { index: 0 }, "Output 1").expect("valid container output");
+    graph.connect(input, output, 0).expect("valid initial container connection");
+    NodeOp::Container { inputs: 1, outputs: 1, content: serde_json::json!({ "graph": graph }) }
+}
+
+impl NodeOp {
+    pub fn input_name(&self, index: usize) -> String {
+        if let Self::Ofx { input_names, .. } = self {
+            if let Some(name) = input_names.get(index).filter(|name| !name.trim().is_empty()) { return name.clone(); }
+        }
+        if let Self::Container { content, .. } = self {
+            if let Ok(graph) = Graph::from_container_content(content) {
+                if let Some(name) = graph.nodes().iter().find(|node| matches!(node.op, Self::ContainerInput { index: slot } if slot == index)).map(|node| node.name.as_str()) { return name.to_owned(); }
+            }
+        }
+        if self.input_count() == 1 { return "Source".into(); }
+        if matches!(self, Self::Merge { .. } | Self::Over | Self::Fit { .. }) {
+            return match index { 0 => "A".into(), 1 => "B".into(), _ => format!("Input {}", index + 1) };
+        }
+        format!("Input {}", index + 1)
+    }
+
+    pub fn grade_default() -> Self {
+        Self::Grade {
+            black_point: [0.0; 3], white_point: [1.0; 3], lift: [0.0; 3], gain: [1.0; 3],
+            multiply: [1.0; 3], offset: [0.0; 3], gamma: [1.0; 3],
+            clamp_black: true, clamp_white: false, mix: 1.0,
+        }
+    }
+
+    pub fn merge_default() -> Self {
+        Self::Merge { operation: MergeOperation::Over, mix: 1.0, format_source: MergeFormatSource::B, swap: false }
+    }
+
+    pub fn color_correct_default() -> Self {
+        Self::ColorCorrect { saturation: 1.0, contrast: 1.0, gamma: 1.0, gain: 1.0, offset: 0.0, mix: 1.0 }
+    }
+
+    pub fn fit_default() -> Self {
+        Self::Fit {
+            mode: FitMode::Fit,
+            align: FitAlign::Center,
+            border: FitBorderMode::Color,
+            bgcolor: default_fit_background(),
+            interpolation: default_fit_interpolation(),
+            width: default_generator_width(),
+            height: default_generator_height(),
+        }
+    }
+
+    pub fn generator_options(&self) -> Option<&GeneratorOptions> {
+        match self { Self::Shape { options, .. } | Self::Ramp { options, .. } | Self::PolyCurve { options, .. } => Some(options), _ => None }
+    }
+
+    pub fn shape_default() -> Self { Self::Shape { mode: ShapeMode::Box, rgba: [1.0; 4], corner_one: [100.0, 100.0], corner_two: [500.0, 400.0], options: GeneratorOptions::default() } }
+    pub fn ramp_default() -> Self { Self::Ramp { mode: RampMode::Linear, gradient: RampData::default(), options: GeneratorOptions::default() } }
+    pub fn poly_curve_default() -> Self { Self::PolyCurve { curve: PolyData::default(), fill: [1.0; 4], stroke: [0.0, 0.0, 0.0, 1.0], stroke_width: 2.0, join: StrokeJoin::Round, options: GeneratorOptions::default() } }
+
+    pub fn crop_default() -> Self {
+        Self::Crop { x: 0, y: 0, width: 0, height: 0 }
+    }
+
+    pub fn pan_default() -> Self {
+        Self::Pan { zoom_origin: [0.0, 0.0], zoom: 1.0, zoom_neutral: 1.0, move_by: [0.0, 0.0] }
+    }
+
+    pub fn onscreen_controls(&self) -> Vec<OnscreenControl> {
+        match self {
+            Self::Crop { .. } => vec![
+                OnscreenControl { parameter: "corner_one".into(), label: String::new(), kind: OnscreenControlKind::Point, default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Crosshair, layer: OnscreenGizmoLayer::Above }) },
+                OnscreenControl { parameter: "corner_two".into(), label: String::new(), kind: OnscreenControlKind::Point, default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Crosshair, layer: OnscreenGizmoLayer::Above }) },
+            ],
+            Self::Pan { .. } => vec![
+                OnscreenControl { parameter: "zoom_origin".into(), label: "Zoom Origin".into(), kind: OnscreenControlKind::Point, default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Crosshair, layer: OnscreenGizmoLayer::Above }) },
+                OnscreenControl { parameter: "move".into(), label: "Move".into(), kind: OnscreenControlKind::Point, default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Crosshair, layer: OnscreenGizmoLayer::Above }) },
+                OnscreenControl { parameter: "zoom".into(), label: "Zoom".into(), kind: OnscreenControlKind::Slider { min: -10.0, max: 10.0 }, default_position: Some([0.12, 0.12]), gizmo: None },
+            ],
+            Self::Ofx { parameters, controls_description, .. } => onscreen::parse_ofx_controls(controls_description, parameters).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn input_count(&self) -> usize {
+        match self {
+            Self::Solid { .. } | Self::ImageInput | Self::Read { .. } | Self::ContainerInput { .. } => 0,
+            Self::Background { .. } | Self::Checkerboard { .. } => 1,
+            Self::Fit { .. } | Self::Over | Self::Merge { .. } => 2,
+            Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } => *inputs,
+            _ => 1,
+        }
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        if let Some(options) = self.generator_options() { options.validate().map_err(Error::Invalid)?; }
+        match self {
+            Self::Shape { rgba, corner_one, corner_two, .. } => { drawing::validate_color(*rgba).map_err(Error::Invalid)?; drawing::validate_point(*corner_one).map_err(Error::Invalid)?; drawing::validate_point(*corner_two).map_err(Error::Invalid)?; }
+            Self::Ramp { gradient, .. } => gradient.validate().map_err(Error::Invalid)?,
+            Self::PolyCurve { curve, fill, stroke, stroke_width, .. } => { curve.validate().map_err(Error::Invalid)?; drawing::validate_color(*fill).map_err(Error::Invalid)?; drawing::validate_color(*stroke).map_err(Error::Invalid)?; if !stroke_width.is_finite() || !(0.0..=32768.0).contains(stroke_width) { return Err(Error::Invalid("invalid PolyCurve stroke width".into())); } }
+            Self::Solid { rgba } => {
+                if rgba.iter().any(|v| !v.is_finite()) || !(0.0..=1.0).contains(&rgba[3]) {
+                    return Err(Error::Invalid("solid RGBA must be finite and alpha in [0, 1]".into()));
+                }
+            }
+            Self::Background { rgba, width, height } => {
+                if rgba.iter().any(|v| !v.is_finite()) || !(0.0..=1.0).contains(&rgba[3]) || *width == 0 || *height == 0 {
+                    return Err(Error::Invalid("background requires finite RGBA, alpha in [0, 1], width > 0, height > 0".into()));
+                }
+            }
+            Self::Checkerboard { color_a, color_b, cell_size, width, height } => {
+                if color_a.iter().any(|v| !v.is_finite()) || color_b.iter().any(|v| !v.is_finite()) || !(0.0..=1.0).contains(&color_a[3]) || !(0.0..=1.0).contains(&color_b[3]) || !cell_size.is_finite() || *cell_size <= 0.0 || *width == 0 || *height == 0 {
+                    return Err(Error::Invalid("checkerboard requires finite colors, alpha in [0, 1], cell size > 0, width > 0, height > 0".into()));
+                }
+            }
+            Self::Fit { bgcolor, width, height, .. } => {
+                if bgcolor.iter().any(|v| !v.is_finite()) || !(0.0..=1.0).contains(&bgcolor[3]) || *width == 0 || *height == 0 {
+                    return Err(Error::Invalid("fit requires finite background color, alpha in [0, 1], width > 0, height > 0".into()));
+                }
+            }
+            Self::Crop { x, y, width, height } if *x > 32768 || *y > 32768 || *width > 32768 || *height > 32768 => {
+                return Err(Error::Invalid("Crop coordinates and sizes must be within 0..32768".into()));
+            }
+            Self::Pan { zoom_origin, zoom, zoom_neutral, move_by } => {
+                if !(-10.0..=10.0).contains(zoom) || ![0.0, 1.0].contains(zoom_neutral) || !zoom.is_finite() || zoom_origin.iter().chain(move_by.iter()).any(|value| !value.is_finite()) {
+                    return Err(Error::Invalid("Pan requires finite coordinates, zoom within [-10, 10], and a supported zoom neutral".into()));
+                }
+            }
+            Self::Read { first_frame, last_frame, .. } if last_frame < first_frame => {
+                return Err(Error::Invalid("Read last frame precedes first frame".into()));
+            }
+            Self::Write { first_frame, last_frame, frame_increment, .. } if last_frame < first_frame || *frame_increment == 0 => {
+                return Err(Error::Invalid("Write requires an ordered frame range and positive frame increment".into()));
+            }
+            Self::Write { roi_rows, .. } if *roi_rows == 0 || *roi_rows > 256 => {
+                return Err(Error::Invalid("Write ROI height must be within 1..256".into()));
+            }
+            Self::Write { delay, .. } if *delay > 60_000 => {
+                return Err(Error::Invalid("Write experimental delay must be within 0..60000 ms".into()));
+            }
+            Self::Write { format: Some(format), .. } => {
+                format.validate().map_err(Error::Invalid)?;
+            }
+            Self::Exposure { stops } if !stops.is_finite() || !(-32.0..=32.0).contains(stops) => {
+                return Err(Error::Invalid("exposure must be finite and in [-32, 32]".into()));
+            }
+            Self::Merge { mix, .. } if !mix.is_finite() || !(0.0..=1.0).contains(mix) => {
+                return Err(Error::Invalid("Merge mix must be in [0, 1]".into()));
+            }
+            Self::Grade { black_point, white_point, lift, gain, multiply, offset, gamma, mix, .. } => {
+                if [black_point, white_point, lift, gain, multiply, offset, gamma].iter().any(|values| values.iter().any(|v| !v.is_finite())) || gamma.iter().any(|v| *v <= 0.0) || !mix.is_finite() || !(0.0..=1.0).contains(mix) {
+                    return Err(Error::Invalid("Grade parameters must be finite, gamma positive, mix in [0, 1]".into()));
+                }
+            }
+            Self::Container { inputs, outputs, .. } if *inputs > 64 || *outputs == 0 || *outputs > 64 => {
+                return Err(Error::Invalid("Container socket counts must be within 0..64 inputs and 1..64 outputs".into()));
+            }
+            Self::ContainerInput { index } | Self::ContainerOutput { index } if *index >= 64 => {
+                return Err(Error::Invalid("Container boundary index must be below 64".into()));
+            }
+            Self::Placeholder { inputs, outputs } if *inputs > 64 || *outputs == 0 || *outputs > 64 => {
+                return Err(Error::Invalid("Placeholder exceeds supported socket limits".into()));
+            }
+            Self::Ofx { plugin_identifier, plugin_path, inputs, .. } if plugin_identifier.is_empty() || plugin_path.is_empty() || *inputs > 64 => {
+                return Err(Error::Invalid("invalid OFX plugin description".into()));
+            }
+            Self::ColorCorrect { saturation, contrast, gamma, gain, offset, mix } => {
+                if [saturation, contrast, gamma, gain, offset, mix].iter().any(|v| !v.is_finite()) || *gamma <= 0.0 || *contrast <= 0.0 || !(0.0..=1.0).contains(mix) {
+                    return Err(Error::Invalid("ColorCorrect requires finite parameters, positive gamma/contrast, mix in [0, 1]".into()));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputKind {
+    #[default]
+    RgbaImage,
+    Image,
+    Scalar,
+    Geometry,
+    Metadata,
+    Curve,
+    Ramp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutputPort {
+    pub name: String,
+    #[serde(default)]
+    pub kind: OutputKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReferenceOrigin {
+    pub path: String,
+    pub namespace: String,
+    pub source_node_id: NodeId,
+}
+
+fn ensure_drawing_output(op: &NodeOp, outputs: &mut Vec<OutputPort>) {
+    if matches!(op, NodeOp::PolyCurve { .. } | NodeOp::Ramp { .. }) {
+        *outputs = vec![OutputPort { name: "raster".into(), kind: OutputKind::RgbaImage }];
+    }
+}
+
+fn default_output_ports() -> Vec<OutputPort> {
+    vec![OutputPort { name: "RGBA".into(), kind: OutputKind::RgbaImage }]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Node {
+    pub id: NodeId,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub disabled: bool,
+    pub op: NodeOp,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub animation: std::collections::BTreeMap<String, std::collections::BTreeMap<i32, serde_json::Value>>,
+    pub inputs: Vec<Option<NodeId>>,
+    #[serde(default)]
+    pub input_outputs: Vec<usize>,
+    #[serde(default = "default_output_ports")]
+    pub outputs: Vec<OutputPort>,
+    #[serde(default)]
+    pub reference: Option<ReferenceOrigin>,
+}
+
+fn parameter_fields(operation: &NodeOp) -> std::collections::BTreeMap<String, serde_json::Value> {
+    if let NodeOp::Ofx { parameters, .. } = operation { return parameters.clone(); }
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::to_value(operation) else { return Default::default(); };
+    for name in ["kind", "content", "inputs", "outputs", "plugin_identifier", "plugin_path", "input_names", "parameter_layout", "controls_description"] { fields.remove(name); }
+    fields.into_iter().collect()
+}
+
+fn override_operation(operation: &NodeOp, parameters: &std::collections::BTreeMap<String, serde_json::Value>) -> Result<NodeOp, String> {
+    let mut original = serde_json::to_value(operation).map_err(|error| error.to_string())?;
+    let fields = original.as_object_mut().ok_or("node parameters require an object")?;
+    let target = if matches!(operation, NodeOp::Ofx { .. }) { fields.get_mut("parameters").and_then(serde_json::Value::as_object_mut).ok_or("OpenFX parameters must be an object")? } else { fields };
+    for (key, value) in parameters {
+        if !target.contains_key(key) { return Err(format!("unknown parameter {key}")); }
+        target.insert(key.clone(), value.clone());
+    }
+    serde_json::from_value::<NodeOp>(original).map_err(|error| error.to_string())
+}
+
+fn interpolate_parameter(left: &serde_json::Value, right: &serde_json::Value, fraction: f64) -> serde_json::Value {
+    if let (Some(a), Some(b)) = (left.as_f64(), right.as_f64()) {
+        let value = a + (b - a) * fraction;
+        if (left.is_i64() || left.is_u64()) && (right.is_i64() || right.is_u64()) {
+            return serde_json::json!(value.round() as i64);
+        }
+        return serde_json::json!(value);
+    }
+    if let (Some(a), Some(b)) = (left.as_array(), right.as_array()) {
+        if a.len() == b.len() && a.iter().all(serde_json::Value::is_number) && b.iter().all(serde_json::Value::is_number) {
+            return serde_json::Value::Array(a.iter().zip(b).map(|(x, y)| interpolate_parameter(x, y, fraction)).collect());
+        }
+    }
+    left.clone()
+}
+
+impl Node {
+    pub fn parameter_values_at(&self, frame: i32) -> std::collections::BTreeMap<String, serde_json::Value> {
+        parameter_fields(&self.operation_at(frame))
+    }
+
+    pub fn operation_at(&self, frame: i32) -> NodeOp {
+        if self.animation.is_empty() { return self.op.clone(); }
+        let mut changed = std::collections::BTreeMap::new();
+        for (name, keys) in &self.animation {
+            if keys.is_empty() { continue; }
+            let value = if let Some(value) = keys.get(&frame) { value.clone() } else {
+                let previous = keys.range(..frame).next_back();
+                let next = keys.range(frame..).next();
+                match (previous, next) {
+                    (Some((a, left)), Some((b, right))) if b > a => interpolate_parameter(left, right, (i64::from(frame) - i64::from(*a)) as f64 / (i64::from(*b) - i64::from(*a)) as f64),
+                    (Some((_, left)), _) => left.clone(),
+                    (_, Some((_, right))) => right.clone(),
+                    _ => continue,
+                }
+            };
+            changed.insert(name.clone(), value);
+        }
+        override_operation(&self.op, &changed).unwrap_or_else(|_| self.op.clone())
+    }
+
+    pub fn with_keyframe_value(&self, name: &str, value: serde_json::Value, frame: i32) -> Result<Self, String> {
+        if !parameter_fields(&self.op).contains_key(name) { return Err(format!("unknown parameter {name}")); }
+        let mut updated = self.clone();
+        updated.animation.entry(name.to_owned()).or_default().insert(frame, value.clone());
+        override_operation(&updated.op, &std::collections::BTreeMap::from([(name.to_owned(), value)]))?.validate().map_err(|error| error.to_string())?;
+        Ok(updated)
+    }
+
+    pub fn with_preset_values(&self, values: &std::collections::BTreeMap<String, serde_json::Value>, frame: i32) -> Result<Self, String> {
+        let available = self.parameter_values_at(frame);
+        let mut updated = self.clone();
+        let mut direct = std::collections::BTreeMap::new();
+        for (name, value) in values {
+            if !available.contains_key(name) { continue; }
+            if let Some(track) = updated.animation.get_mut(name) {
+                if !track.is_empty() { track.insert(frame, value.clone()); continue; }
+            }
+            direct.insert(name.clone(), value.clone());
+        }
+        let applicable = values.iter().filter(|(name, _)| available.contains_key(*name)).map(|(name, value)| (name.clone(), value.clone())).collect();
+        let typed = override_operation(&self.op, &applicable)?;
+        typed.validate().map_err(|error| error.to_string())?;
+        updated.op = override_operation(&updated.op, &direct)?;
+        updated.op.validate().map_err(|error| error.to_string())?;
+        updated.operation_at(frame).validate().map_err(|error| error.to_string())?;
+        Ok(updated)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetachMode {
+    All,
+    Outputs,
+    Inputs,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "GraphWire")]
+pub struct Graph {
+    pub version: u32,
+    next_id: NodeId,
+    nodes: Vec<Node>,
+}
+
+#[derive(Deserialize)]
+struct GraphWire { version: u32, next_id: NodeId, nodes: Vec<Node> }
+
+impl From<GraphWire> for Graph {
+    fn from(mut wire: GraphWire) -> Self {
+        let drawing_nodes: HashSet<NodeId> = wire.nodes.iter().filter(|node| matches!(node.op, NodeOp::PolyCurve { .. } | NodeOp::Ramp { .. })).map(|node| node.id).collect();
+        for node in &mut wire.nodes {
+            ensure_drawing_output(&node.op, &mut node.outputs);
+            for (slot, input) in node.inputs.iter().enumerate() {
+                if input.is_some_and(|id| drawing_nodes.contains(&id)) {
+                    if let Some(output) = node.input_outputs.get_mut(slot) { *output = 0; }
+                }
+            }
+        }
+        Self { version: wire.version, next_id: wire.next_id, nodes: wire.nodes }
+    }
+}
+
+impl Default for Graph {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Graph {
+    pub fn new() -> Self {
+        Self { version: 1, next_id: 1, nodes: Vec::new() }
+    }
+
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    pub fn node(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.iter().find(|node| node.id == id)
+    }
+
+    pub fn add(&mut self, op: NodeOp, name: impl Into<String>) -> Result<NodeId, Error> {
+        op.validate()?;
+        if self.nodes.len() >= MAX_NODES {
+            return Err(Error::Invalid(format!("graph limit: {MAX_NODES} nodes")));
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).ok_or_else(|| Error::Invalid("node ID overflow".into()))?;
+        let mut outputs = default_output_ports();
+        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. }) {
+            outputs[0].name = "raster".into();
+        }
+        // Viewer is a terminal consumer, not a source of output ports.
+        if matches!(&op, NodeOp::Viewer) {
+            outputs.clear();
+        }
+        if let NodeOp::Placeholder { outputs: count, .. } = &op {
+            outputs.resize(*count, OutputPort { name: "Other".into(), kind: OutputKind::Image });
+        }
+        if let NodeOp::Container { outputs: count, content, .. } = &op {
+            outputs = Self::container_output_ports(content, *count);
+        }
+        ensure_drawing_output(&op, &mut outputs);
+        self.nodes.push(Node { id, name: name.into(), description: String::new(), color: None, disabled: false, inputs: vec![None; op.input_count()], input_outputs: vec![0; op.input_count()], outputs, reference: None, animation: Default::default(), op });
+        Ok(id)
+    }
+
+    pub fn set_op(&mut self, id: NodeId, op: NodeOp) -> Result<(), Error> {
+        op.validate()?;
+        let node = self.nodes.iter_mut().find(|node| node.id == id).ok_or(Error::MissingNode(id))?;
+        if op.input_count() != node.inputs.len() {
+            return Err(Error::Invalid("new operation has a different input count".into()));
+        }
+        if matches!(&op, NodeOp::Viewer) {
+            node.outputs.clear();
+        } else if node.outputs.is_empty() {
+            node.outputs = default_output_ports();
+        }
+        if let NodeOp::Container { outputs, content, .. } = &op {
+            node.outputs = Self::container_output_ports(content, *outputs);
+        }
+        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. }) {
+            node.outputs[0].name = "raster".into();
+        }
+        ensure_drawing_output(&op, &mut node.outputs);
+        node.op = op;
+        Ok(())
+    }
+
+    pub fn replace_parameter_state(&mut self, node: Node) -> Result<(), Error> {
+        node.op.validate()?;
+        let id = node.id;
+        let original = self.nodes.iter_mut().find(|item| item.id == id).ok_or(Error::MissingNode(id))?;
+        if original.op.input_count() != node.op.input_count() { return Err(Error::Invalid("parameter update changed input count".into())); }
+        original.op = node.op;
+        original.animation = node.animation;
+        Ok(())
+    }
+
+    pub fn rename(&mut self, id: NodeId, name: impl Into<String>) -> Result<(), Error> {
+        let node = self.nodes.iter_mut().find(|node| node.id == id).ok_or(Error::MissingNode(id))?;
+        node.name = name.into();
+        Ok(())
+    }
+
+    pub fn set_style(&mut self, id: NodeId, description: String, color: Option<[u8; 3]>) -> Result<(), Error> {
+        let node = self.nodes.iter_mut().find(|node| node.id == id).ok_or(Error::MissingNode(id))?;
+        node.description = description;
+        node.color = color;
+        Ok(())
+    }
+
+    pub fn set_disabled(&mut self, id: NodeId, disabled: bool) -> Result<(), Error> {
+        let node = self.nodes.iter_mut().find(|node| node.id == id).ok_or(Error::MissingNode(id))?;
+        node.disabled = disabled;
+        Ok(())
+    }
+
+    pub fn insert_into_connection(&mut self, inserted: NodeId, target: NodeId, input: usize) -> Result<(), Error> {
+        if inserted == target {
+            return Err(Error::Cycle);
+        }
+        let node = self.node(inserted).ok_or(Error::MissingNode(inserted))?;
+        if node.inputs.is_empty() {
+            return Err(Error::Invalid("pipeline insertion requires a node with an input".into()));
+        }
+        let downstream = self.node(target).ok_or(Error::MissingNode(target))?;
+        let source = downstream.inputs.get(input).ok_or(Error::MissingInput(target, input))?.ok_or(Error::MissingInput(target, input))?;
+        let source_output = downstream.input_outputs.get(input).copied().unwrap_or(0);
+        if source == inserted {
+            return Err(Error::Cycle);
+        }
+        let mut updated = self.clone();
+        updated.connect_output(source, source_output, inserted, 0)?;
+        updated.connect(inserted, target, input)?;
+        updated.validate()?;
+        *self = updated;
+        Ok(())
+    }
+
+    pub fn insert_after(&mut self, source: NodeId, inserted: NodeId) -> Result<(), Error> {
+        let node = self.node(inserted).ok_or(Error::MissingNode(inserted))?;
+        if node.inputs.is_empty() || node.inputs.iter().any(Option::is_some) {
+            return Err(Error::Invalid("insert-after requires a node with disconnected inputs".into()));
+        }
+        self.node(source).ok_or(Error::MissingNode(source))?;
+        let mut updated = self.clone();
+        for consumer in &mut updated.nodes {
+            if consumer.id == inserted {
+                continue;
+            }
+            let input_count = consumer.inputs.len();
+            for (index, upstream) in consumer.inputs.iter_mut().enumerate() {
+                if *upstream == Some(source) && consumer.input_outputs.get(index).copied().unwrap_or(0) == 0 {
+                    *upstream = Some(inserted);
+                    consumer.input_outputs.resize(input_count, 0);
+                    consumer.input_outputs[index] = 0;
+                }
+            }
+        }
+        updated.connect(source, inserted, 0)?;
+        updated.validate()?;
+        *self = updated;
+        Ok(())
+    }
+
+    pub fn replace(&mut self, id: NodeId, op: NodeOp) -> Result<(), Error> {
+        op.validate()?;
+        let current = self.node(id).ok_or(Error::MissingNode(id))?.clone();
+        let new_count = op.input_count();
+        let mut replacement = current;
+        replacement.inputs.resize(new_count, None);
+        replacement.input_outputs.resize(new_count, 0);
+        if matches!(&op, NodeOp::Viewer) {
+            replacement.outputs.clear();
+        } else if replacement.outputs.is_empty() {
+            replacement.outputs = default_output_ports();
+        }
+        if !replacement.outputs.is_empty() && matches!(&op, NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. }) {
+            replacement.outputs[0].name = "raster".into();
+        }
+        if let NodeOp::Container { outputs, content, .. } = &op {
+            replacement.outputs = Self::container_output_ports(content, *outputs);
+        }
+        ensure_drawing_output(&op, &mut replacement.outputs);
+        replacement.op = op;
+        let index = self.nodes.iter().position(|node| node.id == id).ok_or(Error::MissingNode(id))?;
+        let previous = std::mem::replace(&mut self.nodes[index], replacement);
+        if let Err(error) = self.validate() {
+            self.nodes[index] = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn assign_reference(&mut self, id: NodeId, origin: ReferenceOrigin) -> Result<(), Error> {
+        let node = self.nodes.iter_mut().find(|node| node.id == id).ok_or(Error::MissingNode(id))?;
+        node.reference = Some(origin);
+        Ok(())
+    }
+
+    pub fn set_outputs(&mut self, id: NodeId, mut outputs: Vec<OutputPort>) -> Result<(), Error> {
+        let viewer = matches!(self.node(id).ok_or(Error::MissingNode(id))?.op, NodeOp::Viewer);
+        if viewer && !outputs.is_empty() {
+            return Err(Error::Invalid("Viewer has no output ports".into()));
+        }
+        if !viewer && (outputs.is_empty() || outputs.len() > 64) {
+            return Err(Error::Invalid("node requires 1..64 packet outputs".into()));
+        }
+        ensure_drawing_output(&self.node(id).ok_or(Error::MissingNode(id))?.op, &mut outputs);
+        if outputs.len() > 64 { return Err(Error::Invalid("too many output ports".into())); }
+        if outputs.len() < self.node(id).ok_or(Error::MissingNode(id))?.outputs.len() && self.nodes.iter().any(|other| other.inputs.iter().enumerate().any(|(index, from)| *from == Some(id) && other.input_outputs.get(index).copied().unwrap_or(0) >= outputs.len())) {
+            return Err(Error::Invalid("output is still connected".into()));
+        }
+        self.nodes.iter_mut().find(|node| node.id == id).ok_or(Error::MissingNode(id))?.outputs = outputs;
+        Ok(())
+    }
+
+    pub fn mark_missing_reference(&mut self, id: NodeId) -> Result<(), Error> {
+        let node = self.nodes.iter_mut().find(|node| node.id == id).ok_or(Error::MissingNode(id))?;
+        node.op = NodeOp::Placeholder { inputs: node.inputs.len(), outputs: node.outputs.len() };
+        Ok(())
+    }
+
+    pub fn restore_missing_reference(&mut self, id: NodeId, op: NodeOp) -> Result<(), Error> {
+        let node = self.nodes.iter_mut().find(|node| node.id == id).ok_or(Error::MissingNode(id))?;
+        if !matches!(node.op, NodeOp::Placeholder { .. }) { return Ok(()); }
+        let inputs = op.input_count();
+        node.inputs.resize(inputs, None);
+        node.input_outputs.resize(inputs, 0);
+        ensure_drawing_output(&op, &mut node.outputs);
+        node.op = op;
+        Ok(())
+    }
+
+    fn bypass_consumers(&mut self, id: NodeId, source: Option<NodeId>, output: usize) {
+        for consumer in &mut self.nodes {
+            if consumer.id == id {
+                continue;
+            }
+            let input_count = consumer.inputs.len();
+            consumer.input_outputs.resize(input_count, 0);
+            for (index, upstream) in consumer.inputs.iter_mut().enumerate() {
+                if *upstream == Some(id) {
+                    *upstream = source;
+                    consumer.input_outputs[index] = if source.is_some() { output } else { 0 };
+                }
+            }
+        }
+    }
+
+    pub fn detach(&mut self, id: NodeId, mode: DetachMode) -> Result<(), Error> {
+        let node = self.node(id).ok_or(Error::MissingNode(id))?;
+        let first_source = node.inputs.first().copied().flatten();
+        let first_output = node.input_outputs.first().copied().unwrap_or(0);
+        let mut updated = self.clone();
+        if mode != DetachMode::Inputs {
+            updated.bypass_consumers(id, first_source, first_output);
+        }
+        if mode != DetachMode::Outputs {
+            let node = updated.nodes.iter_mut().find(|candidate| candidate.id == id).ok_or(Error::MissingNode(id))?;
+            node.inputs.fill(None);
+            node.input_outputs.fill(0);
+        }
+        updated.validate()?;
+        *self = updated;
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: NodeId) -> Result<(), Error> {
+        let node = self.node(id).ok_or(Error::MissingNode(id))?;
+        if matches!(node.op, NodeOp::ContainerOutput { .. }) && self.nodes.iter().filter(|other| matches!(other.op, NodeOp::ContainerOutput { .. })).count() == 1 {
+            return Err(Error::Invalid("the last Container Output cannot be removed".into()));
+        }
+        if node.reference.is_some() {
+            return Err(Error::Invalid("referenced nodes cannot be removed".into()));
+        }
+        let first_source = node.inputs.first().copied().flatten();
+        let first_output = node.input_outputs.first().copied().unwrap_or(0);
+        let mut updated = self.clone();
+        updated.bypass_consumers(id, first_source, first_output);
+        updated.nodes.retain(|candidate| candidate.id != id);
+        updated.validate()?;
+        *self = updated;
+        Ok(())
+    }
+
+    pub fn connect(&mut self, source: NodeId, target: NodeId, input: usize) -> Result<(), Error> {
+        self.connect_output(source, 0, target, input)
+    }
+
+    pub fn connect_output(&mut self, source: NodeId, source_output: usize, target: NodeId, input: usize) -> Result<(), Error> {
+        let source_node = self.node(source).ok_or(Error::MissingNode(source))?;
+        if matches!(source_node.op, NodeOp::Viewer) || source_output >= source_node.outputs.len() {
+            return Err(Error::Invalid(format!("node {source} has no output {source_output}")));
+        }
+        let target_node = self.node(target).ok_or(Error::MissingNode(target))?;
+        if input >= target_node.inputs.len() {
+            return Err(Error::Invalid(format!("node {target} has no input {input}")));
+        }
+        if self.depends_on(source, target, &mut HashSet::new()) {
+            return Err(Error::Cycle);
+        }
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == target) {
+            node.inputs[input] = Some(source);
+            node.input_outputs.resize(node.inputs.len(), 0);
+            node.input_outputs[input] = source_output;
+        }
+        Ok(())
+    }
+
+    pub fn disconnect(&mut self, target: NodeId, input: usize) -> Result<(), Error> {
+        let node = self.nodes.iter_mut().find(|node| node.id == target).ok_or(Error::MissingNode(target))?;
+        let slot = node.inputs.get_mut(input).ok_or_else(|| Error::Invalid(format!("node {target} has no input {input}")))?;
+        *slot = None;
+        if let Some(output) = node.input_outputs.get_mut(input) { *output = 0; }
+        Ok(())
+    }
+
+    fn depends_on(&self, start: NodeId, needle: NodeId, seen: &mut HashSet<NodeId>) -> bool {
+        if start == needle {
+            return true;
+        }
+        if !seen.insert(start) {
+            return false;
+        }
+        self.node(start).is_some_and(|node| {
+            node.inputs.iter().flatten().any(|input| self.depends_on(*input, needle, seen))
+        })
+    }
+
+    pub fn from_container_content(content: &serde_json::Value) -> Result<Graph, Error> {
+        let inner = content.get("graph").ok_or_else(|| Error::Invalid("Container content requires a graph field".into()))?;
+        serde_json::from_value::<Graph>(inner.clone()).map_err(|error| Error::Invalid(format!("invalid container graph: {error}")))
+    }
+
+    fn boundary_indices(graph: &Graph, is_input: bool) -> Vec<usize> {
+        let mut indices: Vec<_> = graph.nodes().iter().filter_map(|node| match &node.op {
+            NodeOp::ContainerInput { index } if is_input => Some(*index),
+            NodeOp::ContainerOutput { index } if !is_input => Some(*index),
+            _ => None,
+        }).collect();
+        indices.sort_unstable();
+        indices
+    }
+
+    fn container_output_ports(content: &serde_json::Value, count: usize) -> Vec<OutputPort> {
+        let inner = Self::from_container_content(content).ok();
+        (0..count).map(|index| OutputPort {
+            name: inner.as_ref().and_then(|graph| graph.nodes().iter().find(|node| matches!(node.op, NodeOp::ContainerOutput { index: slot } if slot == index))).map(|node| node.name.clone()).unwrap_or_else(|| format!("Output {}", index + 1)),
+            kind: OutputKind::RgbaImage,
+        }).collect()
+    }
+
+    pub fn scoped(&self, path: &[NodeId]) -> Result<Graph, Error> {
+        let mut graph = self.clone();
+        for id in path {
+            let node = graph.node(*id).ok_or(Error::MissingNode(*id))?;
+            let NodeOp::Container { content, .. } = &node.op else { return Err(Error::Invalid(format!("node {id} is not a container"))); };
+            graph = Self::from_container_content(content)?;
+        }
+        Ok(graph)
+    }
+
+    pub fn update_container(&mut self, path: &[NodeId], mut inner: Graph) -> Result<(), Error> {
+        if path.is_empty() { return Err(Error::Invalid("container path cannot be empty".into())); }
+        let mut next = self.clone();
+        next.update_container_inner(path, &mut inner)?;
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    fn update_container_inner(&mut self, path: &[NodeId], inner: &mut Graph) -> Result<(), Error> {
+        let id = path[0];
+        let position = self.nodes.iter().position(|node| node.id == id).ok_or(Error::MissingNode(id))?;
+        let NodeOp::Container { content, .. } = &self.nodes[position].op else { return Err(Error::Invalid(format!("node {id} is not a container"))); };
+        if path.len() > 1 {
+            let mut child = Self::from_container_content(content)?;
+            child.update_container_inner(&path[1..], inner)?;
+            *inner = child;
+        }
+        let previous = Self::from_container_content(content)?;
+        let mut old_input_map = std::collections::HashMap::new();
+        let mut old_output_map = std::collections::HashMap::new();
+        for node in previous.nodes() {
+            match node.op {
+                NodeOp::ContainerInput { index } => { old_input_map.insert(node.id, index); }
+                NodeOp::ContainerOutput { index } => { old_output_map.insert(node.id, index); }
+                _ => {}
+            }
+        }
+        let mut input_nodes: Vec<_> = inner.nodes.iter().filter_map(|node| match node.op { NodeOp::ContainerInput { index } => Some((node.id, index)), _ => None }).collect();
+        let mut output_nodes: Vec<_> = inner.nodes.iter().filter_map(|node| match node.op { NodeOp::ContainerOutput { index } => Some((node.id, index)), _ => None }).collect();
+        input_nodes.sort_by_key(|(id, index)| (*index, *id));
+        output_nodes.sort_by_key(|(id, index)| (*index, *id));
+        if input_nodes.len() > 64 || output_nodes.is_empty() || output_nodes.len() > 64 { return Err(Error::Invalid("container requires 0..64 inputs and 1..64 outputs".into())); }
+        let input_reindex: std::collections::HashMap<usize,usize> = input_nodes.iter().enumerate().filter_map(|(new, (node, _))| old_input_map.get(node).map(|old| (*old, new))).collect();
+        let output_reindex: std::collections::HashMap<usize,usize> = output_nodes.iter().enumerate().filter_map(|(new, (node, _))| old_output_map.get(node).map(|old| (*old, new))).collect();
+        for (new, (node, _)) in input_nodes.iter().enumerate() { if let Some(slot) = inner.nodes.iter_mut().find(|candidate| candidate.id == *node) { slot.op = NodeOp::ContainerInput { index: new }; } }
+        for (new, (node, _)) in output_nodes.iter().enumerate() { if let Some(slot) = inner.nodes.iter_mut().find(|candidate| candidate.id == *node) { slot.op = NodeOp::ContainerOutput { index: new }; } }
+        for consumer in &mut self.nodes {
+            for (slot, source) in consumer.inputs.iter_mut().enumerate() {
+                if *source == Some(id) {
+                    let old = consumer.input_outputs.get(slot).copied().unwrap_or(0);
+                    if let Some(new) = output_reindex.get(&old) { consumer.input_outputs[slot] = *new; }
+                    else { *source = None; consumer.input_outputs[slot] = 0; }
+                }
+            }
+        }
+        let instance = &mut self.nodes[position];
+        let old_inputs = instance.inputs.clone();
+        let old_input_outputs = instance.input_outputs.clone();
+        instance.inputs = vec![None; input_nodes.len()];
+        instance.input_outputs = vec![0; input_nodes.len()];
+        for (old, new) in input_reindex {
+            instance.inputs[new] = old_inputs.get(old).copied().flatten();
+            instance.input_outputs[new] = old_input_outputs.get(old).copied().unwrap_or(0);
+        }
+        let NodeOp::Container { inputs, outputs, content } = &mut instance.op else { unreachable!() };
+        *inputs = input_nodes.len();
+        *outputs = output_nodes.len();
+        *content = serde_json::json!({ "graph": inner });
+        instance.outputs = Self::container_output_ports(content, *outputs);
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), Error> { self.validate_depth(0) }
+
+    fn validate_depth(&self, depth: usize) -> Result<(), Error> {
+        if depth > 16 { return Err(Error::Invalid("container nesting exceeds 16 levels".into())); }
+        if self.version != 1 {
+            return Err(Error::Invalid(format!("unsupported graph version {}", self.version)));
+        }
+        if self.nodes.len() > MAX_NODES {
+            return Err(Error::Invalid("too many nodes".into()));
+        }
+        let mut ids = HashSet::new();
+        for node in &self.nodes {
+            if node.id == 0 || !ids.insert(node.id) {
+                return Err(Error::Invalid("zero or duplicate node ID".into()));
+            }
+            node.op.validate()?;
+            if let NodeOp::Container { inputs, outputs, content } = &node.op {
+                let nested = Self::from_container_content(content)?;
+                let input_ids = Self::boundary_indices(&nested, true);
+                let output_ids = Self::boundary_indices(&nested, false);
+                if input_ids != (0..*inputs).collect::<Vec<_>>() || output_ids != (0..*outputs).collect::<Vec<_>>() {
+                    return Err(Error::Invalid(format!("Container {} ports do not match its internal Input/Output nodes", node.id)));
+                }
+                nested.validate_depth(depth + 1)?;
+                if node.outputs.len() != *outputs { return Err(Error::Invalid(format!("Container {} output port count mismatch", node.id))); }
+            }
+            // Legacy serialized Viewer nodes may still include their old RGBA port;
+            // it is ignored and never becomes connectable. New Viewers have zero ports.
+            let legacy_viewer = matches!(node.op, NodeOp::Viewer) && node.outputs.len() == 1 && node.outputs[0].kind == OutputKind::RgbaImage;
+            let terminal_viewer = matches!(node.op, NodeOp::Viewer) && node.outputs.is_empty();
+            if !(legacy_viewer || terminal_viewer) && (node.outputs.is_empty() || node.outputs.len() > 64) {
+                return Err(Error::Invalid(format!("invalid outputs on node {}", node.id)));
+            }
+            if !matches!(node.op, NodeOp::Viewer) && node.outputs.is_empty() {
+                return Err(Error::Invalid(format!("node {} requires an output port", node.id)));
+            }
+            if !node.input_outputs.is_empty() && node.input_outputs.len() != node.inputs.len() {
+                return Err(Error::Invalid(format!("invalid source output mapping on node {}", node.id)));
+            }
+            if node.inputs.len() != node.op.input_count() {
+                return Err(Error::Invalid(format!("wrong input count on node {}", node.id)));
+            }
+        }
+        if ids.iter().any(|id| *id >= self.next_id) {
+            return Err(Error::Invalid("next node ID must exceed existing IDs".into()));
+        }
+        for node in &self.nodes {
+            for (index, from) in node.inputs.iter().enumerate() {
+                if let Some(source_id) = from {
+                    let from_node = self.node(*source_id).ok_or(Error::MissingNode(*source_id))?;
+                    if matches!(from_node.op, NodeOp::Viewer) || node.input_outputs.get(index).copied().unwrap_or(0) >= from_node.outputs.len() {
+                        return Err(Error::Invalid(format!("invalid output index for node {source_id}")));
+                    }
+                }
+            }
+        }
+        let mut visited = HashSet::new();
+        let mut visiting = HashSet::new();
+        for node in &self.nodes {
+            self.validate_dfs(node.id, &mut visiting, &mut visited)?;
+        }
+        Ok(())
+    }
+
+    fn validate_dfs(&self, id: NodeId, visiting: &mut HashSet<NodeId>, visited: &mut HashSet<NodeId>) -> Result<(), Error> {
+        if visited.contains(&id) {
+            return Ok(());
+        }
+        if !visiting.insert(id) {
+            return Err(Error::Cycle);
+        }
+        let node = self.node(id).ok_or(Error::MissingNode(id))?;
+        for source in node.inputs.iter().flatten() {
+            self.validate_dfs(*source, visiting, visited)?;
+        }
+        visiting.remove(&id);
+        visited.insert(id);
+        Ok(())
+    }
+
+    pub fn demo() -> Result<(Self, NodeId), Error> {
+        let mut graph = Self::new();
+        let background = graph.add(NodeOp::Solid { rgba: [0.1, 0.2, 0.6, 1.0] }, "Background")?;
+        let foreground = graph.add(NodeOp::Solid { rgba: [1.0, 0.4, 0.1, 0.5] }, "Foreground")?;
+        let exposure = graph.add(NodeOp::Exposure { stops: 0.5 }, "Exposure")?;
+        let over = graph.add(NodeOp::Over, "Over")?;
+        let output = graph.add(NodeOp::Output, "Output")?;
+        graph.connect(foreground, exposure, 0)?;
+        graph.connect(exposure, over, 0)?;
+        graph.connect(background, over, 1)?;
+        graph.connect(over, output, 0)?;
+        Ok((graph, output))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pixel {
+    pub rgba: [f32; 4],
+}
+
+impl Pixel {
+    pub fn from_straight(rgba: [f32; 4]) -> Self {
+        Self { rgba: [rgba[0] * rgba[3], rgba[1] * rgba[3], rgba[2] * rgba[3], rgba[3]] }
+    }
+
+    pub fn straight(&self) -> [f32; 4] {
+        let a = self.rgba[3];
+        if a == 0.0 {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [self.rgba[0] / a, self.rgba[1] / a, self.rgba[2] / a, a]
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<Pixel>,
+}
+
+impl Frame {
+    pub fn pixel(&self, x: u32, y: u32) -> Option<Pixel> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let idx = (y as usize) * (self.width as usize) + (x as usize);
+        self.pixels.get(idx).copied()
+    }
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Invalid(String),
+    MissingNode(NodeId),
+    MissingInput(NodeId, usize),
+    Cycle,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(msg) => write!(f, "{msg}"),
+            Self::MissingNode(id) => write!(f, "node {id} does not exist"),
+            Self::MissingInput(id, slot) => write!(f, "node {id} input {slot} is not connected"),
+            Self::Cycle => write!(f, "graph contains a cycle"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+
+    #[test]
+    fn refuses_cycles_without_changing_connections() {
+        let mut graph = Graph::new();
+        let a = graph.add(NodeOp::Invert, "A").expect("A");
+        let b = graph.add(NodeOp::Invert, "B").expect("B");
+        graph.connect(a, b, 0).expect("A -> B");
+        assert!(matches!(graph.connect(b, a, 0), Err(Error::Cycle)));
+        assert_eq!(graph.node(a).expect("node A").inputs[0], None);
+    }
+
+    #[test]
+    fn exported_graph_is_reusable() {
+        let (graph, _) = Graph::demo().expect("demo");
+        let json = serde_json::to_string(&graph).expect("serialize");
+        let rebuilt: Graph = serde_json::from_str(&json).expect("deserialize");
+        rebuilt.validate().expect("valid");
+        assert_eq!(serde_json::to_value(&graph).unwrap(), serde_json::to_value(&rebuilt).unwrap());
+    }
+
+
+    #[test]
+    fn pipeline_splice_is_atomic_and_keeps_downstream_connection() {
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::Background { rgba: [0.1, 0.2, 0.3, 1.0], width: 1920, height: 1080 }, "BG").unwrap();
+        let output = graph.add(NodeOp::Output, "Out").unwrap();
+        let exposure = graph.add(NodeOp::Exposure { stops: 1.0 }, "Exposure").unwrap();
+        graph.connect(source, output, 0).unwrap();
+        graph.insert_into_connection(exposure, output, 0).unwrap();
+        assert_eq!(graph.node(exposure).unwrap().inputs[0], Some(source));
+        assert_eq!(graph.node(output).unwrap().inputs[0], Some(exposure));
+        graph.validate().unwrap();
+        let other = graph.add(NodeOp::Solid { rgba: [0.0; 4] }, "Solid").unwrap();
+        assert!(graph.node(other).unwrap().inputs.is_empty());
+        let before = serde_json::to_value(&graph).unwrap();
+        assert!(graph.insert_into_connection(other, output, 0).is_err());
+        assert_eq!(serde_json::to_value(&graph).unwrap(), before);
+        assert_eq!(graph.node(output).unwrap().inputs[0], Some(exposure));
+    }
+
+    #[test]
+    fn pipeline_splice_accepts_background_with_raster_info_input() {
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::Solid { rgba: [1.0; 4] }, "Source").unwrap();
+        let output = graph.add(NodeOp::Output, "Out").unwrap();
+        let background = graph.add(NodeOp::Background { rgba: [0.0; 4], width: 1920, height: 1080 }, "BG").unwrap();
+        graph.connect(source, output, 0).unwrap();
+        graph.insert_into_connection(background, output, 0).unwrap();
+        assert_eq!(graph.node(background).unwrap().inputs, vec![Some(source)]);
+        assert_eq!(graph.node(output).unwrap().inputs, vec![Some(background)]);
+        graph.validate().unwrap();
+    }
+
+    #[test]
+    fn node_style_roundtrip_accepts_legacy_documents() {
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        let mut value = serde_json::to_value(&graph).unwrap();
+        for item in value["nodes"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("description");
+            item.as_object_mut().unwrap().remove("color");
+        }
+        let legacy: Graph = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.node(id).unwrap().color, None);
+        graph.set_style(id, "Preview A".into(), Some([40, 100, 160])).unwrap();
+        let restored: Graph = serde_json::from_str(&serde_json::to_string(&graph).unwrap()).unwrap();
+        assert_eq!(restored.node(id).unwrap().description, "Preview A");
+        assert_eq!(restored.node(id).unwrap().color, Some([40, 100, 160]));
+    }
+
+    #[test]
+    fn remove_disconnects_consumers() {
+        let mut graph = Graph::new();
+        let input = graph.add(NodeOp::Solid { rgba: [1.0, 0.0, 0.0, 1.0] }, "Color").expect("input");
+        let output = graph.add(NodeOp::Output, "Out").expect("output");
+        graph.connect(input, output, 0).expect("connect");
+        graph.remove(input).expect("remove");
+        assert_eq!(graph.node(output).expect("output").inputs[0], None);
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_graph_parameter_change() {
+        let (mut graph, output) = Graph::demo().expect("graph");
+        let exposed = graph.nodes().iter().find(|n| matches!(n.op, NodeOp::Exposure { .. })).unwrap().id;
+        graph.set_op(exposed, NodeOp::Exposure { stops: 2.0 }).unwrap();
+        graph.rename(exposed, "Brighter").unwrap();
+        assert_eq!(graph.node(exposed).unwrap().name, "Brighter");
+        graph.validate().unwrap();
+        assert!(graph.node(output).is_some());
+    }
+}
+
+#[cfg(test)]
+mod reference_and_outputs_tests {
+    use super::*;
+
+    #[test]
+    fn replace_preserves_consumer_and_matching_inputs() {
+        let mut graph = Graph::new();
+        let background = graph.add(NodeOp::Background { rgba: [0.2, 0.3, 0.4, 1.0], width: 1920, height: 1080 }, "Background").unwrap();
+        let grade = graph.add(NodeOp::Exposure { stops: 1.0 }, "Grade").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(background, grade, 0).unwrap();
+        graph.connect(grade, viewer, 0).unwrap();
+        graph.replace(grade, NodeOp::Merge { operation: MergeOperation::Over, mix: 1.0, format_source: MergeFormatSource::B, swap: false }).unwrap();
+        assert_eq!(graph.node(grade).unwrap().inputs, vec![Some(background), None]);
+        assert_eq!(graph.node(viewer).unwrap().inputs, vec![Some(grade)]);
+        graph.validate().unwrap();
+    }
+
+    #[test]
+    fn missing_reference_keeps_inputs_and_outputs_and_renders_black() {
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::Exposure { stops: 0.5 }, "Blur:assets").unwrap();
+        graph.set_outputs(id, vec![OutputPort { name: "RGBA".into(), kind: OutputKind::RgbaImage }, OutputPort { name: "Mask".into(), kind: OutputKind::Image }]).unwrap();
+        graph.assign_reference(id, ReferenceOrigin { path: "missing.json".into(), namespace: "assets".into(), source_node_id: 32 }).unwrap();
+        graph.mark_missing_reference(id).unwrap();
+        assert!(graph.remove(id).is_err());
+        let node = graph.node(id).unwrap();
+        assert_eq!(node.inputs.len(), 1);
+        assert_eq!(node.outputs.len(), 2);
+        assert!(matches!(node.op, NodeOp::Placeholder { inputs: 1, outputs: 2 }));
+        assert!(graph.node(id).is_some());
+    }
+
+    #[test]
+    fn drawing_outputs_migrate_legacy_graphs_without_reindexing_raster() {
+        let mut graph = Graph::new();
+        let curve = graph.add(NodeOp::poly_curve_default(), "Curve").unwrap();
+        let ramp = graph.add(NodeOp::ramp_default(), "Ramp").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "View").unwrap();
+        graph.connect(curve, viewer, 0).unwrap();
+        assert_eq!(graph.node(curve).unwrap().outputs.len(), 1);
+        assert_eq!(graph.node(ramp).unwrap().outputs.len(), 1);
+        let mut value = serde_json::to_value(&graph).unwrap();
+        for node in value["nodes"].as_array_mut().unwrap() {
+            if node["id"] == curve { node["outputs"].as_array_mut().unwrap().push(serde_json::json!({"name":"curve","kind":"curve"})); }
+            if node["id"] == ramp { node["outputs"].as_array_mut().unwrap().push(serde_json::json!({"name":"ramp","kind":"ramp"})); }
+            if node["id"] == viewer { node["input_outputs"] = serde_json::json!([1]); }
+        }
+        let restored: Graph = serde_json::from_value(value).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.node(curve).unwrap().outputs.len(), 1);
+        assert_eq!(restored.node(ramp).unwrap().outputs.len(), 1);
+        assert_eq!(restored.node(viewer).unwrap().input_outputs[0], 0);
+    }
+
+    #[test]
+    fn source_output_index_survives_serialization() {
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::Background { rgba: [0.0; 4], width: 1920, height: 1080 }, "Source").unwrap();
+        graph.set_outputs(source, vec![OutputPort { name: "RGBA".into(), kind: OutputKind::RgbaImage }, OutputPort { name: "Matte".into(), kind: OutputKind::Scalar }]).unwrap();
+        let target = graph.add(NodeOp::Output, "Target").unwrap();
+        graph.connect_output(source, 1, target, 0).unwrap();
+        let restored: Graph = serde_json::from_str(&serde_json::to_string(&graph).unwrap()).unwrap();
+        assert_eq!(restored.node(target).unwrap().input_outputs[0], 1);
+        assert!(restored.node(target).is_some());
+    }
+
+    #[test]
+    fn viewer_is_a_terminal_node_without_outputs() {
+        let mut graph = Graph::new();
+        let image = graph.add(NodeOp::Background { rgba: [0.1, 0.2, 0.3, 1.0], width: 1920, height: 1080 }, "Image").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        assert!(graph.node(viewer).unwrap().outputs.is_empty());
+        graph.connect(image, viewer, 0).unwrap();
+        assert!(graph.connect(viewer, image, 0).is_err());
+        assert!(graph.set_outputs(viewer, default_output_ports()).is_err());
+        graph.validate().unwrap();
+    }
+
+    #[test]
+    fn legacy_graph_uses_primary_rgba_output() {
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        let mut value = serde_json::to_value(&graph).unwrap();
+        let node = value["nodes"][0].as_object_mut().unwrap();
+        node.remove("reference");
+        node.remove("outputs");
+        node.remove("input_outputs");
+        let restored: Graph = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.node(id).unwrap().outputs[0].kind, OutputKind::RgbaImage);
+        restored.validate().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod topology_edit_tests {
+    use super::*;
+
+    fn chain() -> (Graph, NodeId, NodeId, NodeId, NodeId) {
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::Background { rgba: [0.2, 0.3, 0.4, 1.0], width: 1920, height: 1080 }, "Source").unwrap();
+        let effect = graph.add(NodeOp::Exposure { stops: 0.5 }, "Effect").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        let write = graph.add(NodeOp::Write { filename: "test.png".into(), first_frame: 1, last_frame: 1, frame_increment: 1, format: None, force_resolution: true, roi_rows: 16, delay: 0 , border: crate::FitBorderMode::Color, interpolation: crate::InterpolationMode::Bilinear }, "Write").unwrap();
+        graph.connect(source, effect, 0).unwrap();
+        graph.connect(effect, viewer, 0).unwrap();
+        graph.connect(effect, write, 0).unwrap();
+        (graph, source, effect, viewer, write)
+    }
+
+    #[test]
+    fn deletion_bypasses_to_first_input_for_every_consumer() {
+        let (mut graph, source, effect, viewer, write) = chain();
+        graph.remove(effect).unwrap();
+        assert!(graph.node(effect).is_none());
+        assert_eq!(graph.node(viewer).unwrap().inputs, vec![Some(source)]);
+        assert_eq!(graph.node(write).unwrap().inputs, vec![Some(source)]);
+        graph.validate().unwrap();
+    }
+
+    #[test]
+    fn deletion_preserves_the_first_inputs_source_output_index() {
+        let (mut graph, source, effect, viewer, _) = chain();
+        graph.set_outputs(source, vec![OutputPort { name: "RGBA".into(), kind: OutputKind::RgbaImage }, OutputPort { name: "Depth".into(), kind: OutputKind::Scalar }]).unwrap();
+        graph.connect_output(source, 1, effect, 0).unwrap();
+        graph.remove(effect).unwrap();
+        assert_eq!(graph.node(viewer).unwrap().inputs[0], Some(source));
+        assert_eq!(graph.node(viewer).unwrap().input_outputs[0], 1);
+        graph.validate().unwrap();
+    }
+
+    #[test]
+    fn deletion_without_source_disconnects_consumers() {
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::Background { rgba: [0.0; 4], width: 1920, height: 1080 }, "Source").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(source, viewer, 0).unwrap();
+        graph.remove(source).unwrap();
+        assert_eq!(graph.node(viewer).unwrap().inputs, vec![None]);
+        assert_eq!(graph.node(viewer).unwrap().input_outputs[0], 0);
+    }
+
+    #[test]
+    fn detaching_all_bypasses_downstream_and_clears_upstream() {
+        let (mut graph, source, effect, viewer, _) = chain();
+        graph.detach(effect, DetachMode::All).unwrap();
+        assert_eq!(graph.node(viewer).unwrap().inputs, vec![Some(source)]);
+        assert_eq!(graph.node(effect).unwrap().inputs, vec![None]);
+        graph.validate().unwrap();
+    }
+
+    #[test]
+    fn ctrl_detach_bypasses_outputs_but_keeps_inputs() {
+        let (mut graph, source, effect, viewer, _) = chain();
+        graph.detach(effect, DetachMode::Outputs).unwrap();
+        assert_eq!(graph.node(viewer).unwrap().inputs, vec![Some(source)]);
+        assert_eq!(graph.node(effect).unwrap().inputs, vec![Some(source)]);
+        graph.validate().unwrap();
+    }
+
+    #[test]
+    fn alt_detach_disconnects_inputs_but_preserves_outputs() {
+        let (mut graph, _, effect, viewer, _) = chain();
+        graph.detach(effect, DetachMode::Inputs).unwrap();
+        assert_eq!(graph.node(viewer).unwrap().inputs, vec![Some(effect)]);
+        assert_eq!(graph.node(effect).unwrap().inputs, vec![None]);
+        graph.validate().unwrap();
+    }
+
+    #[test]
+    fn insertion_after_redirects_all_primary_consumers() {
+        let (mut graph, source, effect, viewer, write) = chain();
+        let inserted = graph.add(NodeOp::Invert, "Inserted").unwrap();
+        graph.insert_after(effect, inserted).unwrap();
+        assert_eq!(graph.node(inserted).unwrap().inputs, vec![Some(effect)]);
+        assert_eq!(graph.node(viewer).unwrap().inputs, vec![Some(inserted)]);
+        assert_eq!(graph.node(write).unwrap().inputs, vec![Some(inserted)]);
+        assert_eq!(graph.node(effect).unwrap().inputs, vec![Some(source)]);
+        graph.validate().unwrap();
+    }
+
+    #[test]
+    fn insertion_in_wire_supports_multiple_input_nodes() {
+        let (mut graph, source, effect, viewer, _) = chain();
+        let inserted = graph.add(NodeOp::Merge { operation: MergeOperation::Over, mix: 1.0, format_source: MergeFormatSource::B, swap: false }, "Merge").unwrap();
+        graph.insert_into_connection(inserted, viewer, 0).unwrap();
+        assert_eq!(graph.node(inserted).unwrap().inputs, vec![Some(effect), None]);
+        assert_eq!(graph.node(viewer).unwrap().inputs, vec![Some(inserted)]);
+        assert_eq!(graph.node(effect).unwrap().inputs, vec![Some(source)]);
+        graph.validate().unwrap();
+    }
+
+    #[test]
+    fn failed_splice_does_not_partially_change_graph() {
+        let (mut graph, source, effect, viewer, _) = chain();
+        let before = serde_json::to_value(&graph).unwrap();
+        assert!(graph.insert_into_connection(effect, viewer, 0).is_err());
+        assert_eq!(serde_json::to_value(&graph).unwrap(), before);
+        assert_eq!(graph.node(effect).unwrap().inputs[0], Some(source));
+    }
+}
+
+#[cfg(test)]
+mod disabled_node_tests {
+    use super::*;
+
+
+
+
+    #[test]
+    fn disabled_state_is_serialized_and_old_documents_default_to_enabled() {
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::Exposure { stops: 1.0 }, "Effect").unwrap();
+        graph.set_disabled(id, true).unwrap();
+        let serialized = serde_json::to_value(&graph).unwrap();
+        let restored: Graph = serde_json::from_value(serialized.clone()).unwrap();
+        assert!(restored.node(id).unwrap().disabled);
+        let mut previous = serialized;
+        previous["nodes"][0].as_object_mut().unwrap().remove("disabled");
+        let legacy: Graph = serde_json::from_value(previous).unwrap();
+        assert!(!legacy.node(id).unwrap().disabled);
+    }
+    #[test]
+    fn writer_old_json_defaults_to_forced_resolution() {
+        let legacy = serde_json::json!({
+            "kind": "write", "filename": "image.png", "first_frame": 1, "last_frame": 1,
+            "frame_increment": 1, "roi_rows": 16,
+        });
+        let operation: NodeOp = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(operation, NodeOp::Write { force_resolution: true, .. }));
+        let mut automatic = operation;
+        if let NodeOp::Write { force_resolution, .. } = &mut automatic { *force_resolution = false; }
+        let json = serde_json::to_value(&automatic).unwrap();
+        assert_eq!(json["force_resolution"], false);
+        let decoded: NodeOp = serde_json::from_value(json).unwrap();
+        assert!(matches!(decoded, NodeOp::Write { force_resolution: false, .. }));
+    }
+
+}
+
+mod script;
+pub use script::{GraphInputAdapter, JsonGraphAdapter, PreparedGraph, RenderSettings};
+
+#[cfg(test)]
+mod pan_contract_tests {
+    use super::*;
+
+    #[test]
+    fn pan_controls_bind_parameters_without_automation() {
+        let op = NodeOp::pan_default();
+        let descriptors = op.onscreen_controls();
+        assert_eq!(descriptors.len(), 3);
+        assert_eq!(descriptors.iter().map(|item| item.parameter.as_str()).collect::<Vec<_>>(), vec!["zoom_origin", "move", "zoom"]);
+        assert!(matches!(&descriptors[0].kind, OnscreenControlKind::Point));
+        assert!(matches!(&descriptors[1].kind, OnscreenControlKind::Point));
+        let OnscreenControlKind::Slider { min, max } = &descriptors[2].kind else { panic!("Pan zoom should be a slider") };
+        assert_eq!([*min, *max], [-10.0, 10.0]);
+        assert_eq!(serde_json::to_value(&op).unwrap()["move"], serde_json::json!([0.0, 0.0]));
+        assert_eq!(serde_json::to_value(&op).unwrap()["zoom"], serde_json::json!(1.0));
+        assert_eq!(serde_json::to_value(&op).unwrap()["zoom_neutral"], serde_json::json!(1.0));
+        assert!(serde_json::to_value(&op).unwrap().get("move_by").is_none());
+        let mut invalid = op.clone();
+        if let NodeOp::Pan { zoom, .. } = &mut invalid { *zoom = 10.01; }
+        assert!(Graph::new().add(invalid, "Invalid Pan").is_err());
+    }
+
+    #[test]
+    fn ofx_controls_description_roundtrips_with_old_projects() {
+        let source = serde_json::json!({ "kind": "ofx", "plugin_identifier": "test", "plugin_path": "test.ofx", "inputs": 0, "parameters": { "amount": 0.5 } });
+        let old: NodeOp = serde_json::from_value(source).unwrap();
+        assert!(old.onscreen_controls().is_empty());
+        let mut updated = old;
+        if let NodeOp::Ofx { controls_description, .. } = &mut updated {
+            *controls_description = r#"{"amount":["slider",[0,1]]}"#.into();
+        }
+        let stored = serde_json::to_value(&updated).unwrap();
+        let restored: NodeOp = serde_json::from_value(stored).unwrap();
+        assert!(matches!(&restored.onscreen_controls()[0].kind, OnscreenControlKind::Slider { .. }));
+    }
+
+    #[test]
+    fn ofx_hidden_control_remains_in_serialized_parameter_values() {
+        let source = serde_json::json!({
+            "kind": "ofx",
+            "plugin_identifier": "net.fxarena.openfx.Swirl",
+            "plugin_path": "Arena.ofx",
+            "inputs": 1,
+            "parameters": { "amount": 452.4, "openmp": true, "vpixel": 1 },
+            "controls_description": "{\"amount\":[\"slider\",[-780,780]],\"openmp\":\"hidden\",\"vpixel\":\"hidden\"}"
+        });
+        let op: NodeOp = serde_json::from_value(source).unwrap();
+        assert_eq!(op.onscreen_controls().len(), 1);
+        let saved = serde_json::to_value(&op).unwrap();
+        assert_eq!(saved["parameters"]["openmp"], serde_json::json!(true));
+        assert_eq!(saved["parameters"]["vpixel"], serde_json::json!(1));
+        let restored: NodeOp = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.onscreen_controls().len(), 1);
+    }
+
+    #[test]
+    fn invalid_ofx_control_descriptions_remain_serializable_and_draw_nothing() {
+        let original = serde_json::json!({
+            "kind": "ofx",
+            "plugin_identifier": "example",
+            "plugin_path": "example.ofx",
+            "inputs": 1,
+            "parameters": { "amount": 0.3 },
+            "controls_description": "{ invalid json"
+        });
+        let op: NodeOp = serde_json::from_value(original).unwrap();
+        assert!(op.onscreen_controls().is_empty());
+        let mut graph = Graph::new();
+        assert!(graph.add(op.clone(), "OFX with invalid controls").is_ok());
+        let stored = serde_json::to_value(&op).unwrap();
+        assert_eq!(stored["controls_description"], "{ invalid json");
+        let restored: NodeOp = serde_json::from_value(stored).unwrap();
+        assert!(restored.onscreen_controls().is_empty());
+        let mut repaired = restored;
+        if let NodeOp::Ofx { controls_description, .. } = &mut repaired {
+            *controls_description = r#"{"amount":["slider",[0,1]]}"#.into();
+        }
+        assert_eq!(repaired.onscreen_controls().len(), 1);
+        if let NodeOp::Ofx { controls_description, .. } = &mut repaired {
+            *controls_description = r#"{"amount":"point"}"#.into();
+        }
+        assert!(repaired.onscreen_controls().is_empty());
+    }
+
+    #[test]
+    fn old_pan_values_preserve_their_original_zoom_curve() {
+        let legacy: NodeOp = serde_json::from_value(serde_json::json!({"kind": "pan", "zoom_origin": [0.0, 0.0], "zoom": 0.0, "move": [0.0, 0.0]})).unwrap();
+        let NodeOp::Pan { zoom: old_zoom, zoom_neutral: old_neutral, .. } = legacy else { unreachable!() };
+        assert_eq!((old_zoom, old_neutral), (0.0, 0.0));
+        let NodeOp::Pan { zoom: new_zoom, zoom_neutral: new_neutral, .. } = NodeOp::pan_default() else { unreachable!() };
+        assert_eq!((new_zoom, new_neutral), (1.0, 1.0));
+    }
+
+    #[test]
+    fn pan_is_single_input_raster_source_and_serializes() {
+        let mut graph = Graph::new();
+        let pan = graph.add(NodeOp::pan_default(), "Pan").unwrap();
+        assert_eq!(graph.node(pan).unwrap().inputs.len(), 1);
+        assert_eq!(graph.node(pan).unwrap().outputs[0].name, "raster");
+        let serialized = serde_json::to_value(&graph).unwrap();
+        let restored: Graph = serde_json::from_value(serialized).unwrap();
+        assert!(matches!(restored.node(pan).unwrap().op, NodeOp::Pan { .. }));
+    }
+    #[test]
+    fn old_merge_json_defaults_to_background_format() {
+        let old = serde_json::json!({"kind":"merge", "operation":"over", "mix":1.0});
+        let parsed: NodeOp = serde_json::from_value(old).unwrap();
+        assert!(matches!(parsed, NodeOp::Merge { format_source: MergeFormatSource::B, .. }));
+        let changed = NodeOp::Merge { operation: MergeOperation::Over, mix: 1.0, format_source: MergeFormatSource::A, swap: false };
+        assert_eq!(serde_json::to_value(changed).unwrap()["format_source"], "a");
+    }
+
+}
+
+
+#[cfg(test)]
+mod ofx_descriptor_tests {
+    use super::*;
+
+    #[test]
+    fn old_ofx_node_without_input_names_or_choice_metadata_deserializes() {
+        let value = serde_json::json!({"kind":"ofx","plugin_identifier":"example","plugin_path":"example.ofx","inputs":1,"parameters":{"pixel":2},"parameter_layout":[{"name":"pixel","parameter_type":"OfxParamTypeChoice"}]});
+        let op: NodeOp = serde_json::from_value(value).expect("legacy OFX node");
+        assert_eq!(op.input_name(0), "Source");
+        let NodeOp::Ofx { parameter_layout, .. } = op else { panic!("expected OFX node") };
+        assert!(parameter_layout[0].choice_options.is_empty());
+    }
+
+    #[test]
+    fn multi_input_names_follow_the_plugin_clip_description() {
+        let op = NodeOp::Ofx { plugin_identifier: "example".into(), plugin_path: "example.ofx".into(), inputs: 2, input_names: vec!["Foreground".into(), "Background".into()], parameter_layout: Vec::new(), parameters: Default::default(), controls_description: String::new() };
+        assert_eq!(op.input_name(0), "Foreground");
+        assert_eq!(op.input_name(1), "Background");
+    }
+}
+
+#[cfg(test)]
+mod container_graph_tests {
+    use super::*;
+
+    #[test]
+    fn container_ports_track_internal_nodes_and_preserve_links_by_identity() {
+        let mut root = Graph::new();
+        let source = root.add(NodeOp::ImageInput, "Source").unwrap();
+        let container = root.add(new_container_operation(), "Group").unwrap();
+        let sink = root.add(NodeOp::Output, "Sink").unwrap();
+        root.connect(source, container, 0).unwrap();
+        root.connect(container, sink, 0).unwrap();
+        let mut inner = root.scoped(&[container]).unwrap();
+        let input = inner.nodes().iter().find(|node| matches!(node.op, NodeOp::ContainerInput { .. })).unwrap().id;
+        let secondary = inner.add(NodeOp::ContainerOutput { index: 1 }, "Beauty").unwrap();
+        inner.connect(input, secondary, 0).unwrap();
+        root.update_container(&[container], inner).unwrap();
+        assert_eq!(root.node(container).unwrap().outputs.len(), 2);
+        assert_eq!(root.node(container).unwrap().outputs[1].name, "Beauty");
+        root.connect_output(container, 1, sink, 0).unwrap();
+        let mut inner = root.scoped(&[container]).unwrap();
+        let first = inner.nodes().iter().find(|node| matches!(node.op, NodeOp::ContainerOutput { index: 0 })).unwrap().id;
+        inner.remove(first).unwrap();
+        root.update_container(&[container], inner).unwrap();
+        assert_eq!(root.node(container).unwrap().outputs.len(), 1);
+        assert_eq!(root.node(container).unwrap().outputs[0].name, "Beauty");
+        assert_eq!(root.node(sink).unwrap().inputs[0], Some(container));
+        assert_eq!(root.node(sink).unwrap().input_outputs[0], 0);
+        let mut inner = root.scoped(&[container]).unwrap();
+        assert!(inner.remove(secondary).is_err());
+        root.validate().unwrap();
+    }
+
+    #[test]
+    fn nested_container_is_serializable_and_editable_in_scope() {
+        let mut root = Graph::new();
+        let outer = root.add(new_container_operation(), "Outer").unwrap();
+        let mut inner = root.scoped(&[outer]).unwrap();
+        let nested = inner.add(new_container_operation(), "Inner").unwrap();
+        let input = inner.nodes().iter().find(|node| matches!(node.op, NodeOp::ContainerInput { .. })).unwrap().id;
+        let output = inner.nodes().iter().find(|node| matches!(node.op, NodeOp::ContainerOutput { .. })).unwrap().id;
+        inner.connect(input, nested, 0).unwrap();
+        inner.connect(nested, output, 0).unwrap();
+        root.update_container(&[outer], inner).unwrap();
+        let mut deepest = root.scoped(&[outer, nested]).unwrap();
+        let extra = deepest.add(NodeOp::Invert, "Effect").unwrap();
+        let source = deepest.nodes().iter().find(|node| matches!(node.op, NodeOp::ContainerInput { .. })).unwrap().id;
+        let output = deepest.nodes().iter().find(|node| matches!(node.op, NodeOp::ContainerOutput { .. })).unwrap().id;
+        deepest.connect(source, extra, 0).unwrap();
+        deepest.connect(extra, output, 0).unwrap();
+        root.update_container(&[outer, nested], deepest).unwrap();
+        let copy: Graph = serde_json::from_value(serde_json::to_value(&root).unwrap()).unwrap();
+        copy.validate().unwrap();
+        assert!(copy.scoped(&[outer, nested]).unwrap().node(extra).is_some());
+    }
+}
+
+#[cfg(test)]
+mod preset_animation_tests {
+    use super::*;
+
+    #[test]
+    fn preset_updates_existing_key_without_erasing_the_track() {
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::Exposure { stops: 0.0 }, "Exposure").unwrap();
+        let mut node = graph.node(id).unwrap().clone();
+        node.animation.insert("stops".into(), std::collections::BTreeMap::from([(1, serde_json::json!(0.0)), (10, serde_json::json!(10.0))]));
+        let selected = std::collections::BTreeMap::from([("stops".into(), serde_json::json!(2.5))]);
+        let edited = node.with_preset_values(&selected, 10).unwrap();
+        assert_eq!(edited.animation["stops"][&1], serde_json::json!(0.0));
+        assert_eq!(edited.animation["stops"][&10], serde_json::json!(2.5));
+        assert_eq!(edited.parameter_values_at(10)["stops"], serde_json::json!(2.5));
+    }
+
+    #[test]
+    fn preset_adds_key_to_animated_parameter_and_leaves_others_alone() {
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::Exposure { stops: 0.0 }, "Exposure").unwrap();
+        let mut node = graph.node(id).unwrap().clone();
+        node.animation.insert("stops".into(), std::collections::BTreeMap::from([(1, serde_json::json!(0.0)), (10, serde_json::json!(10.0))]));
+        let edited = node.with_preset_values(&std::collections::BTreeMap::from([("stops".into(), serde_json::json!(7.0))]), 5).unwrap();
+        assert_eq!(edited.animation["stops"].len(), 3);
+        assert_eq!(edited.animation["stops"][&5], serde_json::json!(7.0));
+        assert_eq!(edited.animation["stops"][&10], serde_json::json!(10.0));
+        let unknown = std::collections::BTreeMap::from([("missing".into(), serde_json::json!(4))]);
+        assert_eq!(edited.with_preset_values(&unknown, 5).unwrap().animation, edited.animation);
+    }
+}

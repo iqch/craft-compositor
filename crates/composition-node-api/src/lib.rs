@@ -1,0 +1,422 @@
+#![forbid(unsafe_code)]
+
+use composition_core::{Graph, Node, NodeId, Pixel};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const RASTER_CHANNEL: &str = "raster";
+pub const CURVE_CHANNEL: &str = "curve";
+pub const RAMP_CHANNEL: &str = "ramp";
+pub const DIRTY_CHANNEL: &str = "dirty";
+pub const SIZE_CHANNEL: &str = "size";
+pub const RASTER_INFO_CHANNEL: &str = "raster info";
+
+/// A timestamp for a change to one named output. The wall-clock timestamp
+/// records when the event occurred; revision breaks ties and handles clock
+/// corrections. The timestamp is Unix time in nanoseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtyStamp {
+    pub timestamp_unix_ns: u128,
+    pub revision: u64,
+}
+
+impl DirtyStamp {
+    pub fn now(revision: u64) -> Self {
+        let timestamp_unix_ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        Self { timestamp_unix_ns, revision }
+    }
+}
+
+pub use composition_core::{AlphaMode, RasterFormat, RasterInfo, SampleFormat};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChannelContract {
+    Raster(RasterFormat),
+    RasterInfo,
+    Curve,
+    Ramp,
+    Static,
+    Int2,
+    Animated,
+    Binary,
+    Dirty,
+}
+
+impl ChannelContract {
+    pub fn data_family(&self) -> Option<&'static str> {
+        match self {
+            Self::Raster(_) | Self::RasterInfo => Some("raster"),
+            Self::Curve => Some("curve"),
+            Self::Ramp => Some("ramp"),
+            Self::Static => Some("static"),
+            Self::Int2 => Some("int2"),
+            Self::Animated => Some("animated"),
+            Self::Binary => Some("binary"),
+            Self::Dirty => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelDescription {
+    pub name: String,
+    pub contract: ChannelContract,
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Region {
+    pub fn validate(self, canvas: (u32, u32)) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 || self.x.checked_add(self.width).is_none_or(|end| end > canvas.0) || self.y.checked_add(self.height).is_none_or(|end| end > canvas.1) {
+            return Err(format!("invalid region {self:?} for canvas {canvas:?}"));
+        }
+        Ok(())
+    }
+
+    pub fn expand(self, pixels: u32, canvas: (u32, u32)) -> Self {
+        let x = self.x.saturating_sub(pixels);
+        let y = self.y.saturating_sub(pixels);
+        let right = self.x.saturating_add(self.width).saturating_add(pixels).min(canvas.0);
+        let bottom = self.y.saturating_add(self.height).saturating_add(pixels).min(canvas.1);
+        Self { x, y, width: right - x, height: bottom - y }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderRequest {
+    pub region: Region,
+    pub frame: i32,
+    pub canvas: (u32, u32),
+}
+
+impl RenderRequest {
+    pub fn with_region(self, region: Region) -> Result<Self, String> {
+        region.validate(self.canvas)?;
+        Ok(Self { region, ..self })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Raster {
+    pub region: Region,
+    pub pixels: Arc<[Pixel]>,
+}
+
+impl Raster {
+    pub fn new(region: Region, pixels: Vec<Pixel>) -> Result<Self, String> {
+        if region.width == 0 || region.height == 0 || (region.width as usize).checked_mul(region.height as usize) != Some(pixels.len()) {
+            return Err("raster region dimensions do not match its pixels".into());
+        }
+        Ok(Self { region, pixels: pixels.into() })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AnimatedParameter {
+    pub samples: Vec<(i32, Value)>,
+}
+
+impl AnimatedParameter {
+    pub fn new(samples: Vec<(i32, Value)>) -> Result<Self, String> {
+        if samples.is_empty() || samples.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err("animation samples require strictly ascending, unique frame numbers".into());
+        }
+        Ok(Self { samples })
+    }
+
+    pub fn sample_hold(&self, frame: i32) -> &Value {
+        let index = self.samples.partition_point(|(time, _)| *time <= frame).saturating_sub(1);
+        &self.samples[index].1
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Channel {
+    Raster(Raster),
+    RasterInfo(RasterInfo),
+    Curve(Arc<composition_core::PolyData>),
+    Ramp(Arc<composition_core::RampOutput>),
+    Static(Value),
+    Int2([i32; 2]),
+    Animated(Arc<AnimatedParameter>),
+    Binary(Arc<[u8]>),
+    Dirty(DirtyStamp),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Packet {
+    channels: BTreeMap<String, Channel>,
+}
+
+impl Packet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, name: impl Into<String>, channel: Channel) -> Result<(), String> {
+        let name = name.into();
+        if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+            return Err("packet channel names must be nonempty and contain no outer whitespace or control characters".into());
+        }
+        if self.channels.contains_key(&name) {
+            return Err(format!("duplicate packet channel {name}"));
+        }
+        self.channels.insert(name, channel);
+        Ok(())
+    }
+
+    pub fn channel(&self, name: &str) -> Option<&Channel> {
+        self.channels.get(name)
+    }
+
+    pub fn channels(&self) -> &BTreeMap<String, Channel> {
+        &self.channels
+    }
+
+    pub fn raster_info(&self) -> Option<&RasterInfo> {
+        match self.channel(RASTER_INFO_CHANNEL) {
+            Some(Channel::RasterInfo(info)) => Some(info),
+            _ => None,
+        }
+    }
+
+    pub fn set_raster_info(&mut self, info: RasterInfo) -> Result<(), String> {
+        info.validate()?;
+        self.channels.insert(RASTER_INFO_CHANNEL.into(), Channel::RasterInfo(info));
+        Ok(())
+    }
+
+    pub fn raster(&self, name: &str) -> Result<&Raster, String> {
+        match self.channel(name) {
+            Some(Channel::Raster(raster)) => Ok(raster),
+            Some(_) => Err(format!("channel {name} does not contain a raster")),
+            None => Err(format!("packet has no raster channel {name}")),
+        }
+    }
+
+    /// Engine-managed dirty channel. This is not an ordinary user parameter.
+    pub fn set_dirty(&mut self, value: DirtyStamp) {
+        self.channels.insert(DIRTY_CHANNEL.into(), Channel::Dirty(value));
+    }
+
+    pub fn dirty(&self) -> Option<DirtyStamp> {
+        match self.channels.get(DIRTY_CHANNEL) {
+            Some(Channel::Dirty(stamp)) => Some(*stamp),
+            _ => None,
+        }
+    }
+
+    pub fn bytes_estimate(&self) -> usize {
+        self.channels.iter().map(|(name, channel)| {
+            let content = match channel {
+                Channel::Raster(raster) => raster.pixels.len().saturating_mul(std::mem::size_of::<Pixel>()),
+                Channel::RasterInfo(info) => info.format.components.iter().map(String::len).sum::<usize>() + 128,
+                Channel::Curve(value) => value.vertices.len().saturating_mul(std::mem::size_of::<[f32; 2]>()) + 32,
+                Channel::Ramp(value) => value.gradient.vertices.len().saturating_add(2).saturating_mul(std::mem::size_of::<composition_core::RampVertex>()) + 32,
+                Channel::Static(value) => value.to_string().len(),
+                Channel::Int2(_) => std::mem::size_of::<[i32; 2]>(),
+                Channel::Animated(value) => value.samples.iter().map(|(_, item)| item.to_string().len() + 4).sum(),
+                Channel::Binary(value) => value.len(),
+                Channel::Dirty(_) => std::mem::size_of::<DirtyStamp>(),
+            };
+            name.len().saturating_add(content)
+        }).sum()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputDescription {
+    pub name: String,
+    pub channels: Vec<ChannelDescription>,
+}
+
+pub fn raster_output(name: impl Into<String>, format: RasterFormat) -> OutputDescription {
+    OutputDescription { name: name.into(), channels: vec![
+        ChannelDescription { name: RASTER_CHANNEL.into(), contract: ChannelContract::Raster(format) },
+        ChannelDescription { name: RASTER_INFO_CHANNEL.into(), contract: ChannelContract::RasterInfo },
+        ChannelDescription { name: DIRTY_CHANNEL.into(), contract: ChannelContract::Dirty },
+    ] }
+}
+
+pub fn size_value(size: [u32; 2]) -> Value {
+    Value::Array(vec![Value::from(size[0]), Value::from(size[1])])
+}
+
+pub fn parse_size_value(value: &Value) -> Option<[u32; 2]> {
+    let Value::Array(items) = value else { return None; };
+    if items.len() != 2 { return None; }
+    let width = items[0].as_u64().and_then(|v| u32::try_from(v).ok())?;
+    let height = items[1].as_u64().and_then(|v| u32::try_from(v).ok())?;
+    Some([width, height])
+}
+
+pub fn packet_size(packet: &Packet) -> Option<[u32; 2]> {
+    if let Some(size) = packet.raster_info().and_then(|info| info.format.dimensions) { return Some(size); }
+    match packet.channel(SIZE_CHANNEL) {
+        Some(Channel::Int2([width, height])) if *width > 0 && *height > 0 => Some([*width as u32, *height as u32]),
+        Some(Channel::Static(value)) => parse_size_value(value),
+        _ => None,
+    }
+}
+
+pub fn upsert_size_channel(packet: &mut Packet, size: [u32; 2]) -> Result<(), String> {
+    let width = i32::try_from(size[0]).map_err(|_| "size width exceeds i32")?;
+    let height = i32::try_from(size[1]).map_err(|_| "size height exceeds i32")?;
+    if width <= 0 || height <= 0 { return Err("size dimensions must be positive".into()); }
+    let channel = Channel::Int2([width, height]);
+    match packet.channel(SIZE_CHANNEL) {
+        Some(_) => {
+            packet.channels.insert(SIZE_CHANNEL.into(), channel);
+            Ok(())
+        }
+        None => packet.insert(SIZE_CHANNEL, channel),
+    }
+}
+
+pub trait UpstreamRequests {
+    fn input(&self, slot: usize, request: RenderRequest) -> Result<Arc<Packet>, String>;
+    fn external(&self, node: NodeId, request: RenderRequest) -> Result<Option<Arc<Packet>>, String>;
+    fn input_output_description(&self, slot: usize) -> Result<Option<OutputDescription>, String>;
+    fn generation(&self) -> u64 { 0 }
+    fn project_canvas(&self) -> Option<[u32; 2]> { None }
+}
+
+pub trait NodeKernel: Send + Sync {
+    fn output_descriptions(&self, node: &Node) -> Vec<OutputDescription> {
+        node.outputs.iter().map(|port| OutputDescription { name: port.name.clone(), channels: Vec::new() }).collect()
+    }
+
+    fn evaluate(&self, node: &Node, output: usize, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String>;
+
+    fn output_raster_format(&self, _node: &Node, _inputs: &[Option<RasterFormat>], _project: [u32; 2], _frame: i32) -> Result<Option<RasterFormat>, String> { Ok(None) }
+
+    fn invalidate(&self) {}
+}
+
+pub trait ExternalSource: Send + Sync {
+    fn read(&self, node: NodeId, request: RenderRequest) -> Result<Option<Packet>, String>;
+
+    fn for_graph(&self, _graph: Arc<Graph>) -> Option<Arc<dyn ExternalSource>> { None }
+
+    fn describe_raster(&self, _node: NodeId) -> Result<Option<RasterFormat>, String> {
+        Ok(None)
+    }
+}
+
+pub struct EmptySource;
+
+impl ExternalSource for EmptySource {
+    fn read(&self, _node: NodeId, _request: RenderRequest) -> Result<Option<Packet>, String> {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_channels_reject_duplicates_and_preserve_types() {
+        let mut packet = Packet::new();
+        packet.insert("RGBA", Channel::Raster(Raster::new(Region { x: 3, y: 7, width: 1, height: 1 }, vec![Pixel::from_straight([0.3, 0.2, 0.1, 1.0])]).unwrap())).unwrap();
+        packet.insert("animation", Channel::Animated(Arc::new(AnimatedParameter::new(vec![(1, Value::from(0.1)), (7, Value::from(0.7))]).unwrap()))).unwrap();
+        packet.insert("gain", Channel::Static(Value::from(1.5))).unwrap();
+        assert!(packet.insert("gain", Channel::Static(Value::from(4))).is_err());
+        assert!(packet.insert(" ", Channel::Static(Value::Null)).is_err());
+        assert!(matches!(packet.channel("RGBA"), Some(Channel::Raster(_))));
+        match packet.channel("animation").unwrap() {
+            Channel::Animated(track) => assert_eq!(track.sample_hold(4), &Value::from(0.1)),
+            _ => panic!("expected animated channel"),
+        }
+    }
+
+    #[test]
+    fn raster_info_tracks_dimensions_precision_and_optional_ndc() {
+        let mut packet = Packet::new();
+        let format = RasterFormat::rgba32f(Some([4096, 2048]));
+        let mut info = RasterInfo::new(format, [4096, 2048]).unwrap();
+        assert_eq!(info.format.pixel_aspect_ratio, Some(1.0));
+        assert_eq!(info.channel_count, 4);
+        assert_eq!(info.format.components.len(), 4);
+        info.ndc_bounds = Some([0.25, 0.0, 0.75, 1.0]);
+        packet.set_raster_info(info.clone()).unwrap();
+        assert_eq!(packet.raster_info(), Some(&info));
+        assert_eq!(packet_size(&packet), Some([4096, 2048]));
+        info.ndc_bounds = Some([0.75, 0.0, 0.25, 1.0]);
+        assert!(packet.set_raster_info(info).is_err());
+    }
+
+    #[test]
+    fn read_raster_contract_preserves_source_precision() {
+        let mut format = RasterFormat::rgba32f(Some([2048, 1152]));
+        format.source_sample_format = Some(SampleFormat::Unsigned12);
+        format.pixel_aspect_ratio = Some(1.0);
+        format.color_space = Some("linear".into());
+        format.validate().unwrap();
+        assert_eq!(format.sample_format.bits_per_component(), 32);
+        assert_eq!(format.source_sample_format.unwrap().bits_per_component(), 12);
+        let output = raster_output("raster", format.clone());
+        assert_eq!(output.name, "raster");
+        assert_eq!(output.channels[0].name, RASTER_CHANNEL);
+        assert_eq!(output.channels[0].contract, ChannelContract::Raster(format));
+    }
+
+    #[test]
+    fn unknown_source_dimensions_are_not_invented() {
+        let output = raster_output("raster", RasterFormat::rgba32f(None));
+        assert!(matches!(&output.channels[0].contract, ChannelContract::Raster(RasterFormat { dimensions: None, .. })));
+        assert!(RasterFormat::rgba32f(Some([0, 12])).validate().is_err());
+    }
+
+    #[test]
+    fn size_is_a_typed_int2_channel_with_legacy_static_compatibility() {
+        let mut packet = Packet::new();
+        upsert_size_channel(&mut packet, [1920, 1080]).unwrap();
+        assert!(matches!(packet.channel(SIZE_CHANNEL), Some(Channel::Int2([1920, 1080]))));
+        assert_eq!(packet_size(&packet), Some([1920, 1080]));
+        assert_eq!(raster_output("out", RasterFormat::rgba32f(None)).channels[1].contract, ChannelContract::RasterInfo);
+        assert_eq!(raster_output("out", RasterFormat::rgba32f(None)).channels[2].contract, ChannelContract::Dirty);
+        assert!(raster_output("out", RasterFormat::rgba32f(None)).channels.iter().all(|channel| channel.name != SIZE_CHANNEL));
+        let mut legacy = Packet::new();
+        legacy.insert(SIZE_CHANNEL, Channel::Static(size_value([1280, 720]))).unwrap();
+        assert_eq!(packet_size(&legacy), Some([1280, 720]));
+        assert!(upsert_size_channel(&mut legacy, [0, 1]).is_err());
+    }
+
+    #[test]
+    fn dirty_is_a_named_timestamp_channel() {
+        let stamp = DirtyStamp::now(12);
+        let mut packet = Packet::new();
+        packet.insert("raster", Channel::Static(Value::Null)).unwrap();
+        packet.set_dirty(stamp);
+        assert_eq!(packet.dirty(), Some(stamp));
+        assert!(stamp.timestamp_unix_ns > 0);
+        assert!(matches!(packet.channel(DIRTY_CHANNEL), Some(Channel::Dirty(_))));
+        assert!(packet.insert(DIRTY_CHANNEL, Channel::Static(Value::Null)).is_err());
+    }
+
+    #[test]
+    fn expanded_roi_is_clipped_to_canvas() {
+        let region = Region { x: 3, y: 4, width: 2, height: 3 };
+        assert_eq!(region.expand(5, (12, 8)), Region { x: 0, y: 0, width: 10, height: 8 });
+    }
+}
+
+pub trait ExternalSink: Send + Sync {
+    fn write(&self, node: NodeId, request: RenderRequest, packet: &Packet) -> Result<(), String>;
+}
+
+/// A display-only endpoint. Viewer has no graph outputs and never writes files.
+/// The host may upload each raster ROI to a GPU texture or update a CPU preview.
+pub trait ViewerSink: Send + Sync {
+    fn present(&self, node: NodeId, request: RenderRequest, raster: &Raster) -> Result<(), String>;
+}

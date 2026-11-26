@@ -1,0 +1,10 @@
+[package]
+name = "composition-node-basic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Independent source and output node kernels"
+
+[dependencies]
+composition-core.workspace = true
+composition-node-api.workspace = true

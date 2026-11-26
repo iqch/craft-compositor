@@ -1,0 +1,10 @@
+[package]
+name = "composition-node-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GUI-neutral pull evaluation contract for named multi-channel node packets"
+
+[dependencies]
+composition-core.workspace = true
+serde_json.workspace = true

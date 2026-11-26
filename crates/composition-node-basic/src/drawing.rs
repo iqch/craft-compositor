@@ -1,0 +1,180 @@
+use composition_core::{ramp_color, ramp_stops, conical_position, merge_pixel, MergeOperation, Node, NodeOp, Pixel, RampMode, RasterInfo, ShapeMode, StrokeJoin};
+use composition_node_api::{Channel, ChannelContract, Packet, Raster, RasterFormat, RenderRequest, UpstreamRequests, RASTER_CHANNEL};
+
+type Point = [f32; 2];
+type Bounds = [u32; 4];
+
+fn sub(a: Point, b: Point) -> Point { [a[0] - b[0], a[1] - b[1]] }
+fn add(a: Point, b: Point) -> Point { [a[0] + b[0], a[1] + b[1]] }
+fn mul(a: Point, f: f32) -> Point { [a[0] * f, a[1] * f] }
+fn dot(a: Point, b: Point) -> f32 { a[0] * b[0] + a[1] * b[1] }
+fn cross(a: Point, b: Point) -> f32 { a[0] * b[1] - a[1] * b[0] }
+fn length(a: Point) -> f32 { dot(a, a).sqrt() }
+fn normal(a: Point) -> Point { [-a[1], a[0]] }
+fn bounds(a: Point, b: Point) -> [f32; 4] { [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])] }
+fn inside(p: Point, b: [f32; 4]) -> bool { p[0] >= b[0] && p[1] >= b[1] && p[0] < b[2] && p[1] < b[3] }
+fn float_bounds(b: Bounds) -> [f32; 4] { b.map(|v| v as f32) }
+fn clipped(b: [f32; 4], limit: Bounds) -> Option<Bounds> {
+    let result = [(b[0].floor().max(limit[0] as f32) as u32).min(limit[2]), (b[1].floor().max(limit[1] as f32) as u32).min(limit[3]), (b[2].ceil().max(0.0) as u32).min(limit[2]), (b[3].ceil().max(0.0) as u32).min(limit[3])];
+    (result[0] < result[2] && result[1] < result[3]).then_some(result)
+}
+fn union(a: Option<Bounds>, b: Option<Bounds>) -> Option<Bounds> {
+    match (a, b) { (Some(a), Some(b)) => Some([a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]), (a, b) => a.or(b) }
+}
+fn polygon_contains(p: Point, vertices: &[Point]) -> bool {
+    let mut result = false;
+    for (a, b) in vertices.iter().zip(vertices.iter().cycle().skip(1)) {
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] { result = !result; }
+    }
+    result
+}
+fn segment_stroke(p: Point, a: Point, b: Point, radius: f32) -> bool {
+    let d = sub(b, a); let len = length(d);
+    if len <= f32::EPSILON { return false; }
+    let q = sub(p, a); let t = dot(q, d) / (len * len);
+    (0.0..=1.0).contains(&t) && cross(d, q).abs() <= radius * len
+}
+fn triangle_contains(p: Point, a: Point, b: Point, c: Point) -> bool {
+    if cross(sub(b, a), sub(c, a)).abs() <= f32::EPSILON { return false; }
+    let values = [cross(sub(b, a), sub(p, a)), cross(sub(c, b), sub(p, b)), cross(sub(a, c), sub(p, c))];
+    values.iter().all(|v| *v >= 0.0) || values.iter().all(|v| *v <= 0.0)
+}
+fn join_contains(p: Point, a: Point, b: Point, c: Point, radius: f32, join: StrokeJoin) -> bool {
+    if join == StrokeJoin::Round { return length(sub(p, b)) <= radius; }
+    let d = sub(b, a); let e = sub(c, b); let dl = length(d); let el = length(e);
+    if dl <= f32::EPSILON || el <= f32::EPSILON { return false; }
+    let d = mul(d, 1.0 / dl); let e = mul(e, 1.0 / el); let turn = cross(d, e);
+    if turn.abs() <= 1e-5 { return false; }
+    let side = -turn.signum();
+    let first = add(b, mul(normal(d), side * radius)); let second = add(b, mul(normal(e), side * radius));
+    if triangle_contains(p, b, first, second) { return true; }
+    if join == StrokeJoin::Bevel { return false; }
+    let miter = add(first, mul(d, cross(sub(second, first), e) / turn));
+    length(sub(miter, b)) <= radius * 4.0 && triangle_contains(p, first, miter, second)
+}
+fn stroke_contains(p: Point, vertices: &[Point], closed: bool, radius: f32, join: StrokeJoin) -> bool {
+    if radius <= 0.0 || vertices.len() < 2 { return false; }
+    let n = vertices.len();
+    let segments = if closed { n } else { n - 1 };
+    for i in 0..segments { if segment_stroke(p, vertices[i], vertices[(i + 1) % n], radius) { return true; } }
+    let start = if closed { 0 } else { 1 }; let end = if closed { n } else { n - 1 };
+    (start..end).any(|i| join_contains(p, vertices[(i + n - 1) % n], vertices[i], vertices[(i + 1) % n], radius, join))
+}
+fn shape_contains(p: Point, b: [f32; 4], mode: ShapeMode) -> bool {
+    if !inside(p, b) { return false; }
+    if mode == ShapeMode::Box { return true; }
+    let rx = (b[2] - b[0]) * 0.5; let ry = (b[3] - b[1]) * 0.5;
+    if rx <= 0.0 || ry <= 0.0 { return false; }
+    let dx = (p[0] - b[0] - rx) / rx; let dy = (p[1] - b[1] - ry) / ry;
+    dx * dx + dy * dy <= 1.0
+}
+
+pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
+    let options = node.op.generator_options().ok_or("missing generator options")?;
+    let size = if let Some(description) = upstream.input_output_description(0)? {
+        description.channels.into_iter().find_map(|channel| match channel.contract { ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => format.dimensions, _ => None }).unwrap_or([options.width, options.height])
+    } else { [options.width, options.height] };
+    let request = RenderRequest { canvas: (size[0], size[1]), ..request };
+    request.region.validate(request.canvas)?;
+    let full = [0, 0, size[0], size[1]];
+    let input = if node.inputs.first().copied().flatten().is_some() { Some(upstream.input(0, request)?) } else { None };
+    let input_crop = input.as_ref().and_then(|p| p.raster_info()).and_then(|info| info.crop_bounds);
+    let limit = if options.use_crop { input_crop.unwrap_or(full) } else { full };
+    let raster = input.as_ref().map(|p| p.raster(RASTER_CHANNEL).or_else(|_| p.raster("RGBA"))).transpose()?;
+    let sample_input = |x: u32, y: u32| -> Pixel {
+        if !inside([x as f32 + 0.5, y as f32 + 0.5], float_bounds(input_crop.unwrap_or(full))) { return Pixel { rgba: [0.0; 4] }; }
+        let Some(r) = raster else { return Pixel { rgba: [0.0; 4] }; };
+        if x < r.region.x || y < r.region.y || x - r.region.x >= r.region.width || y - r.region.y >= r.region.height { return Pixel { rgba: [0.0; 4] }; }
+        r.pixels[(y - r.region.y) as usize * r.region.width as usize + (x - r.region.x) as usize]
+    };
+    let shape_bounds = match &node.op { NodeOp::Shape { corner_one, corner_two, .. } => if options.use_crop && input_crop.is_some() { float_bounds(limit) } else { bounds(*corner_one, *corner_two) }, _ => float_bounds(limit) };
+    let generated_bounds = match &node.op {
+        NodeOp::Shape { .. } => clipped(shape_bounds, limit),
+        NodeOp::Ramp { .. } => Some(limit),
+        NodeOp::PolyCurve { curve, stroke_width, join, .. } => {
+            let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+            for p in &curve.vertices { b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]; }
+            let padding = *stroke_width * if *join == StrokeJoin::Miter { 2.0 } else { 0.5 };
+            clipped([b[0]-padding, b[1]-padding, b[2]+padding, b[3]+padding], limit)
+        }
+        _ => None,
+    };
+    let stops = if let NodeOp::Ramp { gradient, mode, .. } = &node.op { ramp_stops(gradient, *mode) } else { Vec::new() };
+    let count = (request.region.width as usize).checked_mul(request.region.height as usize).ok_or("generator ROI too large")?;
+    let mut pixels = Vec::with_capacity(count);
+    for y in request.region.y..request.region.y + request.region.height {
+        for x in request.region.x..request.region.x + request.region.width {
+            let background = sample_input(x, y);
+            if !generated_bounds.is_some_and(|[left, top, right, bottom]| x >= left && y >= top && x < right && y < bottom) {
+                pixels.push(if options.apply && input.is_some() { background } else { Pixel { rgba: [0.0; 4] } });
+                continue;
+            }
+            let mut value = [0.0; 4];
+            for dy in [0.25, 0.75] { for dx in [0.25, 0.75] {
+                let point = [x as f32 + dx, y as f32 + dy];
+                if !inside(point, float_bounds(limit)) { continue; }
+                let pixel = match &node.op {
+                    NodeOp::Shape { mode, rgba, .. } => if shape_contains(point, shape_bounds, *mode) { Pixel::from_straight(*rgba) } else { Pixel { rgba: [0.0; 4] } },
+                    NodeOp::Ramp { mode, gradient, .. } => {
+                        let axis = sub(gradient.end.point, gradient.start.point); let delta = sub(point, gradient.start.point); let len = length(axis).max(f32::EPSILON);
+                        let t = match mode { RampMode::Linear => dot(delta, axis)/(len*len), RampMode::Radial => length(delta)/len, RampMode::Conical => conical_position(gradient, point), RampMode::Heightmap => { let c = background.straight(); 0.2126*c[0] + 0.7152*c[1] + 0.0722*c[2] } };
+                        Pixel::from_straight(ramp_color(&stops, *mode, t))
+                    }
+                    NodeOp::PolyCurve { curve, fill, stroke, stroke_width, join, .. } => {
+                        let base = if curve.closed && polygon_contains(point, &curve.vertices) { Pixel::from_straight(*fill) } else { Pixel { rgba: [0.0; 4] } };
+                        if stroke_contains(point, &curve.vertices, curve.closed, *stroke_width * 0.5, *join) { merge_pixel(Pixel::from_straight(*stroke), base, MergeOperation::Over, 1.0) } else { base }
+                    }
+                    _ => unreachable!(),
+                };
+                for (i, c) in value.iter_mut().enumerate() { *c += pixel.rgba[i] * 0.25; }
+            } }
+            let generated = Pixel { rgba: value };
+            pixels.push(if options.apply && input.is_some() { merge_pixel(generated, background, options.operation, 1.0) } else { generated });
+        }
+    }
+    let mut packet = Packet::new();
+    if options.apply {
+        if let Some(input) = &input {
+            for (name, channel) in input.channels() {
+                if matches!(name.as_str(), RASTER_CHANNEL | "RGBA" | composition_node_api::RASTER_INFO_CHANNEL | composition_node_api::DIRTY_CHANNEL) { continue; }
+                if (name == composition_node_api::CURVE_CHANNEL && matches!(node.op, NodeOp::PolyCurve { .. })) || (name == composition_node_api::RAMP_CHANNEL && matches!(node.op, NodeOp::Ramp { .. })) { continue; }
+                packet.insert(name.clone(), channel.clone())?;
+            }
+        }
+    }
+    packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
+    let mut info = RasterInfo::new(RasterFormat::rgba32f(Some(size)), size)?;
+    info.ndc_bounds = input.as_ref().and_then(|p| p.raster_info()).and_then(|i| i.ndc_bounds);
+    let crop = if options.apply && input.is_some() { union(Some(input_crop.unwrap_or(full)), generated_bounds) } else { generated_bounds };
+    info.crop_bounds = crop.filter(|bounds| *bounds != full);
+    packet.set_raster_info(info)?;
+    match &node.op {
+        NodeOp::PolyCurve { curve, .. } => packet.insert(composition_node_api::CURVE_CHANNEL, Channel::Curve(std::sync::Arc::new(curve.clone())))?,
+        NodeOp::Ramp { mode, gradient, .. } => packet.insert(composition_node_api::RAMP_CHANNEL, Channel::Ramp(std::sync::Arc::new(composition_core::RampOutput { mode: *mode, gradient: gradient.clone() })))?,
+        _ => {}
+    }
+    Ok(packet)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shape_circle_and_box_use_normalized_bounds() {
+        let b = bounds([8.0, 2.0], [2.0, 8.0]);
+        assert_eq!(b, [2.0, 2.0, 8.0, 8.0]);
+        assert!(shape_contains([2.1, 2.1], b, ShapeMode::Box));
+        assert!(!shape_contains([2.1, 2.1], b, ShapeMode::Circle));
+        assert!(shape_contains([5.0, 5.0], b, ShapeMode::Circle));
+    }
+    #[test]
+    fn open_polyline_has_no_closing_stroke() {
+        let points = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]];
+        assert!(!stroke_contains([2.0, 2.0], &points, false, 0.2, StrokeJoin::Round));
+        assert!(stroke_contains([2.0, 2.0], &points, true, 0.2, StrokeJoin::Round));
+    }
+    #[test]
+    fn crop_union_enlarges_for_shape_outside_input_crop() {
+        assert_eq!(union(Some([2, 2, 4, 4]), Some([5, 1, 9, 6])), Some([2, 1, 9, 6]));
+    }
+}

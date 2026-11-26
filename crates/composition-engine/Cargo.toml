@@ -1,0 +1,12 @@
+[package]
+name = "composition-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless progressive composition graph executor"
+
+[dependencies]
+composition-core.workspace = true
+composition-node-api.workspace = true
+composition-node-registry = { path = "../composition-node-registry" }
+composition-node-basic = { path = "../composition-node-basic" }

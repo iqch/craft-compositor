@@ -1,0 +1,20 @@
+[package]
+name = "composition-node-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Node dispatch registry with independently compiled kernels"
+
+[dependencies]
+composition-core.workspace = true
+composition-node-api.workspace = true
+composition-node-io = { path = "../composition-node-io" }
+composition-node-basic = { path = "../composition-node-basic" }
+composition-node-pan = { path = "../composition-node-pan" }
+composition-node-grade = { path = "../composition-node-grade" }
+composition-node-color-correct = { path = "../composition-node-color-correct" }
+composition-node-merge = { path = "../composition-node-merge" }
+composition-node-invert = { path = "../composition-node-invert" }
+composition-node-exposure = { path = "../composition-node-exposure" }
+
+composition-node-ofx = { path = "../composition-node-ofx" }

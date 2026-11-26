@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/composition-core",
+    "crates/composecraft-runtime",
+    "crates/composition-node-api",
+    "crates/composition-node-basic",
+    "crates/composition-node-pan",
+    "crates/composition-node-grade",
+    "crates/composition-node-color-correct",
+    "crates/composition-node-merge",
+    "crates/composition-node-io",
+    "crates/composition-node-invert",
+    "crates/composition-node-exposure",
+    "crates/composition-io-files",
+    "crates/composition-node-registry",
+    "crates/composition-node-ofx",
+    "crates/composition-engine",
+    "crates/composecraft-ofx",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+craft-nurbs = { git = "https://github.com/iqch/craft-nurbs" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+composition-core = { path = "crates/composition-core" }
+composition-engine = { path = "crates/composition-engine" }
+composition-node-api = { path = "crates/composition-node-api" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 8

@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "graph": {
+    "version": 1,
+    "next_id": 2,
+    "nodes": [
+      {
+        "id": 1,
+        "name": "Background",
+        "op": { "kind": "background", "rgba": [0.2, 0.4, 0.6, 1.0] },
+        "inputs": []
+      }
+    ]
+  },
+  "render": {
+    "output": 1,
+    "width": 64,
+    "height": 48,
+    "frame": 1,
+    "first_frame": 1,
+    "last_frame": 1,
+    "frame_rate": 24.0,
+    "stripe_rows": 16,
+    "workers": 4
+  },
+  "ui": {
+    "positions": { "1": [120.0, 80.0] }
+  }
+}

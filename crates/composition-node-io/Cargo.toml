@@ -1,0 +1,10 @@
+[package]
+name = "composition-node-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Independent Read, Write, Viewer and output kernels"
+
+[dependencies]
+composition-core.workspace = true
+composition-node-api.workspace = true

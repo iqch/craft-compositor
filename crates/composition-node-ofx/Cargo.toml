@@ -1,0 +1,11 @@
+[package]
+name = "composition-node-ofx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+composition-core.workspace = true
+composition-node-api.workspace = true
+composecraft-ofx = { path = "../composecraft-ofx" }
+serde_json.workspace = true

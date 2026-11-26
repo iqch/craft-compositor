@@ -1,0 +1,98 @@
+#![forbid(unsafe_code)]
+
+use composition_core::NodeOp;
+use composition_node_api::NodeKernel;
+use composition_node_io::{ReadKernel, ViewerKernel, WriteKernel};
+use composition_node_basic::BasicKernel;
+use composition_node_pan::PanKernel;
+use composition_node_grade::GradeKernel;
+use composition_node_color_correct::ColorCorrectKernel;
+use composition_node_merge::MergeKernel;
+use composition_node_invert::InvertKernel;
+use composition_node_exposure::ExposureKernel;
+use composition_node_ofx::OfxKernel;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Clone, Default)]
+pub struct NodeRegistry {
+    kernels: HashMap<&'static str, Arc<dyn NodeKernel>>,
+}
+
+impl NodeRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn builtin() -> Self {
+        let mut registry = Self::new();
+        let read: Arc<dyn NodeKernel> = Arc::new(ReadKernel);
+        let basic: Arc<dyn NodeKernel> = Arc::new(BasicKernel);
+        for kind in ["read", "image_input", "container_input"] {
+            registry.register(kind, Arc::clone(&read));
+        }
+        for kind in ["background", "checkerboard", "solid", "fit", "crop", "shape", "ramp", "poly_curve", "placeholder", "container"] {
+            registry.register(kind, Arc::clone(&basic));
+        }
+        registry.register("pan", Arc::new(PanKernel));
+        registry.register("viewer", Arc::new(ViewerKernel));
+        registry.register("write", Arc::new(WriteKernel));
+        registry.register("output", Arc::new(WriteKernel));
+        registry.register("container_output", Arc::new(WriteKernel));
+        registry.register("invert", Arc::new(InvertKernel));
+        registry.register("exposure", Arc::new(ExposureKernel));
+        registry.register("ofx", Arc::new(OfxKernel::default()));
+        registry.register("grade", Arc::new(GradeKernel));
+        registry.register("color_correct", Arc::new(ColorCorrectKernel));
+        let merge: Arc<dyn NodeKernel> = Arc::new(MergeKernel);
+        registry.register("merge", Arc::clone(&merge));
+        registry.register("over", merge);
+        registry
+    }
+
+    pub fn register(&mut self, kind: &'static str, kernel: Arc<dyn NodeKernel>) {
+        self.kernels.insert(kind, kernel);
+    }
+
+    pub fn fresh_scope(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.register("ofx", Arc::new(OfxKernel::default()));
+        cloned
+    }
+
+    pub fn invalidate(&self) { for kernel in self.kernels.values() { kernel.invalidate(); } }
+
+    pub fn get(&self, op: &NodeOp) -> Option<&Arc<dyn NodeKernel>> {
+        self.kernels.get(kind(op))
+    }
+}
+
+pub fn kind(op: &NodeOp) -> &'static str {
+    match op {
+        NodeOp::Solid { .. } => "solid",
+        NodeOp::Background { .. } => "background",
+        NodeOp::Checkerboard { .. } => "checkerboard",
+        NodeOp::Fit { .. } => "fit",
+        NodeOp::Pan { .. } => "pan",
+        NodeOp::Crop { .. } => "crop",
+        NodeOp::Shape { .. } => "shape",
+        NodeOp::Ramp { .. } => "ramp",
+        NodeOp::PolyCurve { .. } => "poly_curve",
+        NodeOp::ImageInput => "image_input",
+        NodeOp::Read { .. } => "read",
+        NodeOp::Exposure { .. } => "exposure",
+        NodeOp::Invert => "invert",
+        NodeOp::Grade { .. } => "grade",
+        NodeOp::ColorCorrect { .. } => "color_correct",
+        NodeOp::Over => "over",
+        NodeOp::Merge { .. } => "merge",
+        NodeOp::Viewer => "viewer",
+        NodeOp::Output => "output",
+        NodeOp::Write { .. } => "write",
+        NodeOp::Placeholder { .. } => "placeholder",
+        NodeOp::Ofx { .. } => "ofx",
+        NodeOp::Container { .. } => "container",
+        NodeOp::ContainerInput { .. } => "container_input",
+        NodeOp::ContainerOutput { .. } => "container_output",
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "composition-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Portable composition graph, JSON adapter and pixel evaluator"
+
+[dependencies]
+craft-nurbs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
