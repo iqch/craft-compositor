@@ -1,5 +1,14 @@
 # Craft Compositor
 
+## CORE-R17 - test dependency correction
+
+Declare the workspace `serde_json` dependency in `composition-engine` for tests only. Preserve the CORE-R16 SDF Meta graph serialization regression test. No rendering, public API or build pipeline changes.
+
+## CORE-R16 — independent curve outputs and curve fields
+
+See [curve field nodes and packet contracts](docs/curve-fields.md). PolyCurve has a separate geometry output; Region and SDF Meta are shared GUI-independent field nodes. The established automated build pipeline checks, tests, builds, commits and publishes.
+
+
 Shared, GUI-independent Rust composition library extracted from ComposeCraft R12.46 (runtime R12.45) and used by ComposeCraft and AniCraft. Initial extraction: **CORE-R01**. License: MIT OR Apache-2.0; vendored OpenFX API headers retain their own license notices.
 
 ## Workspace

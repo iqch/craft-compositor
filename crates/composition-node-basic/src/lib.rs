@@ -7,6 +7,7 @@ use composition_node_api::{
 };
 
 mod drawing;
+mod curve_fields;
 mod nurbs_raster;
 
 pub struct BasicKernel;
@@ -282,10 +283,11 @@ impl NodeKernel for BasicKernel {
             NodeOp::Background { width, height, .. } | NodeOp::Checkerboard { width, height, .. } | NodeOp::Fit { width, height, .. } => RasterFormat::rgba32f(Some([*width, *height])),
             _ => node.op.generator_options().map(|options| RasterFormat::rgba32f(Some([options.width, options.height]))).unwrap_or_else(|| RasterFormat::rgba32f(None)),
         };
-        node.outputs.iter().map(|port| {
-            let mut description = raster_output(&port.name, format.clone());
+        node.outputs.iter().enumerate().map(|(index, port)| {
+            let mut description = if index == 1 && matches!(&node.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) { OutputDescription { name: port.name.clone(), channels: Vec::new() } } else { raster_output(&port.name, format.clone()) };
             let channel = match &node.op {
                 NodeOp::PolyCurve { .. } => Some((composition_node_api::CURVE_CHANNEL, ChannelContract::Curve)),
+                NodeOp::SdfMeta { .. } if index == 1 => Some((composition_node_api::CURVES_CHANNEL, ChannelContract::Curves)),
                 NodeOp::Ramp { .. } => Some((composition_node_api::RAMP_CHANNEL, ChannelContract::Ramp)),
                 _ => None,
             };
@@ -298,6 +300,8 @@ impl NodeKernel for BasicKernel {
     }
 
     fn evaluate(&self, node: &Node, output: usize, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
+        if matches!(&node.op, NodeOp::PolyCurve { .. }) && output == 1 { return drawing::curve_data(node, request, upstream); }
+        if matches!(&node.op, NodeOp::SdfMeta { .. } | NodeOp::CurveRegion { .. }) { return curve_fields::evaluate(node, output, request, upstream); }
         if output != 0 && !matches!(&node.op, NodeOp::Placeholder { .. }) {
             return Err(format!("basic node {} has no implementation for output {output}", node.id));
         }

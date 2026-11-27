@@ -31,7 +31,7 @@ impl NodeRegistry {
         for kind in ["read", "image_input", "container_input"] {
             registry.register(kind, Arc::clone(&read));
         }
-        for kind in ["background", "checkerboard", "solid", "fit", "crop", "shape", "ramp", "poly_curve", "placeholder", "container"] {
+        for kind in ["background", "checkerboard", "solid", "fit", "crop", "shape", "ramp", "poly_curve", "curve_region", "sdf_meta", "placeholder", "container"] {
             registry.register(kind, Arc::clone(&basic));
         }
         registry.register("pan", Arc::new(PanKernel));
@@ -78,6 +78,8 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::Shape { .. } => "shape",
         NodeOp::Ramp { .. } => "ramp",
         NodeOp::PolyCurve { .. } => "poly_curve",
+        NodeOp::CurveRegion { .. } => "curve_region",
+        NodeOp::SdfMeta { .. } => "sdf_meta",
         NodeOp::ImageInput => "image_input",
         NodeOp::Read { .. } => "read",
         NodeOp::Exposure { .. } => "exposure",

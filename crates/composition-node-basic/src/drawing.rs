@@ -86,20 +86,38 @@ fn shape_contains(p: Point, b: [f32; 4], mode: ShapeMode) -> bool {
     dx * dx + dy * dy <= 1.0
 }
 
+pub(crate) fn curve_data(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
+    let NodeOp::PolyCurve { curve, curve_source, fill_enabled, fill, .. } = &node.op else { return Err("expected PolyCurve".into()); };
+    let mut curve = if *curve_source == CurveSource::Input {
+        let packet = upstream.input_curve_data(0, request)?;
+        let Some(Channel::Curve(source)) = packet.channel(composition_node_api::CURVE_CHANNEL) else { return Err("PolyCurve Input mode requires an upstream curve channel".into()); };
+        source.as_ref().clone()
+    } else { curve.clone() };
+    curve.fill_rgba = fill_enabled.then_some(*fill);
+    let mut packet = Packet::new();
+    for (name, spline) in curve.spline_channels() { packet.insert(name, Channel::Spline(std::sync::Arc::new(spline)))?; }
+    packet.insert(composition_node_api::CURVE_CHANNEL, Channel::Curve(std::sync::Arc::new(curve)))?;
+    Ok(packet)
+}
+
 pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
     let options = node.op.generator_options().ok_or("missing generator options")?;
-    let size = if let Some(description) = upstream.input_output_description(0)? {
-        description.channels.into_iter().find_map(|channel| match channel.contract { ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => format.dimensions, _ => None }).unwrap_or([options.width, options.height])
-    } else { [options.width, options.height] };
+    let description = upstream.input_output_description(0)?;
+    let has_raster = description.as_ref().is_some_and(|d| d.channels.iter().any(|c| c.name == RASTER_CHANNEL && matches!(&c.contract, ChannelContract::Raster(_))));
+    let size = description.and_then(|d| d.channels.into_iter().find_map(|channel| match channel.contract { ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => format.dimensions, _ => None })).unwrap_or([options.width, options.height]);
     let request = RenderRequest { canvas: (size[0], size[1]), ..request };
     request.region.validate(request.canvas)?;
     let full = [0, 0, size[0], size[1]];
-    let input = if node.inputs.first().copied().flatten().is_some() { Some(upstream.input(0, request)?) } else { None };
+    let connected = node.inputs.first().copied().flatten().is_some();
+    let input = if !connected { None } else if matches!(&node.op, NodeOp::PolyCurve { .. }) && (!has_raster || (!options.apply && !options.use_crop)) {
+        if matches!(&node.op, NodeOp::PolyCurve { curve_source: CurveSource::Input, .. }) { Some(upstream.input_curve_data(0, request)?) } else { None }
+    } else { Some(upstream.input(0, request)?) };
     let mut resolved_node = node.clone();
     if let NodeOp::PolyCurve { curve, curve_source: CurveSource::Input, .. } = &mut resolved_node.op {
         let Some(Channel::Curve(source)) = input.as_ref().and_then(|packet| packet.channel(composition_node_api::CURVE_CHANNEL)) else { return Err("PolyCurve Input mode requires an upstream curve channel".into()); };
         *curve = source.as_ref().clone();
     }
+    if let NodeOp::PolyCurve { curve, fill_enabled, fill, .. } = &mut resolved_node.op { curve.fill_rgba = fill_enabled.then_some(*fill); }
     let node = &resolved_node;
     let input_crop = input.as_ref().and_then(|p| p.raster_info()).and_then(|info| info.crop_bounds);
     let limit = if options.use_crop { input_crop.unwrap_or(full) } else { full };
@@ -154,12 +172,12 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
         for x in request.region.x..request.region.x + request.region.width {
             let background = sample_input(x, y);
             if !generated_bounds.is_some_and(|[left, top, right, bottom]| x >= left && y >= top && x < right && y < bottom) {
-                pixels.push(if options.apply && input.is_some() { background } else { Pixel { rgba: [0.0; 4] } });
+                pixels.push(if options.apply && raster.is_some() { background } else { Pixel { rgba: [0.0; 4] } });
                 continue;
             }
             if let Some((region, native)) = &native_pixels {
                 let generated = native[(y - region.y) as usize * region.width as usize + (x - region.x) as usize];
-                pixels.push(if options.apply && input.is_some() { merge_pixel(generated, background, options.operation, 1.0) } else { generated });
+                pixels.push(if options.apply && raster.is_some() { merge_pixel(generated, background, options.operation, 1.0) } else { generated });
                 continue;
             }
             let mut value = [0.0; 4];
@@ -182,7 +200,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
                 for (i, c) in value.iter_mut().enumerate() { *c += pixel.rgba[i] * 0.25; }
             } }
             let generated = Pixel { rgba: value };
-            pixels.push(if options.apply && input.is_some() { merge_pixel(generated, background, options.operation, 1.0) } else { generated });
+            pixels.push(if options.apply && raster.is_some() { merge_pixel(generated, background, options.operation, 1.0) } else { generated });
         }
     }
     let mut packet = Packet::new();
@@ -198,7 +216,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
     packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
     let mut info = RasterInfo::new(RasterFormat::rgba32f(Some(size)), size)?;
     info.ndc_bounds = input.as_ref().and_then(|p| p.raster_info()).and_then(|i| i.ndc_bounds);
-    let crop = if options.apply && input.is_some() { union(Some(input_crop.unwrap_or(full)), generated_bounds) } else { generated_bounds };
+    let crop = if options.apply && raster.is_some() { union(Some(input_crop.unwrap_or(full)), generated_bounds) } else { generated_bounds };
     info.crop_bounds = crop.filter(|bounds| *bounds != full);
     packet.set_raster_info(info)?;
     match &node.op {

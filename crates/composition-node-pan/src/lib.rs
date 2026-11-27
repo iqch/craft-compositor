@@ -116,6 +116,7 @@ impl NodeKernel for PanKernel {
                 if name != RASTER_CHANNEL && name != "RGBA" && name != RASTER_INFO_CHANNEL && name != DIRTY_CHANNEL {
                     let transformed = match channel {
                         Channel::Curve(curve) => Channel::Curve(std::sync::Arc::new(curve.transformed(*zoom_origin, 2.0_f32.powf(zoom_stops), *move_by)?)),
+                        Channel::Curves(curves) => Channel::Curves(std::sync::Arc::new(curves.iter().map(|curve| curve.transformed(*zoom_origin, 2.0_f32.powf(zoom_stops), *move_by)).collect::<Result<Vec<_>, _>>()?)),
                         _ => channel.clone(),
                     };
                     result.insert(name.clone(), transformed)?;

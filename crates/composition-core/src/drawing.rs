@@ -130,6 +130,8 @@ pub struct PolyData {
     #[serde(default = "default_curve_name")]
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_rgba: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colored: Option<ColorStroke>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<craft_nurbs::NurbsPath>,
@@ -140,17 +142,18 @@ pub struct PolyData {
 }
 
 impl Default for PolyData {
-    fn default() -> Self { Self { vertices: vec![[100.0, 100.0].into(), [500.0, 100.0].into(), [500.0, 400.0].into(), [100.0, 400.0].into()], closed: true, mode: CurveMode::Nurbs, name: default_curve_name(), colored: None, native: None } }
+    fn default() -> Self { Self { vertices: vec![[100.0, 100.0].into(), [500.0, 100.0].into(), [500.0, 400.0].into(), [100.0, 400.0].into()], closed: true, mode: CurveMode::Nurbs, name: default_curve_name(), fill_rgba: None, colored: None, native: None } }
 }
 
 impl PolyData {
     pub fn polygon(points: impl IntoIterator<Item = [f32; 2]>, closed: bool) -> Self {
-        Self { vertices: points.into_iter().map(PolyVertex::new).collect(), closed, mode: CurveMode::Polygon, name: default_curve_name(), colored: None, native: None }
+        Self { vertices: points.into_iter().map(PolyVertex::new).collect(), closed, mode: CurveMode::Polygon, name: default_curve_name(), fill_rgba: None, colored: None, native: None }
     }
 
     pub fn validate(&self) -> Result<(), String> {
         if self.vertices.len() < 2 || self.vertices.len() > 512 { return Err("PolyCurve supports 2..512 vertices".into()); }
         if self.name.len() > 4096 || self.name.chars().any(char::is_control) { return Err("invalid curve name".into()); }
+        if let Some(fill) = self.fill_rgba { validate_color(fill)?; }
         if let Some(colored) = &self.colored { colored.validate()?; }
         for vertex in &self.vertices {
             if vertex.point.iter().any(|value| !value.is_finite()) { return Err("invalid curve point".into()); }

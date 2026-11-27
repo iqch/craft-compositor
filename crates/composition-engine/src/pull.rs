@@ -379,6 +379,25 @@ impl PacketExecutor {
         executor.request_frame(endpoint, 0, request.frame, request.region)
     }
 
+    fn geometry_description(&self, node: NodeId) -> Result<Option<OutputDescription>, String> {
+        let base = self.prepared.graph.node(node).ok_or_else(|| format!("missing node {node}"))?;
+        if base.disabled || !matches!(&base.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) { return Ok(None); }
+        let mut n = base.clone();
+        n.op = base.operation_at(self.prepared.render.frame);
+        let kernel = self.registry.get(&n.op).ok_or("missing geometry kernel")?;
+        let mut description = kernel.output_descriptions(&n).into_iter().nth(1).ok_or("missing geometry output")?;
+        if matches!(&n.op, NodeOp::PolyCurve { curve_source: composition_core::CurveSource::Input, .. }) {
+            if let Some(source) = n.inputs.first().copied().flatten() {
+                let index = n.input_outputs.first().copied().unwrap_or(0);
+                let upstream = if index <= 1 { self.geometry_description(source)? } else { None };
+                let upstream = match upstream { Some(d) => Some(d), None => self.output_descriptions(source)?.into_iter().nth(index) };
+                if let Some(upstream) = upstream { for channel in upstream.channels { if channel.contract == ChannelContract::Spline && !description.channels.iter().any(|c| c.name == channel.name) { description.channels.push(channel); } } }
+            }
+        }
+        description.channels.push(ChannelDescription { name: DIRTY_CHANNEL.into(), contract: ChannelContract::Dirty });
+        Ok(Some(description))
+    }
+
     pub fn output_descriptions(&self, node: NodeId) -> Result<Vec<OutputDescription>, String> {
         let base = self.prepared.graph.node(node).ok_or_else(|| format!("missing node {node}"))?;
         let mut evaluated = base.clone();
@@ -397,11 +416,12 @@ impl PacketExecutor {
                     }
                 }
             }
-        } else if matches!(&instance.op, NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. }) {
+        } else if matches!(&instance.op, NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::CurveRegion { .. }) {
             if let Some(source) = instance.inputs.first().and_then(|value| *value) {
                 let index = instance.input_outputs.first().copied().unwrap_or(0);
-                let upstream = self.output_descriptions(source)?;
-                if let (Some(description), Some(source)) = (descriptions.first_mut(), upstream.get(index)) {
+                let geometry = if index == 1 { self.geometry_description(source)? } else { None };
+                let source = match geometry { Some(description) => Some(description), None => self.output_descriptions(source)?.into_iter().nth(index) };
+                if let (Some(description), Some(source)) = (descriptions.first_mut(), source.as_ref()) {
                     if let Some(source_format) = source.channels.iter().find_map(|channel| match &channel.contract {
                         ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.clone()),
                         _ => None,
@@ -415,9 +435,10 @@ impl PacketExecutor {
                     let apply = instance.op.generator_options().is_some_and(|options| options.apply);
                     for channel in &source.channels {
                         let spline = matches!(channel.name.as_str(), "spline.width" | "spline.offset" | "spline.opacity");
-                        let inherit = (input_curve && spline) || (apply && !(polycurve && spline));
+                        let inherit = !matches!(&instance.op, NodeOp::CurveRegion { .. }) && ((input_curve && spline) || (apply && !(polycurve && spline)));
                         if inherit && channel.name != DIRTY_CHANNEL && !description.channels.iter().any(|existing| existing.name == channel.name) { description.channels.push(channel.clone()); }
                     }
+                    if input_curve { if let Some(aux) = descriptions.get_mut(1) { for channel in &source.channels { if channel.contract == ChannelContract::Spline && !aux.channels.iter().any(|existing| existing.name == channel.name) { aux.channels.push(channel.clone()); } } } }
                 }
             }
         } else if let NodeOp::Fit { width, height, .. } = &instance.op {
@@ -530,7 +551,9 @@ impl PacketExecutor {
     }
 
     pub fn request_data_frame(&self, node: NodeId, output: usize, frame: i32) -> Result<Arc<Packet>, String> {
-        let [width, height] = self.native_raster_size(node, output).unwrap_or([self.prepared.render.width, self.prepared.render.height]);
+        let project = [self.prepared.render.width, self.prepared.render.height];
+        let direct_geometry = output == 1 && self.prepared.graph.node(node).is_some_and(|n| !n.disabled && matches!(&n.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }));
+        let [width, height] = if direct_geometry { project } else { self.native_raster_size(node, output).unwrap_or(project) };
         self.evaluate(node, output, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, frame, canvas: (width, height) }, self.generation.load(Ordering::Acquire))
     }
 
@@ -802,6 +825,7 @@ impl PacketExecutor {
         if output >= instance.outputs.len() {
             return Err(format!("node {node} has no output {output}"));
         }
+        let request = if !instance.disabled && output == 1 && matches!(&instance.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) { RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, canvas: (self.prepared.render.width, self.prepared.render.height), ..request } } else { request };
         let key = CacheKey { node, output, frame: request.frame, region: request.region, canvas: request.canvas };
         if let Some(hit) = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
             return Ok(hit);
@@ -894,6 +918,15 @@ impl UpstreamRequests for InputResolver<'_> {
         self.executor.evaluate(upstream, output, request, self.generation)
     }
 
+    fn input_curve_data(&self, slot: usize, request: RenderRequest) -> Result<Arc<Packet>, String> {
+        let instance = self.executor.prepared.graph.node(self.node).ok_or_else(|| format!("missing node {}", self.node))?;
+        let source = instance.inputs.get(slot).copied().flatten().ok_or_else(|| format!("node {} input socket {slot} is not connected", self.node))?;
+        let upstream = self.executor.prepared.graph.node(source).ok_or_else(|| format!("missing node {source}"))?;
+        let mut output = instance.input_outputs.get(slot).copied().unwrap_or(0);
+        if !upstream.disabled && output == 0 && matches!(&upstream.op, NodeOp::PolyCurve { .. }) { output = 1; }
+        self.executor.evaluate(source, output, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request }, self.generation)
+    }
+
     fn external(&self, node: NodeId, request: RenderRequest) -> Result<Option<Arc<Packet>>, String> {
         if node != self.node {
             return Err("a node can request external data only for itself".into());
@@ -912,6 +945,7 @@ impl UpstreamRequests for InputResolver<'_> {
             return Ok(None);
         };
         let output = instance.input_outputs.get(slot).copied().unwrap_or(0);
+        if output == 1 { if let Some(description) = self.executor.geometry_description(*upstream)? { return Ok(Some(description)); } }
         Ok(self.executor.output_descriptions(*upstream)?.into_iter().nth(output))
     }
 }
@@ -1157,6 +1191,105 @@ mod node_contract_tests {
         }
     }
 
+    fn square_curve(graph: &mut Graph, name: &str, left: f32, top: f32, right: f32, bottom: f32, color: [f32;4]) -> NodeId {
+        let mut op = NodeOp::poly_curve_default();
+        let NodeOp::PolyCurve { curve, fill, stroke_enabled, options, .. } = &mut op else { unreachable!() };
+        *curve = composition_core::PolyData::polygon([[left,top],[right,top],[right,bottom],[left,bottom]], true);
+        curve.name = name.into();
+        *fill = color;
+        *stroke_enabled = false;
+        options.width = 40;
+        options.height = 40;
+        graph.add(op, name).unwrap()
+    }
+
+    struct NoRasterAccess;
+    impl ExternalSource for NoRasterAccess {
+        fn read(&self, _node: NodeId, _request: RenderRequest) -> Result<Option<Packet>, String> { panic!("geometry output requested source raster") }
+        fn describe_raster(&self, _node: NodeId) -> Result<Option<RasterFormat>, String> { panic!("geometry output requested source raster description") }
+    }
+
+    #[test]
+    fn polycurve_geometry_output_does_not_pull_raster_and_is_roi_independent() {
+        let mut graph = Graph::new();
+        let image = graph.add(NodeOp::ImageInput,"Unavailable raster").unwrap();
+        let source = square_curve(&mut graph,"Source",4.0,4.0,36.0,36.0,[1.0,0.0,0.0,1.0]);
+        graph.connect(image, source, 0).unwrap();
+        let mut op = NodeOp::poly_curve_default();
+        let NodeOp::PolyCurve { curve_source, fill, options, .. } = &mut op else { unreachable!() };
+        *curve_source = composition_core::CurveSource::Input;
+        *fill = [0.0,1.0,0.0,0.5];
+        options.width = 40; options.height = 40;
+        let live = graph.add(op,"Live").unwrap();
+        graph.connect(source, live, 0).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph,RenderSettings::for_output(live,40,40)).unwrap());
+        let executor = PacketExecutor::new(prepared,Arc::new(NoRasterAccess)).unwrap();
+        let a = executor.request_data_frame(live,1,1).unwrap();
+        let b = executor.request_frame(live,1,1,Region { x:12,y:12,width:8,height:8 }).unwrap();
+        assert!(a.raster(RASTER_CHANNEL).is_err());
+        assert!(matches!(a.channel("curve"),Some(Channel::Curve(c)) if c.name == "Source" && c.fill_rgba == Some([0.0,1.0,0.0,0.5])));
+        assert!(Arc::ptr_eq(&a,&b));
+    }
+
+    #[test]
+    fn two_contour_region_feathers_and_matches_tile() {
+        let mut graph = Graph::new();
+        let outer = square_curve(&mut graph,"Outer",4.0,4.0,36.0,36.0,[1.0;4]);
+        let inner = square_curve(&mut graph,"Inner",12.0,12.0,28.0,28.0,[1.0;4]);
+        let mut op = NodeOp::curve_region_default();
+        let NodeOp::CurveRegion { rgba, options, .. } = &mut op else { unreachable!() };
+        *rgba = [1.0,0.0,0.0,1.0];
+        options.width = 40; options.height = 40;
+        let region = graph.add(op,"Region").unwrap();
+        graph.connect_output(outer,1,region,0).unwrap(); graph.connect_output(inner,1,region,1).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph,RenderSettings::for_output(region,40,40)).unwrap());
+        let executor = PacketExecutor::new(prepared,Arc::new(NoRasterAccess)).unwrap();
+        let full = executor.request_native_frame(region,0,1,Region { x:0,y:0,width:40,height:40 }).unwrap();
+        let raster = full.raster(RASTER_CHANNEL).unwrap();
+        assert_eq!(raster.pixels[20*40+20].rgba,[1.0,0.0,0.0,1.0]);
+        assert_eq!(raster.pixels[1*40+1].rgba,[0.0;4]);
+        let alpha = raster.pixels[20*40+8].rgba[3];
+        assert!(alpha > 0.3 && alpha < 0.8);
+        let tile = executor.request_native_frame(region,0,1,Region { x:8,y:20,width:1,height:1 }).unwrap();
+        assert_eq!(tile.raster(RASTER_CHANNEL).unwrap().pixels[0],raster.pixels[20*40+8]);
+    }
+
+    #[test]
+    fn sdf_meta_keeps_fill_colors_and_independent_curve_array() {
+        let mut graph = Graph::new();
+        let red = square_curve(&mut graph,"Red",4.0,4.0,12.0,16.0,[1.0,0.0,0.0,1.0]);
+        let blue = square_curve(&mut graph,"Blue",24.0,4.0,32.0,16.0,[0.0,0.0,1.0,1.0]);
+        let mut op = NodeOp::sdf_meta_default();
+        let NodeOp::SdfMeta { radius, options, .. } = &mut op else { unreachable!() };
+        *radius = 6.0; options.width = 40; options.height = 40;
+        let sdf = graph.add(op.clone(),"Meta").unwrap();
+        graph.connect(red,sdf,0).unwrap(); graph.connect_output(blue,1,sdf,1).unwrap();
+        let NodeOp::SdfMeta { inputs, weights, .. } = &mut op else { unreachable!() };
+        *inputs = 3; weights.push(1.0);
+        graph.set_op(sdf,op).unwrap();
+        assert_eq!(graph.node(sdf).unwrap().inputs,vec![Some(red),Some(blue),None]);
+        assert_eq!(graph.node(sdf).unwrap().input_outputs,vec![0,1,0]);
+        let mut nested = NodeOp::sdf_meta_default();
+        let NodeOp::SdfMeta { inputs, weights, options, .. } = &mut nested else { unreachable!() };
+        *inputs = 1; weights.truncate(1); options.width = 40; options.height = 40;
+        let nested = graph.add(nested,"Nested Meta").unwrap();
+        graph.connect_output(sdf,1,nested,0).unwrap();
+        let graph: Graph = serde_json::from_value(serde_json::to_value(graph).unwrap()).unwrap();
+        assert_eq!(graph.node(nested).unwrap().input_outputs,vec![1]);
+        let prepared = Arc::new(PreparedGraph::new(graph,RenderSettings::for_output(sdf,40,40)).unwrap());
+        let executor = PacketExecutor::new(prepared,Arc::new(NoRasterAccess)).unwrap();
+        let data = executor.request_data_frame(nested,1,1).unwrap();
+        assert!(data.raster(RASTER_CHANNEL).is_err());
+        assert!(matches!(data.channel("curves"),Some(Channel::Curves(curves)) if curves.len()==2 && curves[0].fill_rgba==Some([1.0,0.0,0.0,1.0]) && curves[1].fill_rgba==Some([0.0,0.0,1.0,1.0])));
+        let full = executor.request_native_frame(sdf,0,1,Region { x:0,y:0,width:40,height:40 }).unwrap();
+        assert!(full.channel("curves").is_none());
+        let raster = full.raster(RASTER_CHANNEL).unwrap();
+        assert!(raster.pixels[8*40+8].rgba[0] > 0.9 && raster.pixels[8*40+28].rgba[2] > 0.9);
+        assert_eq!(raster.pixels[35*40+35].rgba,[0.0;4]);
+        let tile = executor.request_native_frame(sdf,0,1,Region { x:8,y:8,width:1,height:1 }).unwrap();
+        assert_eq!(tile.raster(RASTER_CHANNEL).unwrap().pixels[0],raster.pixels[8*40+8]);
+    }
+
     #[test]
     fn nurbs_packet_respects_roi_and_preserves_control_data() {
         use composition_core::{CurveMode, PolyVertex};
@@ -1170,7 +1303,8 @@ mod node_contract_tests {
         curve.vertices[1].corner = true;
         *fill = [0.25, 0.5, 1.0, 1.0];
         *stroke_width = 0.0;
-        let expected = curve.clone();
+        let mut expected = curve.clone();
+        expected.fill_rgba = Some(*fill);
         let node = graph.add(op, "NURBS").unwrap();
         let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(node, 40, 40)).unwrap());
         let executor = PacketExecutor::new(prepared, Arc::new(RegionSourceAdapter { source: Arc::new(super::super::FrameSources::default()) })).unwrap();

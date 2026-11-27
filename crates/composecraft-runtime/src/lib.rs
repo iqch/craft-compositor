@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 pub mod io_pipeline;
 
-pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R15";
+pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R17";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectSettings {

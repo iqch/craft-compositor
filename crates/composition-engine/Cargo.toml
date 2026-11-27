@@ -10,3 +10,6 @@ composition-core.workspace = true
 composition-node-api.workspace = true
 composition-node-registry = { path = "../composition-node-registry" }
 composition-node-basic = { path = "../composition-node-basic" }
+
+[dev-dependencies]
+serde_json.workspace = true

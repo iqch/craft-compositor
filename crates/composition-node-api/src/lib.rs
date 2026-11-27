@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const RASTER_CHANNEL: &str = "raster";
 pub const CURVE_CHANNEL: &str = "curve";
+pub const CURVES_CHANNEL: &str = "curves";
 pub const RAMP_CHANNEL: &str = "ramp";
 pub const DIRTY_CHANNEL: &str = "dirty";
 pub const SIZE_CHANNEL: &str = "size";
@@ -36,6 +37,7 @@ pub enum ChannelContract {
     Raster(RasterFormat),
     RasterInfo,
     Curve,
+    Curves,
     Spline,
     Ramp,
     Static,
@@ -49,7 +51,7 @@ impl ChannelContract {
     pub fn data_family(&self) -> Option<&'static str> {
         match self {
             Self::Raster(_) | Self::RasterInfo => Some("raster"),
-            Self::Curve => Some("curve"),
+            Self::Curve | Self::Curves => Some("curve"),
             Self::Spline => Some("spline"),
             Self::Ramp => Some("ramp"),
             Self::Static => Some("static"),
@@ -146,6 +148,7 @@ pub enum Channel {
     Raster(Raster),
     RasterInfo(RasterInfo),
     Curve(Arc<composition_core::PolyData>),
+    Curves(Arc<Vec<composition_core::PolyData>>),
     Spline(Arc<composition_core::SplineData>),
     Ramp(Arc<composition_core::RampOutput>),
     Static(Value),
@@ -223,6 +226,7 @@ impl Packet {
             let content = match channel {
                 Channel::Raster(raster) => raster.pixels.len().saturating_mul(std::mem::size_of::<Pixel>()),
                 Channel::RasterInfo(info) => info.format.components.iter().map(String::len).sum::<usize>() + 128,
+                Channel::Curves(values) => values.iter().map(|value| value.vertices.len().saturating_mul(std::mem::size_of::<composition_core::PolyVertex>() * 4) + value.name.len() + 128).sum(),
                 Channel::Curve(value) => value.vertices.len().saturating_mul(std::mem::size_of::<composition_core::PolyVertex>() * 4) + value.name.len() + 128,
                 Channel::Spline(value) => value.profile.points.len().saturating_mul(std::mem::size_of::<[f64; 2]>()) + 32,
                 Channel::Ramp(value) => value.gradient.vertices.len().saturating_add(2).saturating_mul(std::mem::size_of::<composition_core::RampVertex>()) + 32,
@@ -288,6 +292,7 @@ pub fn upsert_size_channel(packet: &mut Packet, size: [u32; 2]) -> Result<(), St
 
 pub trait UpstreamRequests {
     fn input(&self, slot: usize, request: RenderRequest) -> Result<Arc<Packet>, String>;
+    fn input_curve_data(&self, slot: usize, request: RenderRequest) -> Result<Arc<Packet>, String> { self.input(slot, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request }) }
     fn external(&self, node: NodeId, request: RenderRequest) -> Result<Option<Arc<Packet>>, String>;
     fn input_output_description(&self, slot: usize) -> Result<Option<OutputDescription>, String>;
     fn generation(&self) -> u64 { 0 }

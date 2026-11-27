@@ -47,9 +47,11 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
                     Ok([*width, *height])
                 }
             }
-            NodeOp::Shape { options, .. } | NodeOp::Ramp { options, .. } | NodeOp::PolyCurve { options, .. } => {
-                if let Some(upstream) = node.inputs.first().copied().flatten() { node_output_size(graph, upstream, describe_reader, project, frame, seen) } else { Ok([options.width, options.height]) }
+            NodeOp::Shape { options, .. } | NodeOp::Ramp { options, .. } | NodeOp::PolyCurve { options, .. } | NodeOp::CurveRegion { options, .. } => {
+                if node.input_outputs.first().copied().unwrap_or(0) == 0 { if let Some(upstream) = node.inputs.first().copied().flatten() { return node_output_size(graph, upstream, describe_reader, project, frame, seen); } }
+                Ok([options.width, options.height])
             }
+            NodeOp::SdfMeta { options, .. } => Ok([options.width, options.height]),
             NodeOp::Fit { width, height, .. } => {
                 if let Some(size_source) = node.inputs.get(1).copied().flatten() {
                     node_output_size(graph, size_source, describe_reader, project, frame, seen).or(Ok([*width, *height]))
@@ -108,6 +110,17 @@ pub fn executor(graph: &Graph, settings: &ProjectSettings, output: NodeId, frame
     let (prepared, source) = prepare(graph, settings, output, frame)?;
     let executor = Arc::new(PacketExecutor::with_context(Arc::clone(&prepared), source, context)?);
     Ok((executor, prepared))
+}
+
+pub fn data_executor(graph: &Graph, settings: &ProjectSettings, output: NodeId, frame: i32, context: ExecutionContext) -> Result<Arc<PacketExecutor>, String> {
+    let source: Arc<dyn ExternalSource> = Arc::new(FileSource::new(Arc::new(graph.clone())));
+    let mut render = RenderSettings::for_output(output, settings.width, settings.height);
+    render.frame = frame;
+    render.first_frame = settings.first_frame.min(frame);
+    render.last_frame = settings.last_frame.max(frame);
+    render.frame_rate = settings.frame_rate;
+    let prepared = Arc::new(PreparedGraph::new(graph.clone(), render)?);
+    Ok(Arc::new(PacketExecutor::with_context(prepared, source, context)?))
 }
 
 pub fn display_with_area(executor: &PacketExecutor, graph: &Graph, output: NodeId, frame: i32, prepared: &PreparedGraph) -> Result<(Arc<Frame>, [u32; 4]), String> {

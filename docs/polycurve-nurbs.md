@@ -1,5 +1,10 @@
 # PolyCurve — native NURBS, named packet geometry and profiles (CORE-R08)
 
+## CORE-R16 — geometry-only output and fill metadata
+
+See [curve fields](curve-fields.md) for the new output 1, fill attribute, Region and SDF Meta contracts. The existing output 0 remains mixed Raster + Curve.
+
+
 ## CORE-R10 — pixel-space sampling
 
 Requires the CN.003 API on the published `craft-nurbs` main branch, not the previous v0.2.0 tag. The actual new commit was not supplied; Cargo resolves and records it in Cargo.lock. Do not publish this engine revision before the upstream library and the complete engine tests/build pass.

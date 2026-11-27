@@ -113,6 +113,8 @@ pub enum NodeOp {
     Shape { mode: ShapeMode, rgba: [f32; 4], corner_one: [f32; 2], corner_two: [f32; 2], #[serde(flatten)] options: GeneratorOptions },
     Ramp { mode: RampMode, gradient: RampData, #[serde(flatten)] options: GeneratorOptions },
     PolyCurve { curve: PolyData, #[serde(default)] curve_source: CurveSource, #[serde(default = "default_enabled")] fill_enabled: bool, #[serde(default = "default_enabled")] stroke_enabled: bool, fill: [f32; 4], stroke: [f32; 4], stroke_width: f32, join: StrokeJoin, #[serde(default)] cap: StrokeCap, #[serde(default = "default_enabled")] adaptive_sampling: bool, #[serde(default = "default_curve_segment_length_px")] max_segment_length_px: f64, #[serde(default = "default_curve_deviation_px")] max_deviation_px: f64, #[serde(flatten)] options: GeneratorOptions },
+    CurveRegion { rgba: [f32; 4], feather: Profile, #[serde(flatten)] options: GeneratorOptions },
+    SdfMeta { inputs: usize, weights: Vec<f64>, radius: f64, threshold: f64, detail: u16, #[serde(flatten)] options: GeneratorOptions },
     Pan { #[serde(default)] zoom_origin: [f32; 2], #[serde(default)] zoom: f32, #[serde(default)] zoom_neutral: f32, #[serde(default, rename = "move")] move_by: [f32; 2] },
     ImageInput,
     Read { filename: String, first_frame: i32, last_frame: i32, before: BoundaryMode, after: BoundaryMode },
@@ -168,6 +170,8 @@ impl NodeOp {
                 if let Some(name) = graph.nodes().iter().find(|node| matches!(node.op, Self::ContainerInput { index: slot } if slot == index)).map(|node| node.name.as_str()) { return name.to_owned(); }
             }
         }
+        if matches!(self, Self::CurveRegion { .. }) { return match index { 0 => "Outer".into(), 1 => "Inner".into(), _ => format!("Input {}", index + 1) }; }
+        if matches!(self, Self::SdfMeta { .. }) { return format!("Curve {}", index + 1); }
         if self.input_count() == 1 { return "Source".into(); }
         if matches!(self, Self::Merge { .. } | Self::Over | Self::Fit { .. }) {
             return match index { 0 => "A".into(), 1 => "B".into(), _ => format!("Input {}", index + 1) };
@@ -204,12 +208,15 @@ impl NodeOp {
     }
 
     pub fn generator_options(&self) -> Option<&GeneratorOptions> {
-        match self { Self::Shape { options, .. } | Self::Ramp { options, .. } | Self::PolyCurve { options, .. } => Some(options), _ => None }
+        match self { Self::Shape { options, .. } | Self::Ramp { options, .. } | Self::PolyCurve { options, .. } | Self::CurveRegion { options, .. } | Self::SdfMeta { options, .. } => Some(options), _ => None }
     }
 
     pub fn shape_default() -> Self { Self::Shape { mode: ShapeMode::Box, rgba: [1.0; 4], corner_one: [100.0, 100.0], corner_two: [500.0, 400.0], options: GeneratorOptions::default() } }
     pub fn ramp_default() -> Self { Self::Ramp { mode: RampMode::Linear, gradient: RampData::default(), options: GeneratorOptions::default() } }
     pub fn poly_curve_default() -> Self { Self::PolyCurve { curve: PolyData::default(), curve_source: CurveSource::Local, fill_enabled: true, stroke_enabled: true, fill: [1.0; 4], stroke: [0.0, 0.0, 0.0, 1.0], stroke_width: 2.0, join: StrokeJoin::Round, cap: StrokeCap::Butt, adaptive_sampling: true, max_segment_length_px: default_curve_segment_length_px(), max_deviation_px: default_curve_deviation_px(), options: GeneratorOptions::default() } }
+
+    pub fn curve_region_default() -> Self { Self::CurveRegion { rgba: [1.0; 4], feather: Profile { points: vec![[0.0, 1.0], [1.0, 0.0]] }, options: GeneratorOptions { use_crop: false, apply: true, ..GeneratorOptions::default() } } }
+    pub fn sdf_meta_default() -> Self { Self::SdfMeta { inputs: 2, weights: vec![1.0; 2], radius: 50.0, threshold: 0.5, detail: 128, options: GeneratorOptions { use_crop: false, apply: false, ..GeneratorOptions::default() } } }
 
     pub fn crop_default() -> Self {
         Self::Crop { x: 0, y: 0, width: 0, height: 0 }
@@ -239,8 +246,8 @@ impl NodeOp {
         match self {
             Self::Solid { .. } | Self::ImageInput | Self::Read { .. } | Self::ContainerInput { .. } => 0,
             Self::Background { .. } | Self::Checkerboard { .. } => 1,
-            Self::Fit { .. } | Self::Over | Self::Merge { .. } => 2,
-            Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } => *inputs,
+            Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } => 2,
+            Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } | Self::SdfMeta { inputs, .. } => *inputs,
             _ => 1,
         }
     }
@@ -251,6 +258,8 @@ impl NodeOp {
             Self::Shape { rgba, corner_one, corner_two, .. } => { drawing::validate_color(*rgba).map_err(Error::Invalid)?; drawing::validate_point(*corner_one).map_err(Error::Invalid)?; drawing::validate_point(*corner_two).map_err(Error::Invalid)?; }
             Self::Ramp { gradient, .. } => gradient.validate().map_err(Error::Invalid)?,
             Self::PolyCurve { curve, fill, stroke, stroke_width, max_segment_length_px, max_deviation_px, .. } => { craft_nurbs::SamplingOptions { max_segment_length_px: *max_segment_length_px, max_deviation_px: *max_deviation_px }.validate().map_err(|error| Error::Invalid(error.to_string()))?; curve.validate().map_err(Error::Invalid)?; drawing::validate_color(*fill).map_err(Error::Invalid)?; drawing::validate_color(*stroke).map_err(Error::Invalid)?; if !stroke_width.is_finite() || !(0.0..=32768.0).contains(stroke_width) { return Err(Error::Invalid("invalid PolyCurve stroke width".into())); } }
+            Self::CurveRegion { rgba, feather, .. } => { drawing::validate_color(*rgba).map_err(Error::Invalid)?; if !feather.valid(0.0, 1.0) { return Err(Error::Invalid("invalid Region feather profile".into())); } }
+            Self::SdfMeta { inputs, weights, radius, threshold, detail, .. } => { if !(1..=64).contains(inputs) || weights.len() != *inputs || weights.iter().any(|w| !w.is_finite() || w.abs() > 16.0) || !(0.01..=1e6).contains(radius) || !(0.01..=16.0).contains(threshold) || !(32..=256).contains(detail) { return Err(Error::Invalid("invalid SDF Meta inputs, weights, radius, threshold or detail".into())); } }
             Self::Solid { rgba } => {
                 if rgba.iter().any(|v| !v.is_finite()) || !(0.0..=1.0).contains(&rgba[3]) {
                     return Err(Error::Invalid("solid RGBA must be finite and alpha in [0, 1]".into()));
@@ -356,8 +365,10 @@ pub struct ReferenceOrigin {
 }
 
 fn ensure_drawing_output(op: &NodeOp, outputs: &mut Vec<OutputPort>) {
-    if matches!(op, NodeOp::PolyCurve { .. } | NodeOp::Ramp { .. }) {
+    if matches!(op, NodeOp::PolyCurve { .. } | NodeOp::Ramp { .. } | NodeOp::CurveRegion { .. } | NodeOp::SdfMeta { .. }) {
         *outputs = vec![OutputPort { name: "raster".into(), kind: OutputKind::RgbaImage }];
+        if matches!(op, NodeOp::PolyCurve { .. }) { outputs.push(OutputPort { name: "curve".into(), kind: OutputKind::Curve }); }
+        if matches!(op, NodeOp::SdfMeta { .. }) { outputs.push(OutputPort { name: "curves".into(), kind: OutputKind::Curve }); }
     }
 }
 
@@ -495,7 +506,7 @@ struct GraphWire { version: u32, next_id: NodeId, nodes: Vec<Node> }
 
 impl From<GraphWire> for Graph {
     fn from(mut wire: GraphWire) -> Self {
-        let drawing_nodes: HashSet<NodeId> = wire.nodes.iter().filter(|node| matches!(node.op, NodeOp::PolyCurve { .. } | NodeOp::Ramp { .. })).map(|node| node.id).collect();
+        let drawing_nodes: HashSet<NodeId> = wire.nodes.iter().filter(|node| matches!(node.op, NodeOp::Ramp { .. })).map(|node| node.id).collect();
         for node in &mut wire.nodes {
             ensure_drawing_output(&node.op, &mut node.outputs);
             for (slot, input) in node.inputs.iter().enumerate() {
@@ -557,7 +568,11 @@ impl Graph {
         op.validate()?;
         let node = self.nodes.iter_mut().find(|node| node.id == id).ok_or(Error::MissingNode(id))?;
         if op.input_count() != node.inputs.len() {
-            return Err(Error::Invalid("new operation has a different input count".into()));
+            if matches!((&node.op, &op), (NodeOp::SdfMeta { .. }, NodeOp::SdfMeta { .. })) {
+                node.inputs.resize(op.input_count(), None);
+                node.input_outputs.resize(op.input_count(), 0);
+                node.animation.remove("weights");
+            } else { return Err(Error::Invalid("new operation has a different input count".into())); }
         }
         if matches!(&op, NodeOp::Viewer) {
             node.outputs.clear();
@@ -659,6 +674,7 @@ impl Graph {
         let mut replacement = current;
         replacement.inputs.resize(new_count, None);
         replacement.input_outputs.resize(new_count, 0);
+        if matches!(&replacement.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) && !matches!(&op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. } | NodeOp::Container { .. }) { replacement.outputs.truncate(1); }
         if matches!(&op, NodeOp::Viewer) {
             replacement.outputs.clear();
         } else if replacement.outputs.is_empty() {
@@ -1206,19 +1222,23 @@ mod reference_and_outputs_tests {
         let ramp = graph.add(NodeOp::ramp_default(), "Ramp").unwrap();
         let viewer = graph.add(NodeOp::Viewer, "View").unwrap();
         graph.connect(curve, viewer, 0).unwrap();
-        assert_eq!(graph.node(curve).unwrap().outputs.len(), 1);
+        assert_eq!(graph.node(curve).unwrap().outputs.len(), 2);
         assert_eq!(graph.node(ramp).unwrap().outputs.len(), 1);
         let mut value = serde_json::to_value(&graph).unwrap();
         for node in value["nodes"].as_array_mut().unwrap() {
-            if node["id"] == curve { node["outputs"].as_array_mut().unwrap().push(serde_json::json!({"name":"curve","kind":"curve"})); }
+            if node["id"] == curve { node["outputs"].as_array_mut().unwrap().truncate(1); }
             if node["id"] == ramp { node["outputs"].as_array_mut().unwrap().push(serde_json::json!({"name":"ramp","kind":"ramp"})); }
-            if node["id"] == viewer { node["input_outputs"] = serde_json::json!([1]); }
         }
         let restored: Graph = serde_json::from_value(value).unwrap();
         restored.validate().unwrap();
-        assert_eq!(restored.node(curve).unwrap().outputs.len(), 1);
+        assert_eq!(restored.node(curve).unwrap().outputs.len(), 2);
         assert_eq!(restored.node(ramp).unwrap().outputs.len(), 1);
         assert_eq!(restored.node(viewer).unwrap().input_outputs[0], 0);
+        let mut value = serde_json::to_value(&restored).unwrap();
+        for node in value["nodes"].as_array_mut().unwrap() { if node["id"] == viewer { node["input_outputs"] = serde_json::json!([1]); } }
+        let restored: Graph = serde_json::from_value(value).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.node(viewer).unwrap().input_outputs[0], 1);
     }
 
     #[test]
