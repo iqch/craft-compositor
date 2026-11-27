@@ -1,6 +1,6 @@
-use composition_core::{merge_pixel, MergeOperation, Pixel, PolyData, StrokeJoin};
+use composition_core::{merge_pixel, MergeOperation, Pixel, PolyData, StrokeJoin, StrokeCap};
 use composition_node_api::Region;
-use craft_nurbs::{LineJoin, color::{Color, Paint}, geom::Affine, model::{Appearance, Curve, StrokeStyle}, prepare::PreparedCurve, raster::Request};
+use craft_nurbs::{LineJoin, LineCap, color::{Color, Paint}, geom::Affine, model::{Appearance, Curve, StrokeStyle}, prepare::PreparedCurve, raster::Request};
 
 const TILE: u32 = 512;
 const TOLERANCE: f64 = 0.025;
@@ -23,7 +23,7 @@ fn mask_pixel(color: [f32; 4], alpha: u8) -> Pixel {
     Pixel::from_straight(rgba)
 }
 
-pub(crate) fn render(curve: &PolyData, fill: [f32; 4], stroke: [f32; 4], stroke_width: f32, join: StrokeJoin, region: Region) -> Result<Vec<Pixel>, String> {
+pub(crate) fn render(curve: &PolyData, fill: [f32; 4], stroke: [f32; 4], stroke_width: f32, join: StrokeJoin, cap: StrokeCap, region: Region) -> Result<Vec<Pixel>, String> {
     let count = (region.width as usize).checked_mul(region.height as usize).ok_or("PolyCurve ROI too large")?;
     let mut pixels = vec![Pixel { rgba: [0.0; 4] }; count];
     let colored = curve.colored.is_some();
@@ -33,6 +33,7 @@ pub(crate) fn render(curve: &PolyData, fill: [f32; 4], stroke: [f32; 4], stroke_
     let path = curve.native_path(stroke)?;
     let mut stroke_style = StrokeStyle::new(Paint::solid(Color::WHITE), stroke_width as _);
     stroke_style.join = match join { StrokeJoin::Miter => LineJoin::Miter, StrokeJoin::Round => LineJoin::Round, StrokeJoin::Bevel => LineJoin::Bevel };
+    stroke_style.cap = match cap { StrokeCap::Butt => LineCap::Butt, StrokeCap::Round => LineCap::Round, StrokeCap::Square => LineCap::Square };
     stroke_style.miter_limit = 4.0;
     let fill_curve = Curve { path: path.clone(), xf: Affine::IDENTITY, appearance: Appearance { fill: Paint::solid(Color::WHITE), stroke: StrokeStyle::new(Paint::None, 0.0) }, colored: None, opacity: 1.0, visible: true };
     let stroke_curve = Curve { path, xf: Affine::IDENTITY, appearance: Appearance { fill: Paint::None, stroke: stroke_style }, colored: curve.colored.clone(), opacity: 1.0, visible: true };
@@ -74,7 +75,7 @@ mod tests {
     fn native_curve_is_not_the_control_polygon_and_weights_change_it() {
         let mut curve = example_curve();
         let roi = Region { x: 0, y: 0, width: 32, height: 32 };
-        let draw = |curve: &PolyData| render(curve, [0.0; 4], [1.0; 4], 2.0, StrokeJoin::Round, roi).unwrap();
+        let draw = |curve: &PolyData| render(curve, [0.0; 4], [1.0; 4], 2.0, StrokeJoin::Round, StrokeCap::Butt, roi).unwrap();
         let smooth = draw(&curve);
         assert!(smooth.iter().any(|p| p.rgba[3] > 0.5));
         curve.mode = CurveMode::Polygon;
@@ -92,9 +93,9 @@ mod tests {
         let mut curve = example_curve();
         curve.colored = Some(composition_core::ColorStroke::default());
         for vertex in &mut curve.vertices { vertex.rgba = Some([1.0, 0.0, 0.0, 0.5]); }
-        let full = render(&curve, [0.0; 4], [0.0, 0.0, 0.0, 1.0], 4.0, StrokeJoin::Round, Region { x: 0, y: 0, width: 32, height: 32 }).unwrap();
+        let full = render(&curve, [0.0; 4], [0.0, 0.0, 0.0, 1.0], 4.0, StrokeJoin::Round, StrokeCap::Butt, Region { x: 0, y: 0, width: 32, height: 32 }).unwrap();
         assert!(full.iter().any(|p| p.rgba[0] > 0.35 && p.rgba[1] < 0.01 && p.rgba[3] > 0.35));
-        let sub = render(&curve, [0.0; 4], [0.0, 0.0, 0.0, 1.0], 4.0, StrokeJoin::Round, Region { x: 8, y: 5, width: 16, height: 18 }).unwrap();
+        let sub = render(&curve, [0.0; 4], [0.0, 0.0, 0.0, 1.0], 4.0, StrokeJoin::Round, StrokeCap::Butt, Region { x: 8, y: 5, width: 16, height: 18 }).unwrap();
         for y in 0..18 { for x in 0..16 { for channel in 0..4 { assert!((sub[y * 16 + x].rgba[channel] - full[(y + 5) * 32 + x + 8].rgba[channel]).abs() <= 0.02); } } }
     }
 
@@ -102,10 +103,27 @@ mod tests {
     fn closed_curve_fills_and_open_curve_does_not() {
         let mut curve = PolyData { vertices: [[4.0, 4.0], [28.0, 4.0], [28.0, 28.0], [4.0, 28.0]].into_iter().map(PolyVertex::new).collect(), closed: true, mode: CurveMode::Nurbs, ..PolyData::default() };
         let region = Region { x: 0, y: 0, width: 32, height: 32 };
-        let draw = |curve: &PolyData| render(curve, [2.0, 0.5, 0.25, 0.5], [0.0; 4], 0.0, StrokeJoin::Round, region).unwrap();
+        let draw = |curve: &PolyData| render(curve, [2.0, 0.5, 0.25, 0.5], [0.0; 4], 0.0, StrokeJoin::Round, StrokeCap::Butt, region).unwrap();
         assert_eq!(draw(&curve)[16 * 32 + 16].rgba, [1.0, 0.25, 0.125, 0.5]);
         curve.closed = false;
         assert!(draw(&curve).iter().all(|p| p.rgba == [0.0; 4]));
+    }
+
+    #[test]
+    fn native_plain_and_colored_strokes_honor_caps() {
+        let mut curve = PolyData { vertices: [[20.0, 20.0], [60.0, 20.0]].into_iter().map(PolyVertex::new).collect(), closed: false, mode: CurveMode::Nurbs, ..PolyData::default() };
+        let roi = Region { x: 0, y: 0, width: 80, height: 40 };
+        for colored in [false, true] {
+            curve.colored = colored.then(composition_core::ColorStroke::default);
+            for cap in [StrokeCap::Butt, StrokeCap::Round, StrokeCap::Square] {
+                let pixels = render(&curve, [0.0; 4], [1.0; 4], 20.0, StrokeJoin::Round, cap, roi).unwrap();
+                let alpha = |x: usize, y: usize| pixels[y * 80 + x].rgba[3];
+                assert_eq!(alpha(11, 20) > 0.5, cap != StrokeCap::Butt);
+                assert_eq!(alpha(11, 11) > 0.5, cap == StrokeCap::Square);
+                assert_eq!(alpha(68, 20) > 0.5, cap != StrokeCap::Butt);
+                assert!(alpha(40, 20) > 0.5);
+            }
+        }
     }
 
     #[test]

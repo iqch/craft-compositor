@@ -19,7 +19,7 @@ mod raster;
 mod onscreen;
 mod color_ops;
 mod drawing;
-pub use drawing::{GeneratorOptions, ShapeMode, RampMode, RampVertex, RampData, PolyData, PolyVertex, CurveMode, CurveSource, SplineData, SplineDomain, ColorStroke, ColorMode, Domain, Profile, StrokeJoin, gradient_color, gradient_stops, RampOutput, CurveInsertion, curve_insertion, conical_position, ramp_stops, ramp_color, seed_conical_vertices};
+pub use drawing::{GeneratorOptions, ShapeMode, RampMode, RampVertex, RampData, PolyData, PolyVertex, CurveMode, CurveSource, SplineData, SplineDomain, ColorStroke, ColorMode, Domain, Profile, StrokeJoin, StrokeCap, gradient_color, gradient_stops, RampOutput, CurveInsertion, curve_insertion, conical_position, ramp_stops, ramp_color, seed_conical_vertices};
 pub use color_ops::{color_correct_pixel, grade_pixel, merge_pixel};
 pub use raster::{AlphaMode, RasterFormat, RasterInfo, SampleFormat};
 pub use onscreen::{ofx_hidden_parameters, parse_ofx_controls, OnscreenControl, OnscreenControlKind, OnscreenGizmo, OnscreenGizmoLayer, OnscreenGizmoShape};
@@ -110,7 +110,7 @@ pub enum NodeOp {
     Crop { x: u32, y: u32, width: u32, height: u32 },
     Shape { mode: ShapeMode, rgba: [f32; 4], corner_one: [f32; 2], corner_two: [f32; 2], #[serde(flatten)] options: GeneratorOptions },
     Ramp { mode: RampMode, gradient: RampData, #[serde(flatten)] options: GeneratorOptions },
-    PolyCurve { curve: PolyData, #[serde(default)] curve_source: CurveSource, #[serde(default = "default_enabled")] fill_enabled: bool, #[serde(default = "default_enabled")] stroke_enabled: bool, fill: [f32; 4], stroke: [f32; 4], stroke_width: f32, join: StrokeJoin, #[serde(flatten)] options: GeneratorOptions },
+    PolyCurve { curve: PolyData, #[serde(default)] curve_source: CurveSource, #[serde(default = "default_enabled")] fill_enabled: bool, #[serde(default = "default_enabled")] stroke_enabled: bool, fill: [f32; 4], stroke: [f32; 4], stroke_width: f32, join: StrokeJoin, #[serde(default)] cap: StrokeCap, #[serde(flatten)] options: GeneratorOptions },
     Pan { #[serde(default)] zoom_origin: [f32; 2], #[serde(default)] zoom: f32, #[serde(default)] zoom_neutral: f32, #[serde(default, rename = "move")] move_by: [f32; 2] },
     ImageInput,
     Read { filename: String, first_frame: i32, last_frame: i32, before: BoundaryMode, after: BoundaryMode },
@@ -207,7 +207,7 @@ impl NodeOp {
 
     pub fn shape_default() -> Self { Self::Shape { mode: ShapeMode::Box, rgba: [1.0; 4], corner_one: [100.0, 100.0], corner_two: [500.0, 400.0], options: GeneratorOptions::default() } }
     pub fn ramp_default() -> Self { Self::Ramp { mode: RampMode::Linear, gradient: RampData::default(), options: GeneratorOptions::default() } }
-    pub fn poly_curve_default() -> Self { Self::PolyCurve { curve: PolyData::default(), curve_source: CurveSource::Local, fill_enabled: true, stroke_enabled: true, fill: [1.0; 4], stroke: [0.0, 0.0, 0.0, 1.0], stroke_width: 2.0, join: StrokeJoin::Round, options: GeneratorOptions::default() } }
+    pub fn poly_curve_default() -> Self { Self::PolyCurve { curve: PolyData::default(), curve_source: CurveSource::Local, fill_enabled: true, stroke_enabled: true, fill: [1.0; 4], stroke: [0.0, 0.0, 0.0, 1.0], stroke_width: 2.0, join: StrokeJoin::Round, cap: StrokeCap::Butt, options: GeneratorOptions::default() } }
 
     pub fn crop_default() -> Self {
         Self::Crop { x: 0, y: 0, width: 0, height: 0 }

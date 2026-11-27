@@ -1,4 +1,4 @@
-use composition_core::{ramp_color, ramp_stops, conical_position, merge_pixel, MergeOperation, Node, NodeOp, Pixel, CurveMode, CurveSource, RampMode, RasterInfo, ShapeMode, StrokeJoin};
+use composition_core::{ramp_color, ramp_stops, conical_position, merge_pixel, MergeOperation, Node, NodeOp, Pixel, CurveMode, CurveSource, RampMode, RasterInfo, ShapeMode, StrokeJoin, StrokeCap};
 use composition_node_api::{Channel, ChannelContract, Packet, Raster, RasterFormat, Region, RenderRequest, UpstreamRequests, RASTER_CHANNEL};
 
 type Point = [f32; 2];
@@ -52,11 +52,28 @@ fn join_contains(p: Point, a: Point, b: Point, c: Point, radius: f32, join: Stro
     let miter = add(first, mul(d, cross(sub(second, first), e) / turn));
     length(sub(miter, b)) <= radius * 4.0 && triangle_contains(p, first, miter, second)
 }
-fn stroke_contains(p: Point, vertices: &[Point], closed: bool, radius: f32, join: StrokeJoin) -> bool {
+fn endpoint_contains(p: Point, endpoint: Point, neighbor: Option<Point>, radius: f32, cap: StrokeCap) -> bool {
+    match cap {
+        StrokeCap::Butt => false,
+        StrokeCap::Round => length(sub(p, endpoint)) <= radius,
+        StrokeCap::Square => neighbor.is_some_and(|neighbor| {
+            let outward = sub(endpoint, neighbor);
+            let len = length(outward);
+            len > f32::EPSILON && segment_stroke(p, endpoint, add(endpoint, mul(outward, radius / len)), radius)
+        }),
+    }
+}
+fn stroke_contains(p: Point, vertices: &[Point], closed: bool, radius: f32, join: StrokeJoin, cap: StrokeCap) -> bool {
     if radius <= 0.0 || vertices.len() < 2 { return false; }
     let n = vertices.len();
     let segments = if closed { n } else { n - 1 };
     for i in 0..segments { if segment_stroke(p, vertices[i], vertices[(i + 1) % n], radius) { return true; } }
+    if !closed && cap != StrokeCap::Butt {
+        let first = vertices[0]; let last = vertices[n - 1];
+        let first_neighbor = vertices.iter().copied().skip(1).find(|v| length(sub(*v, first)) > f32::EPSILON);
+        let last_neighbor = vertices.iter().copied().rev().skip(1).find(|v| length(sub(*v, last)) > f32::EPSILON);
+        if endpoint_contains(p, first, first_neighbor, radius, cap) || endpoint_contains(p, last, last_neighbor, radius, cap) { return true; }
+    }
     let start = if closed { 0 } else { 1 }; let end = if closed { n } else { n - 1 };
     (start..end).any(|i| join_contains(p, vertices[(i + n - 1) % n], vertices[i], vertices[(i + 1) % n], radius, join))
 }
@@ -97,14 +114,17 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
     let generated_bounds = match &node.op {
         NodeOp::Shape { .. } => clipped(shape_bounds, limit),
         NodeOp::Ramp { .. } => Some(limit),
-        NodeOp::PolyCurve { curve, stroke_width, join, fill, stroke, fill_enabled, stroke_enabled, .. } => {
+        NodeOp::PolyCurve { curve, stroke_width, join, cap, fill, stroke, fill_enabled, stroke_enabled, .. } => {
             let has_fill = *fill_enabled && curve.closed && curve.vertices.len() > 2 && fill[3] > 0.0;
             let has_stroke = *stroke_enabled && *stroke_width > 0.0 && (stroke[3] > 0.0 || curve.colored.is_some() && curve.vertices.iter().any(|vertex| vertex.rgba.is_some_and(|rgba| rgba[3] > 0.0)));
             if !has_fill && !has_stroke { None } else {
             let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
             for vertex in &curve.vertices { let p = vertex.point; b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]; }
             let native = curve.mode == CurveMode::Nurbs || curve.colored.is_some();
-            let padding = if has_stroke { curve.colored.as_ref().map_or(*stroke_width * if *join == StrokeJoin::Miter { 2.0 } else { 0.5 }, |colored| colored.offset_amount.abs() as f32 + *stroke_width * if *join == StrokeJoin::Miter { 4.0 } else { 1.0 }) } else { 0.0 } + if native { 1.0 } else { 0.0 };
+            let join_factor: f32 = if *join == StrokeJoin::Miter { 4.0 } else { 1.0 };
+            let cap_factor: f32 = if !curve.closed && *cap == StrokeCap::Square { std::f32::consts::SQRT_2 } else { 1.0 };
+            let factor = join_factor.max(cap_factor);
+            let padding = if has_stroke { curve.colored.as_ref().map_or(*stroke_width * 0.5 * factor, |colored| colored.offset_amount.abs() as f32 + *stroke_width * factor) } else { 0.0 } + if native { 1.0 } else { 0.0 };
             clipped([b[0]-padding, b[1]-padding, b[2]+padding, b[3]+padding], limit)
             }
         }
@@ -112,7 +132,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
     };
     let mut polygon_points = Vec::new();
     let mut native_pixels = None;
-    if let NodeOp::PolyCurve { curve, fill, stroke, stroke_width, join, fill_enabled, stroke_enabled, .. } = &node.op {
+    if let NodeOp::PolyCurve { curve, fill, stroke, stroke_width, join, cap, fill_enabled, stroke_enabled, .. } = &node.op {
         if curve.mode == CurveMode::Nurbs || curve.colored.is_some() {
             if let Some(b) = generated_bounds {
                 let left = b[0].max(request.region.x);
@@ -121,7 +141,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
                 let bottom = b[3].min(request.region.y + request.region.height);
                 if left < right && top < bottom {
                     let region = Region { x: left, y: top, width: right - left, height: bottom - top };
-                    let pixels = super::nurbs_raster::render(curve, if *fill_enabled { *fill } else { [0.0; 4] }, *stroke, if *stroke_enabled { *stroke_width } else { 0.0 }, *join, region)?;
+                    let pixels = super::nurbs_raster::render(curve, if *fill_enabled { *fill } else { [0.0; 4] }, *stroke, if *stroke_enabled { *stroke_width } else { 0.0 }, *join, *cap, region)?;
                     native_pixels = Some((region, pixels));
                 }
             }
@@ -153,9 +173,9 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
                         let t = match mode { RampMode::Linear => dot(delta, axis)/(len*len), RampMode::Radial => length(delta)/len, RampMode::Conical => conical_position(gradient, point), RampMode::Heightmap => { let c = background.straight(); 0.2126*c[0] + 0.7152*c[1] + 0.0722*c[2] } };
                         Pixel::from_straight(ramp_color(&stops, *mode, t))
                     }
-                    NodeOp::PolyCurve { curve, fill, stroke, stroke_width, join, fill_enabled, stroke_enabled, .. } => {
+                    NodeOp::PolyCurve { curve, fill, stroke, stroke_width, join, cap, fill_enabled, stroke_enabled, .. } => {
                         let base = if *fill_enabled && curve.closed && polygon_contains(point, &polygon_points) { Pixel::from_straight(*fill) } else { Pixel { rgba: [0.0; 4] } };
-                        if *stroke_enabled && stroke_contains(point, &polygon_points, curve.closed, *stroke_width * 0.5, *join) { merge_pixel(Pixel::from_straight(*stroke), base, MergeOperation::Over, 1.0) } else { base }
+                        if *stroke_enabled && stroke_contains(point, &polygon_points, curve.closed, *stroke_width * 0.5, *join, *cap) { merge_pixel(Pixel::from_straight(*stroke), base, MergeOperation::Over, 1.0) } else { base }
                     }
                     _ => unreachable!(),
                 };
@@ -206,8 +226,24 @@ mod tests {
     #[test]
     fn open_polyline_has_no_closing_stroke() {
         let points = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]];
-        assert!(!stroke_contains([2.0, 2.0], &points, false, 0.2, StrokeJoin::Round));
-        assert!(stroke_contains([2.0, 2.0], &points, true, 0.2, StrokeJoin::Round));
+        assert!(!stroke_contains([2.0, 2.0], &points, false, 0.2, StrokeJoin::Round, StrokeCap::Butt));
+        assert!(stroke_contains([2.0, 2.0], &points, true, 0.2, StrokeJoin::Round, StrokeCap::Butt));
+    }
+    #[test]
+    fn polygon_caps_are_independent_of_join_and_ignored_on_closed_paths() {
+        let points = [[10.0, 10.0], [30.0, 10.0]];
+        for join in [StrokeJoin::Miter, StrokeJoin::Round, StrokeJoin::Bevel] {
+            for cap in [StrokeCap::Butt, StrokeCap::Round, StrokeCap::Square] {
+                assert_eq!(stroke_contains([6.5, 10.0], &points, false, 4.0, join, cap), cap != StrokeCap::Butt);
+                assert_eq!(stroke_contains([6.5, 6.5], &points, false, 4.0, join, cap), cap == StrokeCap::Square);
+                assert_eq!(stroke_contains([33.5, 10.0], &points, false, 4.0, join, cap), cap != StrokeCap::Butt);
+            }
+        }
+        let closed = [[10.0, 10.0], [30.0, 10.0], [20.0, 30.0]];
+        for y in 5..35 { for x in 5..35 {
+            let p = [x as f32 + 0.5, y as f32 + 0.5];
+            assert_eq!(stroke_contains(p, &closed, true, 4.0, StrokeJoin::Bevel, StrokeCap::Butt), stroke_contains(p, &closed, true, 4.0, StrokeJoin::Bevel, StrokeCap::Square));
+        } }
     }
     #[test]
     fn crop_union_enlarges_for_shape_outside_input_crop() {

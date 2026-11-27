@@ -42,6 +42,10 @@ pub enum RampMode { Linear, Radial, Conical, Heightmap }
 #[serde(rename_all = "snake_case")]
 pub enum StrokeJoin { Miter, Round, Bevel }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeCap { #[default] Butt, Round, Square }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RampVertex { pub point: [f32; 2], pub rgba: [f32; 4] }
 
@@ -457,6 +461,18 @@ mod tests {
         assert_eq!(ramp_stops(&data,RampMode::Conical),stops);
         data.end.point = [0.0,1.0];
         assert!((conical_position(&data, [0.0,12.0])).abs()<1e-6);
+    }
+
+    #[test]
+    fn polycurve_cap_round_trips_and_legacy_defaults_to_butt() {
+        let mut op = crate::NodeOp::poly_curve_default();
+        let crate::NodeOp::PolyCurve { cap, .. } = &mut op else { unreachable!() };
+        *cap = StrokeCap::Square;
+        let mut wire = serde_json::to_value(&op).unwrap();
+        assert_eq!(wire["cap"], "square");
+        assert_eq!(serde_json::from_value::<crate::NodeOp>(wire.clone()).unwrap(), op);
+        wire.as_object_mut().unwrap().remove("cap");
+        assert!(matches!(serde_json::from_value::<crate::NodeOp>(wire).unwrap(), crate::NodeOp::PolyCurve { cap: StrokeCap::Butt, .. }));
     }
 
     #[test]

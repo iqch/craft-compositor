@@ -31,3 +31,5 @@ See [migration and updates](docs/consumer-integration.md). Keep crate and public
 ## PolyCurve / Craft NURBS
 
 CORE-R08 extends the [native PolyCurve contract](docs/polycurve-nurbs.md) with named incoming geometry, knot-preserving refinement, colored profiles, spline packets and Pan geometry. The delta includes CORE-R07 changes. Validate the core before advancing app dependencies.
+
+CORE-R09 adds independent stroke caps for PolyCurve. See the sampling follow-up in [the PolyCurve contract](docs/polycurve-nurbs.md).
