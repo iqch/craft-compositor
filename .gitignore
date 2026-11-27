@@ -1,4 +1,6 @@
 /target/
 *.pdb
+*.zip
+*.log
 /.delta/
 /.versions/

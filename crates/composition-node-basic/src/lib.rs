@@ -7,6 +7,7 @@ use composition_node_api::{
 };
 
 mod drawing;
+mod nurbs_raster;
 
 pub struct BasicKernel;
 
@@ -289,6 +290,9 @@ impl NodeKernel for BasicKernel {
                 _ => None,
             };
             if let Some((name, contract)) = channel { description.channels.push(composition_node_api::ChannelDescription { name: name.into(), contract }); }
+            if let NodeOp::PolyCurve { curve, curve_source, .. } = &node.op {
+                if *curve_source != composition_core::CurveSource::Input { for (name, _) in curve.spline_channels() { description.channels.push(composition_node_api::ChannelDescription { name: name.into(), contract: ChannelContract::Spline }); } }
+            }
             description
         }).collect()
     }

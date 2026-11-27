@@ -75,7 +75,7 @@ impl NodeKernel for PanKernel {
             dimensions
         } else {
             let first = upstream.input(0, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request })?;
-            let dimensions = packet_size(&first).ok_or("Pan input has no raster dimensions")?;
+            let dimensions = packet_size(&first).unwrap_or([request.canvas.0, request.canvas.1]);
             probe = Some(first);
             dimensions
         };
@@ -97,30 +97,36 @@ impl NodeKernel for PanKernel {
         } else if let Some(probe) = probe { Some(probe) } else {
             Some(upstream.input(0, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, frame: request.frame, canvas: (dimensions[0], dimensions[1]) })?)
         };
-        let raster = input.as_ref().map(|packet| packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))).transpose()?;
+        let raster = input.as_ref().and_then(|p| p.channel(RASTER_CHANNEL).or_else(|| p.channel("RGBA"))).map(|channel| match channel { Channel::Raster(raster) => Ok(raster), _ => Err("Pan input raster channel has incorrect type") }).transpose()?;
         let crop = input.as_ref().and_then(|packet| packet.raster_info()).and_then(|info| info.crop_bounds);
-        let count = (request.region.width as usize).checked_mul(request.region.height as usize).ok_or("Pan ROI pixel count overflow")?;
-        let mut pixels = Vec::with_capacity(count);
-        for y in request.region.y..request.region.y + request.region.height {
-            for x in request.region.x..request.region.x + request.region.width {
-                let unscaled = unmap_point([x as f32 + 0.5, y as f32 + 0.5], *zoom_origin, zoom_stops, *move_by);
-                let position = [unscaled[0] - 0.5, unscaled[1] - 0.5];
-                pixels.push(raster.map_or_else(|| Pixel::from_straight([0.0; 4]), |raster| filtered(raster, dimensions, position, crop)));
+        let mut pixels = Vec::new();
+        if let Some(raster) = raster {
+            let count = (request.region.width as usize).checked_mul(request.region.height as usize).ok_or("Pan ROI pixel count overflow")?;
+            pixels.reserve(count);
+            for y in request.region.y..request.region.y + request.region.height {
+                for x in request.region.x..request.region.x + request.region.width {
+                    let unscaled = unmap_point([x as f32 + 0.5, y as f32 + 0.5], *zoom_origin, zoom_stops, *move_by);
+                    pixels.push(filtered(raster, dimensions, [unscaled[0] - 0.5, unscaled[1] - 0.5], crop));
+                }
             }
         }
         let mut result = Packet::new();
         if let Some(input) = &input {
             for (name, channel) in input.channels() {
                 if name != RASTER_CHANNEL && name != "RGBA" && name != RASTER_INFO_CHANNEL && name != DIRTY_CHANNEL {
-                    result.insert(name.clone(), channel.clone())?;
+                    let transformed = match channel {
+                        Channel::Curve(curve) => Channel::Curve(std::sync::Arc::new(curve.transformed(*zoom_origin, 2.0_f32.powf(zoom_stops), *move_by)?)),
+                        _ => channel.clone(),
+                    };
+                    result.insert(name.clone(), transformed)?;
                 }
             }
         }
-        result.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
+        if raster.is_some() { result.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?; }
         let mut info = input.as_ref().and_then(|packet| packet.raster_info()).cloned().unwrap_or(RasterInfo::new(RasterFormat::rgba32f(Some(dimensions)), dimensions)?);
         info.format.dimensions = Some(dimensions);
         info.crop_bounds = transformed_crop(crop, dimensions, *zoom_origin, zoom_stops, *move_by);
-        result.set_raster_info(info)?;
+        if raster.is_some() || input.as_ref().and_then(|p| p.raster_info()).is_some() { result.set_raster_info(info)?; }
         Ok(result)
     }
 }

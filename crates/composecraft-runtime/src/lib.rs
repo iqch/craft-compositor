@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 pub mod io_pipeline;
 
-pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R06";
+pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R08";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectSettings {
@@ -148,10 +148,6 @@ pub struct BranchOutput {
 }
 
 pub fn render_branch(graph: &Graph, output: NodeId, width: u32, height: u32, frame: i32, premultiplied_rgba: &[[f32; 4]]) -> Result<BranchOutput, String> {
-    let count = (width as usize).checked_mul(height as usize).ok_or("image allocation overflow")?;
-    if count != premultiplied_rgba.len() || width == 0 || height == 0 || count > 67_108_864 { return Err("input surface dimensions do not match pixel buffer".into()); }
-    if premultiplied_rgba.iter().flatten().any(|channel| !channel.is_finite()) { return Err("input surface has non-finite pixels".into()); }
-    let reader = graph.nodes().iter().find(|node| node.name == INPUT_NAME && matches!(node.op, NodeOp::Read { .. } | NodeOp::ImageInput)).ok_or("AC_LAYER is missing")?.id;
     let mut node = output;
     let mut port = 0;
     loop {
@@ -160,6 +156,22 @@ pub fn render_branch(graph: &Graph, output: NodeId, width: u32, height: u32, fra
         node = instance.inputs.first().copied().flatten().ok_or("preview output has no input")?;
         port = instance.input_outputs.first().copied().unwrap_or(0);
     }
+    let executor = layer_executor(graph, node, width, height, frame, premultiplied_rgba)?;
+    let [w,h] = executor.native_raster_size(node, port)?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 67_108_864 { return Err("branch raster exceeds pixel limit".into()); }
+    let region = Region { x: 0, y: 0, width: w, height: h };
+    let packet = executor.request_native_frame(node, port, frame, region)?;
+    let raster = packet.raster(RASTER_CHANNEL)?;
+    if raster.region != region { return Err("branch did not return its complete native raster".into()); }
+    let crop_bounds = packet.raster_info().and_then(|info| info.crop_bounds);
+    Ok(BranchOutput { image: Frame { width: w, height: h, pixels: raster.pixels.to_vec() }, crop_bounds })
+}
+
+fn layer_executor(graph: &Graph, node: NodeId, width: u32, height: u32, frame: i32, premultiplied_rgba: &[[f32; 4]]) -> Result<PacketExecutor, String> {
+    let count = (width as usize).checked_mul(height as usize).ok_or("image allocation overflow")?;
+    if count != premultiplied_rgba.len() || width == 0 || height == 0 || count > 67_108_864 { return Err("input surface dimensions do not match pixel buffer".into()); }
+    if premultiplied_rgba.iter().flatten().any(|channel| !channel.is_finite()) { return Err("input surface has non-finite pixels".into()); }
+    let reader = graph.nodes().iter().find(|node| node.name == INPUT_NAME && matches!(node.op, NodeOp::Read { .. } | NodeOp::ImageInput)).ok_or("AC_LAYER is missing")?.id;
     let mut settings = RenderSettings::for_output(node, width, height);
     settings.frame = frame;
     settings.first_frame = frame;
@@ -170,15 +182,11 @@ pub fn render_branch(graph: &Graph, output: NodeId, width: u32, height: u32, fra
         frame: Arc::new(Frame { width, height, pixels: premultiplied_rgba.iter().map(|rgba| Pixel { rgba: *rgba }).collect() }),
         files: FileSource::new(Arc::new(graph.clone())),
     };
-    let executor = PacketExecutor::new(Arc::new(prepared), Arc::new(source))?;
-    let [w,h] = executor.native_raster_size(node, port)?;
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 67_108_864 { return Err("branch raster exceeds pixel limit".into()); }
-    let region = Region { x: 0, y: 0, width: w, height: h };
-    let packet = executor.request_native_frame(node, port, frame, region)?;
-    let raster = packet.raster(RASTER_CHANNEL)?;
-    if raster.region != region { return Err("branch did not return its complete native raster".into()); }
-    let crop_bounds = packet.raster_info().and_then(|info| info.crop_bounds);
-    Ok(BranchOutput { image: Frame { width: w, height: h, pixels: raster.pixels.to_vec() }, crop_bounds })
+    PacketExecutor::new(Arc::new(prepared), Arc::new(source))
+}
+
+pub fn request_layer_data(graph: &Graph, node: NodeId, port: usize, width: u32, height: u32, frame: i32, premultiplied_rgba: &[[f32; 4]]) -> Result<Arc<Packet>, String> {
+    layer_executor(graph, node, width, height, frame, premultiplied_rgba)?.request_data_frame(node, port, frame)
 }
 
 pub fn crop_for_viewer(result: BranchOutput) -> Result<(Frame, [u32; 4]), String> {

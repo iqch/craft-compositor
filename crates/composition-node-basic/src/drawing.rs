@@ -1,5 +1,5 @@
-use composition_core::{ramp_color, ramp_stops, conical_position, merge_pixel, MergeOperation, Node, NodeOp, Pixel, RampMode, RasterInfo, ShapeMode, StrokeJoin};
-use composition_node_api::{Channel, ChannelContract, Packet, Raster, RasterFormat, RenderRequest, UpstreamRequests, RASTER_CHANNEL};
+use composition_core::{ramp_color, ramp_stops, conical_position, merge_pixel, MergeOperation, Node, NodeOp, Pixel, CurveMode, CurveSource, RampMode, RasterInfo, ShapeMode, StrokeJoin};
+use composition_node_api::{Channel, ChannelContract, Packet, Raster, RasterFormat, Region, RenderRequest, UpstreamRequests, RASTER_CHANNEL};
 
 type Point = [f32; 2];
 type Bounds = [u32; 4];
@@ -78,9 +78,15 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
     request.region.validate(request.canvas)?;
     let full = [0, 0, size[0], size[1]];
     let input = if node.inputs.first().copied().flatten().is_some() { Some(upstream.input(0, request)?) } else { None };
+    let mut resolved_node = node.clone();
+    if let NodeOp::PolyCurve { curve, curve_source: CurveSource::Input, .. } = &mut resolved_node.op {
+        let Some(Channel::Curve(source)) = input.as_ref().and_then(|packet| packet.channel(composition_node_api::CURVE_CHANNEL)) else { return Err("PolyCurve Input mode requires an upstream curve channel".into()); };
+        *curve = source.as_ref().clone();
+    }
+    let node = &resolved_node;
     let input_crop = input.as_ref().and_then(|p| p.raster_info()).and_then(|info| info.crop_bounds);
     let limit = if options.use_crop { input_crop.unwrap_or(full) } else { full };
-    let raster = input.as_ref().map(|p| p.raster(RASTER_CHANNEL).or_else(|_| p.raster("RGBA"))).transpose()?;
+    let raster = input.as_ref().and_then(|p| p.channel(RASTER_CHANNEL).or_else(|| p.channel("RGBA"))).map(|channel| match channel { Channel::Raster(raster) => Ok(raster), _ => Err("input raster channel has incorrect type") }).transpose()?;
     let sample_input = |x: u32, y: u32| -> Pixel {
         if !inside([x as f32 + 0.5, y as f32 + 0.5], float_bounds(input_crop.unwrap_or(full))) { return Pixel { rgba: [0.0; 4] }; }
         let Some(r) = raster else { return Pixel { rgba: [0.0; 4] }; };
@@ -91,14 +97,36 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
     let generated_bounds = match &node.op {
         NodeOp::Shape { .. } => clipped(shape_bounds, limit),
         NodeOp::Ramp { .. } => Some(limit),
-        NodeOp::PolyCurve { curve, stroke_width, join, .. } => {
+        NodeOp::PolyCurve { curve, stroke_width, join, fill, stroke, fill_enabled, stroke_enabled, .. } => {
+            let has_fill = *fill_enabled && curve.closed && curve.vertices.len() > 2 && fill[3] > 0.0;
+            let has_stroke = *stroke_enabled && *stroke_width > 0.0 && (stroke[3] > 0.0 || curve.colored.is_some() && curve.vertices.iter().any(|vertex| vertex.rgba.is_some_and(|rgba| rgba[3] > 0.0)));
+            if !has_fill && !has_stroke { None } else {
             let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-            for p in &curve.vertices { b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]; }
-            let padding = *stroke_width * if *join == StrokeJoin::Miter { 2.0 } else { 0.5 };
+            for vertex in &curve.vertices { let p = vertex.point; b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]; }
+            let native = curve.mode == CurveMode::Nurbs || curve.colored.is_some();
+            let padding = if has_stroke { curve.colored.as_ref().map_or(*stroke_width * if *join == StrokeJoin::Miter { 2.0 } else { 0.5 }, |colored| colored.offset_amount.abs() as f32 + *stroke_width * if *join == StrokeJoin::Miter { 4.0 } else { 1.0 }) } else { 0.0 } + if native { 1.0 } else { 0.0 };
             clipped([b[0]-padding, b[1]-padding, b[2]+padding, b[3]+padding], limit)
+            }
         }
         _ => None,
     };
+    let mut polygon_points = Vec::new();
+    let mut native_pixels = None;
+    if let NodeOp::PolyCurve { curve, fill, stroke, stroke_width, join, fill_enabled, stroke_enabled, .. } = &node.op {
+        if curve.mode == CurveMode::Nurbs || curve.colored.is_some() {
+            if let Some(b) = generated_bounds {
+                let left = b[0].max(request.region.x);
+                let top = b[1].max(request.region.y);
+                let right = b[2].min(request.region.x + request.region.width);
+                let bottom = b[3].min(request.region.y + request.region.height);
+                if left < right && top < bottom {
+                    let region = Region { x: left, y: top, width: right - left, height: bottom - top };
+                    let pixels = super::nurbs_raster::render(curve, if *fill_enabled { *fill } else { [0.0; 4] }, *stroke, if *stroke_enabled { *stroke_width } else { 0.0 }, *join, region)?;
+                    native_pixels = Some((region, pixels));
+                }
+            }
+        } else { polygon_points = curve.control_points(); }
+    }
     let stops = if let NodeOp::Ramp { gradient, mode, .. } = &node.op { ramp_stops(gradient, *mode) } else { Vec::new() };
     let count = (request.region.width as usize).checked_mul(request.region.height as usize).ok_or("generator ROI too large")?;
     let mut pixels = Vec::with_capacity(count);
@@ -107,6 +135,11 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
             let background = sample_input(x, y);
             if !generated_bounds.is_some_and(|[left, top, right, bottom]| x >= left && y >= top && x < right && y < bottom) {
                 pixels.push(if options.apply && input.is_some() { background } else { Pixel { rgba: [0.0; 4] } });
+                continue;
+            }
+            if let Some((region, native)) = &native_pixels {
+                let generated = native[(y - region.y) as usize * region.width as usize + (x - region.x) as usize];
+                pixels.push(if options.apply && input.is_some() { merge_pixel(generated, background, options.operation, 1.0) } else { generated });
                 continue;
             }
             let mut value = [0.0; 4];
@@ -120,9 +153,9 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
                         let t = match mode { RampMode::Linear => dot(delta, axis)/(len*len), RampMode::Radial => length(delta)/len, RampMode::Conical => conical_position(gradient, point), RampMode::Heightmap => { let c = background.straight(); 0.2126*c[0] + 0.7152*c[1] + 0.0722*c[2] } };
                         Pixel::from_straight(ramp_color(&stops, *mode, t))
                     }
-                    NodeOp::PolyCurve { curve, fill, stroke, stroke_width, join, .. } => {
-                        let base = if curve.closed && polygon_contains(point, &curve.vertices) { Pixel::from_straight(*fill) } else { Pixel { rgba: [0.0; 4] } };
-                        if stroke_contains(point, &curve.vertices, curve.closed, *stroke_width * 0.5, *join) { merge_pixel(Pixel::from_straight(*stroke), base, MergeOperation::Over, 1.0) } else { base }
+                    NodeOp::PolyCurve { curve, fill, stroke, stroke_width, join, fill_enabled, stroke_enabled, .. } => {
+                        let base = if *fill_enabled && curve.closed && polygon_contains(point, &polygon_points) { Pixel::from_straight(*fill) } else { Pixel { rgba: [0.0; 4] } };
+                        if *stroke_enabled && stroke_contains(point, &polygon_points, curve.closed, *stroke_width * 0.5, *join) { merge_pixel(Pixel::from_straight(*stroke), base, MergeOperation::Over, 1.0) } else { base }
                     }
                     _ => unreachable!(),
                 };
@@ -137,7 +170,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
         if let Some(input) = &input {
             for (name, channel) in input.channels() {
                 if matches!(name.as_str(), RASTER_CHANNEL | "RGBA" | composition_node_api::RASTER_INFO_CHANNEL | composition_node_api::DIRTY_CHANNEL) { continue; }
-                if (name == composition_node_api::CURVE_CHANNEL && matches!(node.op, NodeOp::PolyCurve { .. })) || (name == composition_node_api::RAMP_CHANNEL && matches!(node.op, NodeOp::Ramp { .. })) { continue; }
+                if ((name == composition_node_api::CURVE_CHANNEL || matches!(name.as_str(), "spline.width" | "spline.offset" | "spline.opacity")) && matches!(node.op, NodeOp::PolyCurve { .. })) || (name == composition_node_api::RAMP_CHANNEL && matches!(node.op, NodeOp::Ramp { .. })) { continue; }
                 packet.insert(name.clone(), channel.clone())?;
             }
         }
@@ -149,7 +182,10 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
     info.crop_bounds = crop.filter(|bounds| *bounds != full);
     packet.set_raster_info(info)?;
     match &node.op {
-        NodeOp::PolyCurve { curve, .. } => packet.insert(composition_node_api::CURVE_CHANNEL, Channel::Curve(std::sync::Arc::new(curve.clone())))?,
+        NodeOp::PolyCurve { curve, .. } => {
+            packet.insert(composition_node_api::CURVE_CHANNEL, Channel::Curve(std::sync::Arc::new(curve.clone())))?;
+            for (name, spline) in curve.spline_channels() { packet.insert(name, Channel::Spline(std::sync::Arc::new(spline)))?; }
+        }
         NodeOp::Ramp { mode, gradient, .. } => packet.insert(composition_node_api::RAMP_CHANNEL, Channel::Ramp(std::sync::Arc::new(composition_core::RampOutput { mode: *mode, gradient: gradient.clone() })))?,
         _ => {}
     }

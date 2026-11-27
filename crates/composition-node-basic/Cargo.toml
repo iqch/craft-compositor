@@ -6,5 +6,6 @@ license.workspace = true
 description = "Independent source and output node kernels"
 
 [dependencies]
+craft-nurbs.workspace = true
 composition-core.workspace = true
 composition-node-api.workspace = true

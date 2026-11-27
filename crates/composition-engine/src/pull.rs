@@ -401,21 +401,22 @@ impl PacketExecutor {
             if let Some(source) = instance.inputs.first().and_then(|value| *value) {
                 let index = instance.input_outputs.first().copied().unwrap_or(0);
                 let upstream = self.output_descriptions(source)?;
-                if let Some(source_format) = upstream.get(index).and_then(|description| description.channels.iter().find_map(|channel| match &channel.contract {
-                    ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.clone()),
-                    _ => None,
-                })) {
-                    if let Some(description) = descriptions.first_mut() {
+                if let (Some(description), Some(source)) = (descriptions.first_mut(), upstream.get(index)) {
+                    if let Some(source_format) = source.channels.iter().find_map(|channel| match &channel.contract {
+                        ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.clone()),
+                        _ => None,
+                    }) {
                         for channel in &mut description.channels {
                             if channel.name == RASTER_CHANNEL { channel.contract = ChannelContract::Raster(source_format.clone()); }
                         }
-                        if instance.op.generator_options().is_some_and(|options| options.apply) {
-                            if let Some(source) = upstream.get(index) {
-                                for channel in &source.channels {
-                                    if channel.name != DIRTY_CHANNEL && !description.channels.iter().any(|existing| existing.name == channel.name) { description.channels.push(channel.clone()); }
-                                }
-                            }
-                        }
+                    }
+                    let polycurve = matches!(&instance.op, NodeOp::PolyCurve { .. });
+                    let input_curve = matches!(&instance.op, NodeOp::PolyCurve { curve_source: composition_core::CurveSource::Input, .. });
+                    let apply = instance.op.generator_options().is_some_and(|options| options.apply);
+                    for channel in &source.channels {
+                        let spline = matches!(channel.name.as_str(), "spline.width" | "spline.offset" | "spline.opacity");
+                        let inherit = (input_curve && spline) || (apply && !(polycurve && spline));
+                        if inherit && channel.name != DIRTY_CHANNEL && !description.channels.iter().any(|existing| existing.name == channel.name) { description.channels.push(channel.clone()); }
                     }
                 }
             }
@@ -1117,12 +1118,76 @@ mod node_contract_tests {
         let roi = Region { x:0,y:0,width:1,height:1 };
         let curve_packet = executor.request_native_frame(curve, 0, prepared.render.frame, roi).unwrap();
         let ramp_packet = executor.request_data_frame(ramp, 0, prepared.render.frame).unwrap();
-        assert!(matches!(curve_packet.channel("curve"), Some(Channel::Curve(data)) if data.vertices.len() == 3 && data.closed));
+        assert!(matches!(curve_packet.channel("curve"), Some(Channel::Curve(data)) if data.vertices.len() == 4 && data.closed && data.mode == composition_core::CurveMode::Nurbs));
         assert!(matches!(ramp_packet.channel("ramp"), Some(Channel::Ramp(data)) if data.mode == composition_core::RampMode::Linear));
         assert!(curve_packet.raster(RASTER_CHANNEL).is_ok() && ramp_packet.raster(RASTER_CHANNEL).is_ok());
         assert!(curve_packet.dirty().is_some() && ramp_packet.dirty().is_some());
         assert!(executor.output_descriptions(curve).unwrap()[0].channels.iter().any(|channel| channel.contract == ChannelContract::Curve));
         assert!(executor.output_descriptions(ramp).unwrap()[0].channels.iter().any(|channel| channel.contract == ChannelContract::Ramp));
+    }
+
+    #[test]
+    fn nurbs_packet_respects_roi_and_preserves_control_data() {
+        use composition_core::{CurveMode, PolyVertex};
+        let mut graph = Graph::new();
+        let mut op = NodeOp::poly_curve_default();
+        let NodeOp::PolyCurve { curve, options, fill, stroke_width, .. } = &mut op else { unreachable!() };
+        options.width = 40;
+        options.height = 40;
+        curve.vertices = [[8.0, 8.0], [32.0, 8.0], [32.0, 32.0], [8.0, 32.0]].into_iter().map(PolyVertex::new).collect();
+        curve.vertices[1].weight = 2.0;
+        curve.vertices[1].corner = true;
+        *fill = [0.25, 0.5, 1.0, 1.0];
+        *stroke_width = 0.0;
+        let expected = curve.clone();
+        let node = graph.add(op, "NURBS").unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(node, 40, 40)).unwrap());
+        let executor = PacketExecutor::new(prepared, Arc::new(RegionSourceAdapter { source: Arc::new(super::super::FrameSources::default()) })).unwrap();
+        let full = executor.request_native_frame(node, 0, 1, Region { x: 0, y: 0, width: 40, height: 40 }).unwrap();
+        let tile = executor.request_native_frame(node, 0, 1, Region { x: 12, y: 12, width: 16, height: 16 }).unwrap();
+        assert!(matches!(tile.channel("curve"), Some(Channel::Curve(data)) if data.mode == CurveMode::Nurbs && data.as_ref() == &expected));
+        assert_eq!(full.raster_info().unwrap().crop_bounds, Some([7, 7, 33, 33]));
+        assert_eq!(tile.raster_info().unwrap().crop_bounds, full.raster_info().unwrap().crop_bounds);
+        let full_pixels = &full.raster(RASTER_CHANNEL).unwrap().pixels;
+        let tile_pixels = &tile.raster(RASTER_CHANNEL).unwrap().pixels;
+        assert!(full_pixels.iter().any(|p| p.rgba[3] > 0.5));
+        for y in 0..16 { for x in 0..16 { for c in 0..4 { assert!((tile_pixels[y * 16 + x].rgba[c] - full_pixels[(y + 12) * 40 + x + 12].rgba[c]).abs() <= 0.02); } } }
+    }
+
+    #[test]
+    fn pan_and_input_polycurve_preserve_named_geometry_and_splines() {
+        use composition_core::{ColorStroke, CurveSource, PolyData};
+        let mut graph = Graph::new();
+        let mut source = NodeOp::poly_curve_default();
+        let NodeOp::PolyCurve { curve, fill_enabled, stroke_enabled, options, .. } = &mut source else { unreachable!() };
+        *curve = PolyData::polygon([[4.0,4.0],[10.0,4.0],[10.0,10.0]],true);
+        curve.name = "source geometry".into();
+        curve.colored = Some(ColorStroke::default());
+        *fill_enabled = false;
+        *stroke_enabled = false;
+        options.width = 48;
+        options.height = 48;
+        let source = graph.add(source,"Source").unwrap();
+        let pan = graph.add(NodeOp::Pan { zoom_origin: [0.0,0.0], zoom: 1.0, zoom_neutral: 0.0, move_by: [3.0,5.0] }, "Pan").unwrap();
+        graph.connect(source,pan,0).unwrap();
+        let mut render = NodeOp::poly_curve_default();
+        let NodeOp::PolyCurve { curve_source, options, stroke_enabled, .. } = &mut render else { unreachable!() };
+        *curve_source = CurveSource::Input;
+        *stroke_enabled = false;
+        options.use_crop = false;
+        let render = graph.add(render,"Rasterize").unwrap();
+        graph.connect(pan,render,0).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(render,48,48)).unwrap());
+        let executor = PacketExecutor::new(prepared,Arc::new(RegionSourceAdapter { source: Arc::new(super::super::FrameSources::default()) })).unwrap();
+        let data = executor.request_data_frame(pan,0,1).unwrap();
+        assert!(matches!(data.channel("curve"),Some(Channel::Curve(c)) if c.name == "source geometry" && c.vertices[0].point == [11.0,13.0]));
+        assert!(matches!(data.channel("spline.opacity"),Some(Channel::Spline(_))));
+        let packet = executor.request_native_frame(render,0,1,Region { x:0,y:0,width:48,height:48 }).unwrap();
+        assert!(matches!(packet.channel("curve"),Some(Channel::Curve(c)) if c.name == "source geometry" && c.vertices[0].point == [11.0,13.0]));
+        assert!(matches!(packet.channel("spline.width"),Some(Channel::Spline(_))));
+        assert!(executor.output_descriptions(render).unwrap()[0].channels.iter().any(|channel| channel.contract == ChannelContract::Spline));
+        assert!(packet.raster(RASTER_CHANNEL).unwrap().pixels.iter().any(|pixel| pixel.rgba[3] > 0.5));
+        assert!(executor.request_native_frame(source,0,1,Region { x:0,y:0,width:48,height:48 }).unwrap().raster(RASTER_CHANNEL).unwrap().pixels.iter().all(|pixel| pixel.rgba == [0.0;4]));
     }
 
     #[test]

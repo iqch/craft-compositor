@@ -25,7 +25,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-craft-nurbs = { git = "https://github.com/iqch/craft-nurbs" }
+craft-nurbs = { git = "https://github.com/iqch/craft-nurbs.git", rev = "21a29737b1fd432074923d0f5a118a4329a90f82" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 composition-core = { path = "crates/composition-core" }

@@ -36,6 +36,7 @@ pub enum ChannelContract {
     Raster(RasterFormat),
     RasterInfo,
     Curve,
+    Spline,
     Ramp,
     Static,
     Int2,
@@ -49,6 +50,7 @@ impl ChannelContract {
         match self {
             Self::Raster(_) | Self::RasterInfo => Some("raster"),
             Self::Curve => Some("curve"),
+            Self::Spline => Some("spline"),
             Self::Ramp => Some("ramp"),
             Self::Static => Some("static"),
             Self::Int2 => Some("int2"),
@@ -144,6 +146,7 @@ pub enum Channel {
     Raster(Raster),
     RasterInfo(RasterInfo),
     Curve(Arc<composition_core::PolyData>),
+    Spline(Arc<composition_core::SplineData>),
     Ramp(Arc<composition_core::RampOutput>),
     Static(Value),
     Int2([i32; 2]),
@@ -220,7 +223,8 @@ impl Packet {
             let content = match channel {
                 Channel::Raster(raster) => raster.pixels.len().saturating_mul(std::mem::size_of::<Pixel>()),
                 Channel::RasterInfo(info) => info.format.components.iter().map(String::len).sum::<usize>() + 128,
-                Channel::Curve(value) => value.vertices.len().saturating_mul(std::mem::size_of::<[f32; 2]>()) + 32,
+                Channel::Curve(value) => value.vertices.len().saturating_mul(std::mem::size_of::<composition_core::PolyVertex>() * 4) + value.name.len() + 128,
+                Channel::Spline(value) => value.profile.points.len().saturating_mul(std::mem::size_of::<[f64; 2]>()) + 32,
                 Channel::Ramp(value) => value.gradient.vertices.len().saturating_add(2).saturating_mul(std::mem::size_of::<composition_core::RampVertex>()) + 32,
                 Channel::Static(value) => value.to_string().len(),
                 Channel::Int2(_) => std::mem::size_of::<[i32; 2]>(),

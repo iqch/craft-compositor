@@ -27,3 +27,7 @@ Native OFX compilation requires a C compiler. `craft-nurbs` is fetched from its 
 ## Consumer integration
 
 See [migration and updates](docs/consumer-integration.md). Keep crate and public Rust API names stable. The application lockfiles are independently resolved; both must select the same engine commit. The historical subsystem documents in `docs/` describe the implementation at extraction, and may contain old ComposeCraft workspace paths or superseded notes. The workspace boundary described here takes precedence.
+
+## PolyCurve / Craft NURBS
+
+CORE-R08 extends the [native PolyCurve contract](docs/polycurve-nurbs.md) with named incoming geometry, knot-preserving refinement, colored profiles, spline packets and Pan geometry. The delta includes CORE-R07 changes. Validate the core before advancing app dependencies.
