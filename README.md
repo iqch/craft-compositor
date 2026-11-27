@@ -1,5 +1,9 @@
 # Craft Compositor
 
+## Approved next architecture — parallel ROI rendering (CORE-R18 target)
+
+See [parallel ROI rendering](docs/parallel-rendering.md) for the agreed shared scheduler, worker budgets, Writer progress/invalidation separation, Viewer and embedded FX integration, node capabilities, OFX/NURBS constraints and acceptance tests. This is a design decision, not an implemented revision: CORE-R17 still uses sequential active pull paths despite exposing `workers`. The runtime revision remains CORE-R17.
+
 ## CORE-R17 - test dependency correction
 
 Declare the workspace `serde_json` dependency in `composition-engine` for tests only. Preserve the CORE-R16 SDF Meta graph serialization regression test. No rendering, public API or build pipeline changes.

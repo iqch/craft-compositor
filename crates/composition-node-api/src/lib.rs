@@ -312,6 +312,8 @@ pub trait NodeKernel: Send + Sync {
 }
 
 pub trait ExternalSource: Send + Sync {
+    fn supports_parallel_roi(&self) -> bool { false }
+
     fn read(&self, node: NodeId, request: RenderRequest) -> Result<Option<Packet>, String>;
 
     fn for_graph(&self, _graph: Arc<Graph>) -> Option<Arc<dyn ExternalSource>> { None }
@@ -324,6 +326,7 @@ pub trait ExternalSource: Send + Sync {
 pub struct EmptySource;
 
 impl ExternalSource for EmptySource {
+    fn supports_parallel_roi(&self) -> bool { true }
     fn read(&self, _node: NodeId, _request: RenderRequest) -> Result<Option<Packet>, String> {
         Ok(None)
     }
@@ -421,6 +424,9 @@ mod tests {
 }
 
 pub trait ExternalSink: Send + Sync {
+    fn begin_frame(&self, _node: NodeId, _frame: i32) -> Result<(), String> { Ok(()) }
+    fn abort_frame(&self, _node: NodeId, _frame: i32) {}
+
     fn write(&self, node: NodeId, request: RenderRequest, packet: &Packet) -> Result<(), String>;
 }
 

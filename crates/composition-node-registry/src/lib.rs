@@ -17,6 +17,7 @@ use std::sync::Arc;
 #[derive(Clone, Default)]
 pub struct NodeRegistry {
     kernels: HashMap<&'static str, Arc<dyn NodeKernel>>,
+    parallel_builtin: bool,
 }
 
 impl NodeRegistry {
@@ -47,18 +48,23 @@ impl NodeRegistry {
         let merge: Arc<dyn NodeKernel> = Arc::new(MergeKernel);
         registry.register("merge", Arc::clone(&merge));
         registry.register("over", merge);
+        registry.parallel_builtin = true;
         registry
     }
 
     pub fn register(&mut self, kind: &'static str, kernel: Arc<dyn NodeKernel>) {
+        self.parallel_builtin = false;
         self.kernels.insert(kind, kernel);
     }
 
     pub fn fresh_scope(&self) -> Self {
         let mut cloned = self.clone();
         cloned.register("ofx", Arc::new(OfxKernel::default()));
+        cloned.parallel_builtin = self.parallel_builtin;
         cloned
     }
+
+    pub fn supports_builtin_parallelism(&self) -> bool { self.parallel_builtin }
 
     pub fn invalidate(&self) { for kernel in self.kernels.values() { kernel.invalidate(); } }
 

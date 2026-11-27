@@ -61,6 +61,8 @@ pub enum RenderEvent {
 }
 
 pub trait RegionSource: Send + Sync {
+    fn supports_parallel_roi(&self) -> bool { false }
+
     fn read_region(&self, node: NodeId, region: ImageRegion, canvas: (u32, u32)) -> Result<Option<Arc<Frame>>, String>;
 
     fn describe_raster(&self, _node: NodeId) -> Result<Option<RasterFormat>, String> {
@@ -80,6 +82,7 @@ impl FrameSources {
 }
 
 impl RegionSource for FrameSources {
+    fn supports_parallel_roi(&self) -> bool { true }
     fn describe_raster(&self, node: NodeId) -> Result<Option<RasterFormat>, String> {
         Ok(self.frames.get(&node).map(|frame| RasterFormat::rgba32f(Some([frame.width, frame.height]))))
     }
@@ -127,7 +130,8 @@ impl RenderEngine {
         let revision = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let generation = Arc::clone(&self.generation);
         let (sender, receiver) = mpsc::sync_channel(2);
-        thread::spawn(move || {
+        let color = craft_nurbs::color::cms::active();
+        thread::spawn(move || craft_nurbs::color::cms::with_active(color, || {
             let result = render_stripes(&graph, output, options, sources.as_ref(), revision, &generation, |stripe| {
                 send_event(&sender, RenderEvent::Stripe(stripe), &generation, revision)
             });
@@ -141,7 +145,7 @@ impl RenderEngine {
             } else {
                 let _ = sender.try_send(final_event);
             }
-        });
+        }));
         RenderStream { revision, receiver, generation: Arc::clone(&self.generation) }
     }
 }
@@ -251,17 +255,9 @@ where
     let prepared = Arc::new(PreparedGraph::new(graph.clone(), settings)?);
     let inputs = materialize_sources(graph, output, options, sources)?;
     let executor = PacketExecutor::new(prepared, Arc::new(RegionSourceAdapter { source: Arc::new(inputs) }))?;
-    for y in (0..options.height).step_by(options.stripe_rows as usize) {
-        if generation.load(Ordering::Acquire) != revision { return Err("render cancelled".into()); }
-        let region = Region { x: 0, y, width: options.width, height: options.stripe_rows.min(options.height - y) };
-        let pixels = if graph.node(output).is_some_and(|node| matches!(node.op, NodeOp::Viewer)) {
-            executor.view_pixels_frame(output, 1, region)?
-        } else {
-            executor.rgba_region_frame(output, 0, 1, region)?
-        };
-        emit(RenderStripe { revision, region: ImageRegion { x: region.x, y: region.y, width: region.width, height: region.height }, pixels })?;
-    }
-    Ok(())
+    executor.raster_bands(output, 0, 1, (options.width, options.height), Region { x: 0, y: 0, width: options.width, height: options.height }, options.stripe_rows, || generation.load(Ordering::Acquire) != revision, |region, pixels, _| {
+        emit(RenderStripe { revision, region: ImageRegion { x: region.x, y: region.y, width: region.width, height: region.height }, pixels })
+    })
 }
 
 pub fn render_prepared(prepared: &PreparedGraph, sources: &dyn RegionSource) -> Result<Frame, String> {
@@ -417,3 +413,6 @@ mod tests {
 
 pub mod pull;
 pub use pull::{render_prepared_pull, render_prepared_pull_with_context, CacheStats, EvaluationContext, ExecutionContext, PacketExecutor, RegionSourceAdapter};
+
+mod scheduler;
+pub use scheduler::{scheduler_stats, SchedulerStats};

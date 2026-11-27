@@ -1,3 +1,7 @@
+# Shared parallel rendering — approved follow-up (2026-11-27)
+
+See [parallel ROI rendering](parallel-rendering.md). CORE-R17 is the current source baseline; CORE-R18 is the first planned scheduler implementation, not an available release. Consumers must use the shared library scheduler and a bounded process-wide CPU budget; no per-layer or per-Viewer pools. Preserve existing synchronous APIs, graph/packet contracts and permissions, and use immutable frame/document snapshots. ComposeCraft owns progressive GUI consumption and settings; AniCraft owns stale-frame rejection and host lifecycle. Validate the core before binding both consumers to the same verified published commit. The historical migration steps below describe the original extraction; they are not instructions to re-extract the library.
+
 # Consumer migration and updates
 
 Initial local layout: `GitHub/craft-compositor`, `GitHub/composecraft`, `GitHub/anicraft` as siblings. Extract CORE-R01 in the first directory and the host patches in their corresponding roots. The host manifests reference the sibling engine through workspace dependencies. No host links to the other host's crates.

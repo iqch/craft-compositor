@@ -34,23 +34,14 @@ struct PreparedRegion { field: region::Field, bounds: Rect }
 static REGION_CACHE: Mutex<VecDeque<(RegionKey, Arc<PreparedRegion>)>> = Mutex::new(VecDeque::new());
 
 fn cached<T: PartialEq, V>(storage: &Mutex<VecDeque<(T, Arc<V>)>>, key: T, prepare: impl FnOnce(&T) -> Result<V, String>) -> Result<Arc<V>, String> {
-    {
-        let mut cache = storage.lock().map_err(|_| "curve field cache poisoned")?;
-        if let Some(i) = cache.iter().position(|entry| entry.0 == key) {
-            let entry = cache.remove(i).expect("cache entry exists");
-            let value = Arc::clone(&entry.1);
-            cache.push_front(entry);
-            return Ok(value);
-        }
-    }
-    let value = Arc::new(prepare(&key)?);
     let mut cache = storage.lock().map_err(|_| "curve field cache poisoned")?;
     if let Some(i) = cache.iter().position(|entry| entry.0 == key) {
         let entry = cache.remove(i).expect("cache entry exists");
-        let result = Arc::clone(&entry.1);
+        let value = Arc::clone(&entry.1);
         cache.push_front(entry);
-        return Ok(result);
+        return Ok(value);
     }
+    let value = Arc::new(prepare(&key)?);
     cache.push_front((key, Arc::clone(&value)));
     cache.truncate(CACHE_LIMIT);
     Ok(value)

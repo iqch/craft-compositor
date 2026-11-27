@@ -3,9 +3,10 @@ use composition_node_basic::BasicKernel;
 use composition_node_api::NodeKernel;
 use composition_node_api::{raster_output, Channel, ChannelContract, ChannelDescription, DirtyStamp, ExternalSink, ExternalSource, OutputDescription, Packet, Raster, RasterFormat, Region, RenderRequest, UpstreamRequests, ViewerSink, DIRTY_CHANNEL, RASTER_CHANNEL, RasterInfo};
 use composition_node_registry::NodeRegistry;
+use craft_nurbs::color::cms;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 
 const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CACHE_ENTRIES: usize = 512;
@@ -160,6 +161,7 @@ impl WriterProgress {
     }
 
     fn region(&self, region: Region) -> Result<composition_node_api::Raster, String> {
+        region.validate((self.width, self.height))?;
         let mut pixels = Vec::with_capacity(region.width as usize * region.height as usize);
         for y in region.y..region.y + region.height {
             let start = y as usize * self.width as usize + region.x as usize;
@@ -187,17 +189,17 @@ impl EvaluationContext {
     }
 }
 
-fn wait_between_stripes(milliseconds: u64, cancelled: &AtomicBool) -> bool {
+fn wait_between_stripes(milliseconds: u64, cancelled: impl Fn() -> bool) -> bool {
     let mut remaining = milliseconds;
     while remaining > 0 {
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled() {
             return false;
         }
         let step = remaining.min(10);
         std::thread::sleep(std::time::Duration::from_millis(step));
         remaining -= step;
     }
-    !cancelled.load(Ordering::Acquire)
+    !cancelled()
 }
 
 struct ContainerSource {
@@ -235,12 +237,18 @@ pub struct PacketExecutor {
     prepared: Arc<PreparedGraph>,
     registry: Arc<NodeRegistry>,
     source: Arc<dyn ExternalSource>,
-    generation: AtomicU64,
-    source_generation: AtomicU64,
-    cache: Mutex<PacketCache>,
-    subscriptions: Mutex<DirtyBus>,
-    writer_progress: Mutex<HashMap<NodeId, WriterProgress>>,
-    dirty_stamps: Mutex<HashMap<(NodeId, usize), DirtyStamp>>,
+    generation: Arc<AtomicU64>,
+    source_generation: Arc<AtomicU64>,
+    cache: Arc<Mutex<PacketCache>>,
+    subscriptions: Arc<Mutex<DirtyBus>>,
+    writer_progress: Arc<Mutex<HashMap<NodeId, WriterProgress>>>,
+    dirty_stamps: Arc<Mutex<HashMap<(NodeId, usize), DirtyStamp>>>,
+    publication: Arc<Mutex<()>>,
+    writer_job: Arc<Mutex<()>>,
+    revision: Arc<AtomicU64>,
+    flights: Arc<Mutex<HashMap<CacheKey, Weak<Mutex<()>>>>>,
+    writer_epoch: Arc<AtomicU64>,
+    cms: Arc<cms::Cms>,
 }
 
 impl PacketExecutor {
@@ -258,7 +266,11 @@ impl PacketExecutor {
 
     pub fn with_context_registry(prepared: Arc<PreparedGraph>, source: Arc<dyn ExternalSource>, context: ExecutionContext, registry: Arc<NodeRegistry>) -> Result<Self, String> {
         prepared.validate()?;
-        Ok(Self { prepared, context, registry, source, generation: AtomicU64::new(1), source_generation: AtomicU64::new(1), cache: Mutex::new(PacketCache::new(DEFAULT_CACHE_BYTES, DEFAULT_CACHE_ENTRIES)), subscriptions: Mutex::new(DirtyBus::default()), writer_progress: Mutex::new(HashMap::new()), dirty_stamps: Mutex::new(HashMap::new()) })
+        Ok(Self { prepared, context, registry, source, generation: Arc::new(AtomicU64::new(1)), source_generation: Arc::new(AtomicU64::new(1)), cache: Arc::new(Mutex::new(PacketCache::new(DEFAULT_CACHE_BYTES, DEFAULT_CACHE_ENTRIES))), subscriptions: Arc::new(Mutex::new(DirtyBus::default())), writer_progress: Arc::new(Mutex::new(HashMap::new())), dirty_stamps: Arc::new(Mutex::new(HashMap::new())), publication: Arc::new(Mutex::new(())), writer_job: Arc::new(Mutex::new(())), revision: Arc::new(AtomicU64::new(1)), flights: Arc::new(Mutex::new(HashMap::new())), writer_epoch: Arc::new(AtomicU64::new(0)), cms: cms::active() })
+    }
+
+    fn shared_worker(&self) -> Self {
+        Self { context: self.context, prepared: self.prepared.clone(), registry: self.registry.clone(), source: self.source.clone(), generation: self.generation.clone(), source_generation: self.source_generation.clone(), cache: self.cache.clone(), subscriptions: self.subscriptions.clone(), writer_progress: self.writer_progress.clone(), dirty_stamps: self.dirty_stamps.clone(), publication: self.publication.clone(), writer_job: self.writer_job.clone(), revision: self.revision.clone(), flights: self.flights.clone(), writer_epoch: self.writer_epoch.clone(), cms: self.cms.clone() }
     }
 
     pub fn context(&self) -> ExecutionContext {
@@ -266,11 +278,13 @@ impl PacketExecutor {
     }
 
     pub fn with_cache_limits(mut self, bytes: usize, entries: usize) -> Self {
-        self.cache = Mutex::new(PacketCache::new(bytes, entries));
+        self.cache = Arc::new(Mutex::new(PacketCache::new(bytes, entries)));
         self
     }
 
     pub fn invalidate(&self) {
+        let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
+        self.revision.fetch_add(1, Ordering::AcqRel);
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.source_generation.fetch_add(1, Ordering::AcqRel);
         self.registry.invalidate();
@@ -298,10 +312,16 @@ impl PacketExecutor {
     /// retain their cache entries. Downstream invalidation is conservative: until a
     /// kernel supplies an ROI dependency map, any upstream pixel may affect any ROI.
     pub fn mark_output_dirty(&self, node: NodeId, output: usize, frame: Option<i32>, region: Option<Region>) -> Result<u64, String> {
+        let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
+        self.mark_dirty_locked(node, output, frame, region, false)
+    }
+
+    fn mark_dirty_locked(&self, node: NodeId, output: usize, frame: Option<i32>, region: Option<Region>, writer: bool) -> Result<u64, String> {
         let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing node {node}"))?;
         if output >= instance.outputs.len() { return Err(format!("node {node} has no output {output}")); }
         if let Some(region) = region { region.validate((self.prepared.render.width, self.prepared.render.height))?; }
-        let revision = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if !writer { self.generation.fetch_add(1, Ordering::AcqRel); } else { self.writer_epoch.fetch_add(1, Ordering::AcqRel); }
+        let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
         let stamp = DirtyStamp::now(revision);
         let mut pending = VecDeque::from([(node, Some(output), region)]);
         let mut visited = HashSet::new();
@@ -310,6 +330,14 @@ impl PacketExecutor {
         let mut stamps = self.dirty_stamps.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         while let Some((current, port, scope)) = pending.pop_front() {
             if !visited.insert((current, port)) { continue; }
+            let mut scope = scope;
+            if !writer {
+                let mut progress = self.writer_progress.lock().unwrap_or_else(|e| e.into_inner());
+                if progress.get(&current).is_some_and(|state| frame.is_none_or(|f| f == state.frame)) {
+                    progress.remove(&current);
+                    scope = None;
+                }
+            }
             cache.invalidate_node(current, port, frame, scope);
             if let Some(index) = port { stamps.insert((current, index), stamp); }
             notifications.push(OutputDirty { node: current, output: port, frame, region: scope, revision, timestamp_unix_ns: stamp.timestamp_unix_ns });
@@ -341,7 +369,7 @@ impl PacketExecutor {
     }
 
     fn ensure_dirty_stamp(&self, node: NodeId, output: usize) -> DirtyStamp {
-        let revision = self.generation.load(Ordering::Acquire);
+        let revision = self.revision.load(Ordering::Acquire);
         *self.dirty_stamps.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry((node, output)).or_insert_with(|| DirtyStamp::now(revision))
     }
 
@@ -585,14 +613,17 @@ impl PacketExecutor {
     }
 
     fn viewer_input(&self, node: NodeId, frame: i32, region: Region) -> Result<Arc<Packet>, String> {
+        self.viewer_input_at(node, frame, region, self.generation.load(Ordering::Acquire))
+    }
+
+    fn viewer_input_at(&self, node: NodeId, frame: i32, region: Region, generation: u64) -> Result<Arc<Packet>, String> {
         let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Viewer node {node}"))?;
         if !matches!(instance.op, NodeOp::Viewer) {
             return Err(format!("node {node} is not a Viewer"));
         }
         let request = RenderRequest { region, frame, canvas: (self.prepared.render.width, self.prepared.render.height) };
         self.validate_request(request)?;
-        let generation = self.generation.load(Ordering::Acquire);
-        let resolver = InputResolver { executor: self, node, generation };
+        let resolver = InputResolver { executor: self, node, generation, source_generation: self.source_generation.load(Ordering::Acquire) };
         let packet = resolver.input(0, request)?;
         let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
         if raster.region.x > region.x || raster.region.y > region.y || raster.region.x.saturating_add(raster.region.width) < region.x.saturating_add(region.width) || raster.region.y.saturating_add(raster.region.height) < region.y.saturating_add(region.height) {
@@ -644,7 +675,7 @@ impl PacketExecutor {
             width: request.canvas.0,
             height: request.canvas.1,
         };
-        let resolver = InputResolver { executor: self, node, generation };
+        let resolver = InputResolver { executor: self, node, generation, source_generation: self.source_generation.load(Ordering::Acquire) };
         let mut packet = BasicKernel.evaluate(&adapter, 0, request, &resolver)?;
         let info = self.output_descriptions(node)?.into_iter().next().and_then(|description| description.channels.into_iter().find_map(|channel| match channel.contract {
             ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format),
@@ -657,100 +688,101 @@ impl PacketExecutor {
         Ok(packet)
     }
 
-    pub fn write_region_frame(&self, node: NodeId, frame: i32, region: Region, sink: &dyn ExternalSink) -> Result<bool, String> {
-        self.require_disk_export()?;
+    fn writer_eligible(&self, node: NodeId, frame: i32) -> Result<bool, String> {
         let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Write node {node}"))?;
-        let NodeOp::Write { first_frame, last_frame, frame_increment, .. } = &instance.op else {
-            return Err(format!("node {node} is not a Write node"));
-        };
-        if frame < *first_frame || frame > *last_frame || (i64::from(frame) - i64::from(*first_frame)) % i64::from(*frame_increment) != 0 {
-            return Ok(false);
+        let NodeOp::Write { first_frame, last_frame, frame_increment, .. } = &instance.op else { return Err(format!("node {node} is not a Write node")); };
+        Ok(frame >= *first_frame && frame <= *last_frame && (i64::from(frame) - i64::from(*first_frame)) % i64::from(*frame_increment) == 0)
+    }
+
+    fn commit_writer(&self, node: NodeId, request: RenderRequest, generation: u64, packet: &Packet, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+        let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
+        let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
+        if cancelled() || self.generation.load(Ordering::Acquire) != generation { return Err("render cancelled".into()); }
+        let previous_frame = self.writer_progress.lock().unwrap_or_else(|e| e.into_inner()).get(&node).map(|state| state.frame);
+        if let Some(previous) = previous_frame.filter(|previous| *previous != request.frame) {
+            self.mark_dirty_locked(node, 0, Some(previous), None, true)?;
         }
+        let mut progress = self.writer_progress.lock().unwrap_or_else(|e| e.into_inner());
+        if !progress.get(&node).is_some_and(|state| state.frame == request.frame && state.width == request.canvas.0 && state.height == request.canvas.1) {
+            progress.insert(node, WriterProgress::new(request.frame, request.canvas.0, request.canvas.1)?);
+        }
+        progress.get_mut(&node).ok_or("Writer preview state missing")?.update(request.region, raster)?;
+        drop(progress);
+        self.mark_dirty_locked(node, 0, Some(request.frame), Some(request.region), true)?;
+        Ok(())
+    }
+
+    fn write_one(&self, node: NodeId, frame: i32, region: Region, sink: Option<&dyn ExternalSink>) -> Result<bool, String> {
+        let _job = self.writer_job.try_lock().map_err(|_| "another Writer job is active")?;
+        if !self.writer_eligible(node, frame)? { return Ok(false); }
         let request = RenderRequest { region, frame, canvas: (self.prepared.render.width, self.prepared.render.height) };
         self.validate_request(request)?;
         let generation = self.generation.load(Ordering::Acquire);
         let packet = self.writer_source_region(node, request, generation)?;
-        let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
-        let mut progress = self.writer_progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !progress.get(&node).is_some_and(|state| state.frame == frame && state.width == request.canvas.0 && state.height == request.canvas.1) {
-            progress.insert(node, WriterProgress::new(frame, request.canvas.0, request.canvas.1)?);
-        }
-        // A completed stripe becomes visible only after the sink confirms it.
-        // The sink must not be called while the preview mutex is held.
-        drop(progress);
-        sink.write(node, request, &packet)?;
-        let mut progress = self.writer_progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        progress.get_mut(&node).ok_or("Writer preview was not initialized")?.update(region, raster)?;
-        drop(progress);
-        self.mark_output_dirty(node, 0, Some(frame), Some(region))?;
+        if self.generation.load(Ordering::Acquire) != generation { return Err("render cancelled".into()); }
+        if let Some(sink) = sink { sink.write(node, request, &packet)?; }
+        self.commit_writer(node, request, generation, &packet, &|| false)?;
         Ok(true)
+    }
+
+    pub fn write_region_frame(&self, node: NodeId, frame: i32, region: Region, sink: &dyn ExternalSink) -> Result<bool, String> {
+        self.require_disk_export()?;
+        self.write_one(node, frame, region, Some(sink))
     }
 
     pub fn has_writer_preview_data(&self, writer: NodeId, frame: i32) -> bool {
-        self.writer_progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&writer).is_some_and(|progress| progress.frame == frame)
+        self.writer_progress.lock().unwrap_or_else(|e| e.into_inner()).get(&writer).is_some_and(|progress| progress.frame == frame)
     }
 
-    /// Compute one Writer stripe for a Viewer without touching the filesystem.
-    /// The committed pixels replace the initially black progress raster, and
-    /// `dirty` is emitted only after the ROI has actually finished computing.
     pub fn preview_write_region_frame(&self, node: NodeId, frame: i32, region: Region) -> Result<bool, String> {
-        if self.context != ExecutionContext::Preview {
-            return Err("Writer preview stripes require the Preview execution context".into());
-        }
-        let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Write node {node}"))?;
-        let NodeOp::Write { first_frame, last_frame, frame_increment, .. } = &instance.op else {
-            return Err(format!("node {node} is not a Write node"));
-        };
-        if frame < *first_frame || frame > *last_frame || (i64::from(frame) - i64::from(*first_frame)) % i64::from(*frame_increment) != 0 {
-            return Ok(false);
-        }
-        let request = RenderRequest { region, frame, canvas: (self.prepared.render.width, self.prepared.render.height) };
-        self.validate_request(request)?;
-        let generation = self.generation.load(Ordering::Acquire);
-        let packet = self.writer_source_region(node, request, generation)?;
-        let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
-        if self.generation.load(Ordering::Acquire) != generation {
-            return Err("Writer preview invalidated while evaluating input".into());
-        }
-        let mut progress = self.writer_progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !progress.get(&node).is_some_and(|state| state.frame == frame && state.width == request.canvas.0 && state.height == request.canvas.1) {
-            progress.insert(node, WriterProgress::new(frame, request.canvas.0, request.canvas.1)?);
-        }
-        progress.get_mut(&node).ok_or("Writer preview state missing")?.update(region, raster)?;
-        drop(progress);
-        self.mark_output_dirty(node, 0, Some(frame), Some(region))?;
-        Ok(true)
+        if self.context != ExecutionContext::Preview { return Err("Writer preview stripes require the Preview execution context".into()); }
+        self.write_one(node, frame, region, None)
     }
 
-    /// Called by the host's preview worker. Completion of every stripe
-    /// notifies the subscribed Viewer through the Writer output `dirty` channel.
-    /// A cancellation flag stops superseded graph/frame evaluations.
-    pub fn preview_write_frame_at(&self, node: NodeId, frame: i32, cancelled: &AtomicBool) -> Result<usize, String> {
-        if self.context != ExecutionContext::Preview {
-            return Err("Writer preview requires the Preview execution context".into());
-        }
+    fn writer_bands(&self, node: NodeId, frame: i32, sink: Option<&dyn ExternalSink>, cancelled: &AtomicBool) -> Result<usize, String> {
+        let _job = self.writer_job.try_lock().map_err(|_| "another Writer job is active")?;
+        if !self.writer_eligible(node, frame)? || cancelled.load(Ordering::Acquire) { return Ok(0); }
+        let render = &self.prepared.render;
         let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Write node {node}"))?;
-        let NodeOp::Write { roi_rows, delay, .. } = &instance.op else {
-            return Err(format!("node {node} is not a Write node"));
-        };
-        if *roi_rows == 0 {
-            return Err("Writer stripe height must be positive".into());
+        let NodeOp::Write { roi_rows, delay, .. } = &instance.op else { return Err(format!("node {node} is not a Write node")); };
+        let (rows, delay) = (*roi_rows, *delay);
+        let canvas = (render.width, render.height);
+        let region = Region { x: 0, y: 0, width: canvas.0, height: canvas.1 };
+        self.validate_request(RenderRequest { region, frame, canvas })?;
+        let generation = self.generation.load(Ordering::Acquire);
+        {
+            let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
+            if self.generation.load(Ordering::Acquire) != generation { return Err("render cancelled".into()); }
+            self.writer_progress.lock().unwrap_or_else(|e| e.into_inner()).remove(&node);
+            self.mark_dirty_locked(node, 0, None, None, true)?;
         }
+        if let Some(sink) = sink { sink.begin_frame(node, frame)?; }
+        let executor = self.shared_worker();
+        let stopped = || cancelled.load(Ordering::Acquire) || self.generation.load(Ordering::Acquire) != generation;
         let mut completed = 0;
-        let height = self.prepared.render.height;
-        for y in (0..height).step_by(*roi_rows as usize) {
-            if cancelled.load(Ordering::Acquire) {
-                break;
-            }
-            if y != 0 && !wait_between_stripes(*delay, cancelled) {
-                break;
-            }
-            let region = Region { x: 0, y, width: self.prepared.render.width, height: (*roi_rows).min(height - y) };
-            if self.preview_write_region_frame(node, frame, region)? {
-                completed += 1;
-            }
+        let result = crate::scheduler::bands(region, rows, self.branch_workers(node, true), &stopped, move |region| {
+            if executor.generation.load(Ordering::Acquire) != generation { return Err("render cancelled".into()); }
+            executor.writer_source_region(node, RenderRequest { region, frame, canvas }, generation)
+        }, |region, packet| {
+            if completed != 0 && !wait_between_stripes(delay, &stopped) { return Err("render cancelled".into()); }
+            if stopped() { return Err("render cancelled".into()); }
+            let request = RenderRequest { region, frame, canvas };
+            if let Some(sink) = sink { sink.write(node, request, &packet)?; }
+            self.commit_writer(node, request, generation, &packet, &stopped)?;
+            completed += 1;
+            Ok(())
+        });
+        if result.is_err() { if let Some(sink) = sink { sink.abort_frame(node, frame); } }
+        match result {
+            Ok(()) => Ok(completed),
+            Err(reason) if reason == "render cancelled" && cancelled.load(Ordering::Acquire) && sink.is_none() => Ok(completed),
+            Err(reason) => Err(reason),
         }
-        Ok(completed)
+    }
+
+    pub fn preview_write_frame_at(&self, node: NodeId, frame: i32, cancelled: &AtomicBool) -> Result<usize, String> {
+        if self.context != ExecutionContext::Preview { return Err("Writer preview requires the Preview execution context".into()); }
+        self.writer_bands(node, frame, None, cancelled)
     }
 
     pub fn write_frame_at(&self, node: NodeId, frame: i32, sink: &dyn ExternalSink) -> Result<usize, String> {
@@ -758,25 +790,8 @@ impl PacketExecutor {
     }
 
     pub fn write_with_context(&self, node: NodeId, context: EvaluationContext, sink: &dyn ExternalSink) -> Result<usize, String> {
-        let frame = context.frame;
         self.require_disk_export()?;
-        let render = &self.prepared.render;
-        let mut written = 0;
-        let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Write node {node}"))?;
-        let (stripe_rows, delay) = match &instance.op {
-            NodeOp::Write { roi_rows, delay, .. } => (*roi_rows, *delay),
-            _ => return Err(format!("node {node} is not a Write node")),
-        };
-        for y in (0..render.height).step_by(stripe_rows as usize) {
-            if y != 0 && delay > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-            }
-            let region = Region { x: 0, y, width: render.width, height: stripe_rows.min(render.height - y) };
-            if self.write_region_frame(node, frame, region, sink)? {
-                written += 1;
-            }
-        }
-        Ok(written)
+        self.writer_bands(node, context.frame, Some(sink), &AtomicBool::new(false))
     }
 
     pub fn write_frame(&self, node: NodeId, sink: &dyn ExternalSink) -> Result<usize, String> {
@@ -814,6 +829,10 @@ impl PacketExecutor {
     }
 
     fn evaluate(&self, node: NodeId, output: usize, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
+        cms::with_active(self.cms.clone(), || self.evaluate_inner(node, output, request, generation))
+    }
+
+    fn evaluate_inner(&self, node: NodeId, output: usize, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
         self.validate_internal_request(request)?;
         if self.generation.load(Ordering::Acquire) != generation {
             return Err("render invalidated while evaluating".into());
@@ -827,9 +846,22 @@ impl PacketExecutor {
         }
         let request = if !instance.disabled && output == 1 && matches!(&instance.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) { RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, canvas: (self.prepared.render.width, self.prepared.render.height), ..request } } else { request };
         let key = CacheKey { node, output, frame: request.frame, region: request.region, canvas: request.canvas };
-        if let Some(hit) = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
-            return Ok(hit);
-        }
+        let flight = {
+            let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+            if flights.len() >= DEFAULT_CACHE_ENTRIES { flights.retain(|_, value| value.strong_count() != 0); }
+            if let Some(existing) = flights.get(&key).and_then(Weak::upgrade) { existing } else {
+                let created = Arc::new(Mutex::new(()));
+                flights.insert(key, Arc::downgrade(&created));
+                created
+            }
+        };
+        let _flight = flight.lock().unwrap_or_else(|e| e.into_inner());
+        let (stamp, source_generation) = {
+            let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
+            if self.generation.load(Ordering::Acquire) != generation { return Err("render invalidated while evaluating".into()); }
+            if let Some(hit) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) { return Ok(hit); }
+            (self.ensure_dirty_stamp(node, output), self.source_generation.load(Ordering::Acquire))
+        };
         if matches!(instance.op, NodeOp::Viewer) {
             return Err(format!("Viewer {node} has no output ports"));
         }
@@ -861,7 +893,7 @@ impl PacketExecutor {
             self.evaluate_container(instance, output, request, generation)?
         } else {
             let kernel = self.registry.get(&instance.op).ok_or_else(|| format!("node {} has no registered kernel", instance.id))?;
-            let resolver = InputResolver { executor: self, node, generation };
+            let resolver = InputResolver { executor: self, node, generation, source_generation };
             Arc::new(kernel.evaluate(instance, output, request, &resolver)?)
         };
         if self.generation.load(Ordering::Acquire) != generation {
@@ -879,7 +911,6 @@ impl PacketExecutor {
         }
         // A bypassed output also gets its own dirty timestamp, rather than
         // exposing the upstream output's timestamp.
-        let stamp = self.ensure_dirty_stamp(node, output);
         let mut result = (*result).clone();
         if result.channel(RASTER_CHANNEL).is_some() || result.channel("RGBA").is_some() {
             let format = self.output_descriptions(node)?.get(output).and_then(|description| description.channels.iter().find_map(|channel| match &channel.contract {
@@ -896,7 +927,8 @@ impl PacketExecutor {
         }
         result.set_dirty(stamp);
         let result = Arc::new(result);
-        if self.generation.load(Ordering::Acquire) != generation {
+        let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation.load(Ordering::Acquire) != generation || self.dirty_stamp(node, output).map(|s| s.revision) != Some(stamp.revision) {
             return Err("render invalidated while evaluating".into());
         }
         self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, Arc::clone(&result));
@@ -908,6 +940,7 @@ struct InputResolver<'a> {
     executor: &'a PacketExecutor,
     node: NodeId,
     generation: u64,
+    source_generation: u64,
 }
 
 impl UpstreamRequests for InputResolver<'_> {
@@ -935,7 +968,7 @@ impl UpstreamRequests for InputResolver<'_> {
         self.executor.source.read(node, request).map(|value| value.map(Arc::new))
     }
 
-    fn generation(&self) -> u64 { self.executor.source_generation.load(Ordering::Acquire) }
+    fn generation(&self) -> u64 { self.source_generation }
 
     fn project_canvas(&self) -> Option<[u32; 2]> { Some([self.executor.prepared.render.width, self.executor.prepared.render.height]) }
 
@@ -958,6 +991,7 @@ pub struct RegionSourceAdapter {
 }
 
 impl ExternalSource for RegionSourceAdapter {
+    fn supports_parallel_roi(&self) -> bool { self.source.supports_parallel_roi() }
     fn describe_raster(&self, node: NodeId) -> Result<Option<RasterFormat>, String> {
         self.source.describe_raster(node)
     }
@@ -994,6 +1028,76 @@ fn pixels_for_region(raster: &Raster, region: Region) -> Result<Vec<Pixel>, Stri
 }
 
 impl PacketExecutor {
+    fn branch_parallel(&self, node: NodeId, writer_input: bool) -> bool {
+        if !self.registry.supports_builtin_parallelism() || !self.source.supports_parallel_roi() { return false; }
+        let mut pending = vec![node];
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) { continue; }
+            let Some(instance) = self.prepared.graph.node(id) else { return false; };
+            if matches!(instance.op, NodeOp::Container { .. }) || (matches!(instance.op, NodeOp::Write { .. }) && !(writer_input && id == node)) { return false; }
+            pending.extend(instance.inputs.iter().flatten().copied());
+        }
+        true
+    }
+
+    fn branch_workers(&self, node: NodeId, writer_input: bool) -> usize {
+        if self.branch_parallel(node, writer_input) { self.prepared.render.workers } else { 1 }
+    }
+
+    fn raster_band(&self, node: NodeId, output: usize, frame: i32, canvas: (u32, u32), region: Region, generation: u64) -> Result<(Vec<Pixel>, Option<[u32; 4]>), String> {
+        let packet = if self.prepared.graph.node(node).is_some_and(|n| matches!(n.op, NodeOp::Viewer)) {
+            self.viewer_input_at(node, frame, region, generation)?
+        } else {
+            self.evaluate(node, output, RenderRequest { region, frame, canvas }, generation)?
+        };
+        let crop = packet.raster_info().and_then(|info| info.crop_bounds);
+        let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
+        Ok((pixels_for_region(raster, region)?, crop))
+    }
+
+    pub(crate) fn raster_bands<C, E>(&self, node: NodeId, output: usize, frame: i32, canvas: (u32, u32), region: Region, rows: u32, cancelled: C, mut emit: E) -> Result<(), String>
+    where C: Fn() -> bool, E: FnMut(Region, Vec<Pixel>, Option<[u32; 4]>) -> Result<(), String> {
+        self.validate_internal_request(RenderRequest { region, frame, canvas })?;
+        let generation = self.generation.load(Ordering::Acquire);
+        let workers = self.branch_workers(node, false);
+        let watch_writer = !self.branch_parallel(node, false);
+        let writer_epoch = self.writer_epoch.load(Ordering::Acquire);
+        let executor = self.shared_worker();
+        crate::scheduler::bands(region, rows, workers, || cancelled() || self.generation.load(Ordering::Acquire) != generation || (watch_writer && self.writer_epoch.load(Ordering::Acquire) != writer_epoch), move |band| {
+            executor.raster_band(node, output, frame, canvas, band, generation)
+        }, |band, (pixels, crop)| emit(band, pixels, crop))
+    }
+
+    pub fn render_raster_frame(&self, node: NodeId, output: usize, frame: i32, region: Region, native: bool) -> Result<(Vec<Pixel>, Option<[u32; 4]>), String> {
+        let canvas = if native { let [w, h] = self.native_raster_size(node, output)?; (w, h) } else { (self.prepared.render.width, self.prepared.render.height) };
+        self.validate_internal_request(RenderRequest { region, frame, canvas })?;
+        let generation = self.generation.load(Ordering::Acquire);
+        let parallel = self.branch_parallel(node, false);
+        let writer_epoch = self.writer_epoch.load(Ordering::Acquire);
+        let stopped = || self.generation.load(Ordering::Acquire) != generation || (!parallel && self.writer_epoch.load(Ordering::Acquire) != writer_epoch);
+        let rows = if parallel { self.prepared.render.stripe_rows } else { region.height };
+        let mut pixels = Vec::with_capacity(region.width as usize * region.height as usize);
+        let mut metadata = None;
+        let mut inconsistent = false;
+        self.raster_bands(node, output, frame, canvas, region, rows, &stopped, |_, band, crop| {
+            if metadata.is_some_and(|previous| previous != crop) { inconsistent = true; }
+            metadata = Some(crop);
+            pixels.extend(band);
+            Ok(())
+        })?;
+        if inconsistent {
+            pixels = Vec::new();
+            self.raster_bands(node, output, frame, canvas, region, region.height, &stopped, |_, band, crop| {
+                pixels = band;
+                metadata = Some(crop);
+                Ok(())
+            })?;
+        }
+        if stopped() { return Err("render cancelled".into()); }
+        Ok((pixels, metadata.flatten()))
+    }
+
     pub fn rgba_region(&self, node: NodeId, output: usize, region: Region) -> Result<Vec<Pixel>, String> {
         self.rgba_region_frame(node, output, self.prepared.render.frame, region)
     }
@@ -1012,19 +1116,9 @@ pub fn render_prepared_pull(prepared: Arc<PreparedGraph>, source: Arc<dyn Extern
 
 pub fn render_prepared_pull_with_context(prepared: Arc<PreparedGraph>, source: Arc<dyn ExternalSource>, context: EvaluationContext) -> Result<Frame, String> {
     let render = &prepared.render;
-    let (width, height, output, stripe_rows) = (render.width, render.height, render.output, render.stripe_rows);
+    let (width, height, output) = (render.width, render.height, render.output);
     let executor = PacketExecutor::new(Arc::clone(&prepared), source)?;
-    let count = (width as usize).checked_mul(height as usize).ok_or("frame allocation overflow")?;
-    let mut pixels = Vec::with_capacity(count);
-    for y in (0..height).step_by(stripe_rows as usize) {
-        let region = Region { x: 0, y, width, height: stripe_rows.min(height - y) };
-        let pixels_in_roi = if prepared.graph.node(output).is_some_and(|node| matches!(node.op, NodeOp::Viewer)) {
-            executor.view_pixels_frame(output, context.frame, region)?
-        } else {
-            executor.rgba_region_frame(output, 0, context.frame, region)?
-        };
-        pixels.extend(pixels_in_roi);
-    }
+    let (pixels, _) = executor.render_raster_frame(output, 0, context.frame, Region { x: 0, y: 0, width, height }, false)?;
     Ok(Frame { width, height, pixels })
 }
 
@@ -1038,24 +1132,16 @@ impl RenderEngine {
         let revision = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let generation = Arc::clone(&self.generation);
         let (sender, receiver) = mpsc::sync_channel(2);
-        thread::spawn(move || {
+        let color = cms::active();
+        thread::spawn(move || cms::with_active(color, || {
             let result = (|| {
                 let render = &prepared.render;
                 let (width, height, stripe_rows, output) = (render.width, render.height, render.stripe_rows, render.output);
                 let executor = PacketExecutor::new(Arc::clone(&prepared), source)?;
-                for y in (0..height).step_by(stripe_rows as usize) {
-                    if generation.load(Ordering::Acquire) != revision {
-                        return Err("render cancelled".into());
-                    }
-                    let region = Region { x: 0, y, width, height: stripe_rows.min(height - y) };
-                    let pixels = if prepared.graph.node(output).is_some_and(|node| matches!(node.op, NodeOp::Viewer)) {
-                        executor.view_pixels_frame(output, context.frame, region)?
-                    } else {
-                        executor.rgba_region_frame(output, 0, context.frame, region)?
-                    };
+                executor.raster_bands(output, 0, context.frame, (width, height), Region { x: 0, y: 0, width, height }, stripe_rows, || generation.load(Ordering::Acquire) != revision, |region, pixels, _| {
                     let stripe = RenderStripe { revision, region: ImageRegion { x: region.x, y: region.y, width: region.width, height: region.height }, pixels };
-                    send_event(&sender, RenderEvent::Stripe(stripe), &generation, revision)?;
-                }
+                    send_event(&sender, RenderEvent::Stripe(stripe), &generation, revision)
+                })?;
                 Ok::<(), String>(())
             })();
             let event = match result {
@@ -1068,7 +1154,7 @@ impl RenderEngine {
             } else {
                 let _ = sender.try_send(event);
             }
-        });
+        }));
         RenderStream { revision, receiver, generation: Arc::clone(&self.generation) }
     }
 }
@@ -1078,12 +1164,122 @@ mod node_contract_tests {
     use super::*;
     use composition_core::{AlphaMode, BoundaryMode, Frame, Graph, NodeOp, Pixel, RenderSettings, SampleFormat};
 
+    struct ConcurrentSource {
+        reads: std::sync::atomic::AtomicUsize,
+        active: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+        first_read: Option<Arc<std::sync::Barrier>>,
+    }
+
+    impl ExternalSource for ConcurrentSource {
+        fn supports_parallel_roi(&self) -> bool { true }
+        fn describe_raster(&self, _node: NodeId) -> Result<Option<RasterFormat>, String> {
+            Ok(Some(RasterFormat::rgba32f(Some([12, 37]))))
+        }
+        fn read(&self, _node: NodeId, request: RenderRequest) -> Result<Option<Packet>, String> {
+            let index = self.reads.fetch_add(1, Ordering::AcqRel);
+            let active = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak.fetch_max(active, Ordering::Relaxed);
+            if index == 0 {
+                if let Some(barrier) = &self.first_read { barrier.wait(); barrier.wait(); }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            let mut pixels = Vec::new();
+            for y in request.region.y..request.region.y + request.region.height {
+                for x in request.region.x..request.region.x + request.region.width {
+                    pixels.push(Pixel::from_straight([x as f32 / 12.0, y as f32 / 37.0, 0.2, 0.6]));
+                }
+            }
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            let mut packet = Packet::new();
+            packet.insert(RASTER_CHANNEL, Channel::Raster(composition_node_api::Raster::new(request.region, pixels)?))?;
+            Ok(Some(packet))
+        }
+    }
+
+    fn concurrent_source(barrier: Option<Arc<std::sync::Barrier>>) -> Arc<ConcurrentSource> {
+        Arc::new(ConcurrentSource { reads: std::sync::atomic::AtomicUsize::new(0), active: std::sync::atomic::AtomicUsize::new(0), peak: std::sync::atomic::AtomicUsize::new(0), first_read: barrier })
+    }
+
+    #[test]
+    fn viewer_parallel_bands_match_serial_and_full_roi() {
+        let mut graph = Graph::new();
+        let input = graph.add(NodeOp::ImageInput, "Input").unwrap();
+        let invert = graph.add(NodeOp::Invert, "Invert").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(input, invert, 0).unwrap();
+        graph.connect(invert, viewer, 0).unwrap();
+        let region = Region { x: 0, y: 0, width: 12, height: 37 };
+        let mut expected = None;
+        for workers in [1, 2, 4, 8] {
+            let mut settings = RenderSettings::for_output(viewer, 12, 37);
+            settings.stripe_rows = 5;
+            settings.workers = workers;
+            let source = concurrent_source(None);
+            let prepared = Arc::new(PreparedGraph::new(graph.clone(), settings).unwrap());
+            let executor = PacketExecutor::new(prepared, source.clone()).unwrap();
+            let actual = executor.render_raster_frame(viewer, 0, 1, region, false).unwrap();
+            let peak = source.peak.load(Ordering::Acquire);
+            assert!(peak <= workers);
+            if workers == 1 { assert_eq!(peak, 1); }
+            assert_eq!(actual, executor.view_pixels_frame_with_info(viewer, 1, region).unwrap());
+            if let Some(previous) = &expected { assert_eq!(previous, &actual); } else { expected = Some(actual); }
+        }
+    }
+
+    #[test]
+    fn invalidation_during_read_rejects_stale_cache_insert() {
+        let mut graph = Graph::new();
+        let input = graph.add(NodeOp::ImageInput, "Input").unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(input, 12, 37)).unwrap());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let source = concurrent_source(Some(barrier.clone()));
+        let executor = Arc::new(PacketExecutor::new(prepared, source.clone()).unwrap());
+        let region = Region { x: 0, y: 0, width: 12, height: 5 };
+        let worker = executor.clone();
+        let running = std::thread::spawn(move || worker.request_frame(input, 0, 1, region));
+        barrier.wait();
+        executor.mark_output_dirty(input, 0, Some(1), Some(region)).unwrap();
+        barrier.wait();
+        assert!(running.join().unwrap().is_err());
+        assert_eq!(executor.cache_stats().entries, 0);
+        executor.request_frame(input, 0, 1, region).unwrap();
+        assert_eq!(source.reads.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn concurrent_identical_requests_share_cached_packet() {
+        let mut graph = Graph::new();
+        let input = graph.add(NodeOp::ImageInput, "Input").unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(input, 12, 37)).unwrap());
+        let source = concurrent_source(None);
+        let executor = Arc::new(PacketExecutor::new(prepared, source.clone()).unwrap());
+        let region = Region { x: 0, y: 0, width: 12, height: 5 };
+        let first = executor.clone();
+        let second = executor.clone();
+        let a = std::thread::spawn(move || first.request_frame(input, 0, 1, region).unwrap());
+        let b = std::thread::spawn(move || second.request_frame(input, 0, 1, region).unwrap());
+        assert!(Arc::ptr_eq(&a.join().unwrap(), &b.join().unwrap()));
+        assert_eq!(source.reads.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn writer_progress_does_not_cancel_sibling_bands() {
+        let (executor, _reader, _viewer, writer, _prepared) = setup();
+        let before = executor.generation.load(Ordering::Acquire);
+        let sink = Writer(Mutex::new(Vec::new()));
+        assert_eq!(executor.write_frame_at(writer, 1, &sink).unwrap(), 3);
+        assert_eq!(executor.generation.load(Ordering::Acquire), before);
+        let stripes = sink.0.lock().unwrap();
+        assert_eq!(stripes.iter().map(|(_, roi, _)| (roi.y, roi.height)).collect::<Vec<_>>(), vec![(0, 2), (2, 2), (4, 1)]);
+    }
+
     #[test]
     fn writer_delay_zero_and_cancellation_are_immediate() {
         let cancelled = AtomicBool::new(true);
-        assert!(!wait_between_stripes(1500, &cancelled));
+        assert!(!wait_between_stripes(1500, || cancelled.load(Ordering::Acquire)));
         cancelled.store(false, Ordering::Release);
-        assert!(wait_between_stripes(0, &cancelled));
+        assert!(wait_between_stripes(0, || cancelled.load(Ordering::Acquire)));
     }
     use composition_node_api::{ChannelContract, Raster, ViewerSink};
 

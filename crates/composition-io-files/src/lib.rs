@@ -9,7 +9,8 @@ use composition_node_api::{Channel, ExternalSink, ExternalSource, Packet, Raster
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 
@@ -146,6 +147,19 @@ fn reader_cache() -> &'static Mutex<ReaderCache> {
     CACHE.get_or_init(|| Mutex::new(ReaderCache::default()))
 }
 
+static READER_EPOCH: AtomicU64 = AtomicU64::new(0);
+type DecodeFlights = Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>;
+
+fn decode_flight(path: &Path) -> Arc<Mutex<()>> {
+    static FLIGHTS: OnceLock<DecodeFlights> = OnceLock::new();
+    let mut flights = FLIGHTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if flights.len() >= 128 { flights.retain(|_, value| value.strong_count() != 0); }
+    if let Some(existing) = flights.get(path).and_then(Weak::upgrade) { return existing; }
+    let created = Arc::new(Mutex::new(()));
+    flights.insert(path.to_path_buf(), Arc::downgrade(&created));
+    created
+}
+
 pub struct FileSource {
     graph: Arc<Graph>,
 }
@@ -156,7 +170,9 @@ impl FileSource {
     }
 
     pub fn clear(&self) {
-        *reader_cache().lock().unwrap_or_else(|error| error.into_inner()) = ReaderCache::default();
+        let mut cache = reader_cache().lock().unwrap_or_else(|error| error.into_inner());
+        READER_EPOCH.fetch_add(1, Ordering::AcqRel);
+        *cache = ReaderCache::default();
     }
 
     fn path(&self, node: NodeId, frame: i32) -> Result<PathBuf, String> {
@@ -168,16 +184,24 @@ impl FileSource {
     }
 
     fn load_path(&self, path: &Path) -> Result<Arc<DecodedRaster>, String> {
+        let flight = decode_flight(path);
+        let _flight = flight.lock().unwrap_or_else(|e| e.into_inner());
         let metadata = std::fs::metadata(path).map_err(|error| format!("Reader {}: {error}", path.display()))?;
         let modified = metadata.modified().ok();
         let file_size = metadata.len();
-        let mut cache = reader_cache().lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(raster) = cache.lookup(path, modified, file_size) { return Ok(raster); }
+        let epoch = {
+            let mut cache = reader_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(raster) = cache.lookup(path, modified, file_size) { return Ok(raster); }
+            READER_EPOCH.load(Ordering::Acquire)
+        };
         let mut reader = image::ImageReader::open(path).map_err(|error| format!("Reader {}: {error}", path.display()))?;
         reader.set_format(path_format(path)?);
         let image = reader.decode().map_err(|error| format!("Reader {}: {error}", path.display()))?;
         let decoded = Arc::new(DecodedRaster::from_image(image));
-        cache.insert(path.to_path_buf(), modified, file_size, Arc::clone(&decoded));
+        let after = std::fs::metadata(path).map_err(|error| format!("Reader {}: {error}", path.display()))?;
+        if after.modified().ok() != modified || after.len() != file_size { return Err(format!("Reader {} changed during decode", path.display())); }
+        let mut cache = reader_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if READER_EPOCH.load(Ordering::Acquire) == epoch { cache.insert(path.to_path_buf(), modified, file_size, Arc::clone(&decoded)); }
         Ok(decoded)
     }
 
@@ -187,6 +211,7 @@ impl FileSource {
 }
 
 impl ExternalSource for FileSource {
+    fn supports_parallel_roi(&self) -> bool { true }
     fn for_graph(&self, graph: Arc<Graph>) -> Option<Arc<dyn ExternalSource>> { Some(Arc::new(Self::new(graph))) }
 
     fn describe_raster(&self, node: NodeId) -> Result<Option<RasterFormat>, String> {
@@ -308,6 +333,15 @@ impl FileSink {
 }
 
 impl ExternalSink for FileSink {
+    fn begin_frame(&self, node: NodeId, frame: i32) -> Result<(), String> {
+        self.abort_frame(node, frame);
+        Ok(())
+    }
+
+    fn abort_frame(&self, node: NodeId, frame: i32) {
+        self.frames.lock().unwrap_or_else(|e| e.into_inner()).remove(&(node, frame));
+    }
+
     fn write(&self, node: NodeId, request: RenderRequest, packet: &Packet) -> Result<(), String> {
         let writer = self.graph.node(node).ok_or_else(|| format!("missing Writer {node}"))?;
         let NodeOp::Write { filename, format, force_resolution, .. } = &writer.op else { return Err(format!("node {node} is not a file Writer")); };

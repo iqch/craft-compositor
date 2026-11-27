@@ -1,8 +1,10 @@
 use crate::ProjectSettings;
-use composition_core::{Frame, Graph, NodeId, NodeOp, Pixel, PreparedGraph, RenderSettings};
+use composition_core::{Frame, Graph, NodeId, NodeOp, PreparedGraph, RenderSettings};
 use composition_engine::{ExecutionContext, PacketExecutor};
 use composition_io_files::{FileSink, FileSource};
-use composition_node_api::{ExternalSource, Region, RASTER_CHANNEL};
+use composition_node_api::{ExternalSource, Region};
+#[cfg(test)]
+use composition_node_api::RASTER_CHANNEL;
 use std::collections::HashSet;
 use serde_json::Value;
 use composecraft_ofx::describe_output;
@@ -125,15 +127,8 @@ pub fn data_executor(graph: &Graph, settings: &ProjectSettings, output: NodeId, 
 
 pub fn display_with_area(executor: &PacketExecutor, graph: &Graph, output: NodeId, frame: i32, prepared: &PreparedGraph) -> Result<(Arc<Frame>, [u32; 4]), String> {
     let region = Region { x: 0, y: 0, width: prepared.render.width, height: prepared.render.height };
-    let node = graph.node(output).ok_or_else(|| format!("missing output {output}"))?;
-    let (pixels, crop) = if matches!(node.op, NodeOp::Viewer) {
-        executor.view_pixels_frame_with_info(output, frame, region)?
-    } else {
-        let packet = executor.request_frame(output, 0, frame, region)?;
-        let crop = packet.raster_info().and_then(|info| info.crop_bounds);
-        let raster = packet.raster(RASTER_CHANNEL)?;
-        (raster.pixels.iter().copied().collect::<Vec<Pixel>>(), crop)
-    };
+    graph.node(output).ok_or_else(|| format!("missing output {output}"))?;
+    let (pixels, crop) = executor.render_raster_frame(output, 0, frame, region, false)?;
     if let Some([left, top, right, bottom]) = crop {
         if right > region.width || bottom > region.height || left >= right || top >= bottom { return Err("Viewer crop bounds exceed rendered image".into()); }
         let mut cropped_pixels = Vec::with_capacity((right - left) as usize * (bottom - top) as usize);

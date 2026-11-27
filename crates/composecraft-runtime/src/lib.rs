@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 pub mod io_pipeline;
 
-pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R17";
+pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R18";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectSettings {
@@ -87,6 +87,7 @@ struct LayerSource {
 }
 
 impl ExternalSource for LayerSource {
+    fn supports_parallel_roi(&self) -> bool { true }
     fn for_graph(&self, graph: Arc<Graph>) -> Option<Arc<dyn ExternalSource>> {
         Some(Arc::new(Self { reader: None, frame: Arc::clone(&self.frame), files: FileSource::new(graph) }))
     }
@@ -160,11 +161,8 @@ pub fn render_branch(graph: &Graph, output: NodeId, width: u32, height: u32, fra
     let [w,h] = executor.native_raster_size(node, port)?;
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 67_108_864 { return Err("branch raster exceeds pixel limit".into()); }
     let region = Region { x: 0, y: 0, width: w, height: h };
-    let packet = executor.request_native_frame(node, port, frame, region)?;
-    let raster = packet.raster(RASTER_CHANNEL)?;
-    if raster.region != region { return Err("branch did not return its complete native raster".into()); }
-    let crop_bounds = packet.raster_info().and_then(|info| info.crop_bounds);
-    Ok(BranchOutput { image: Frame { width: w, height: h, pixels: raster.pixels.to_vec() }, crop_bounds })
+    let (pixels, crop_bounds) = executor.render_raster_frame(node, port, frame, region, true)?;
+    Ok(BranchOutput { image: Frame { width: w, height: h, pixels }, crop_bounds })
 }
 
 fn layer_executor(graph: &Graph, node: NodeId, width: u32, height: u32, frame: i32, premultiplied_rgba: &[[f32; 4]]) -> Result<PacketExecutor, String> {

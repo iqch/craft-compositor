@@ -34,6 +34,7 @@ struct PreparationKey {
     join: StrokeJoin,
     cap: StrokeCap,
     quality: Option<[f64; 2]>,
+    cms: craft_nurbs::color::cms::ColorSettings,
 }
 
 struct PreparedPair {
@@ -46,7 +47,7 @@ type PreparedCache = Mutex<VecDeque<(PreparationKey, Arc<PreparedPair>)>>;
 static PREPARED_CACHE: PreparedCache = Mutex::new(VecDeque::new());
 
 fn prepare(key: &PreparationKey) -> Result<PreparedPair, String> {
-    let PreparationKey { curve, fill, stroke, stroke_width, join, cap, quality } = key;
+    let PreparationKey { curve, fill, stroke, stroke_width, join, cap, quality, .. } = key;
     let (fill, stroke, stroke_width, join, cap, quality) = (*fill, *stroke, *stroke_width, *join, *cap, *quality);
     let colored = curve.colored.is_some();
     let draw_fill = curve.closed && curve.vertices.len() > 2 && fill[3] > 0.0;
@@ -69,23 +70,14 @@ fn prepare(key: &PreparationKey) -> Result<PreparedPair, String> {
 }
 
 fn cached_prepare(storage: &PreparedCache, key: PreparationKey) -> Result<Arc<PreparedPair>, String> {
-    {
-        let mut cache = storage.lock().map_err(|_| "PolyCurve prepared cache poisoned")?;
-        if let Some(index) = cache.iter().position(|(stored, _)| stored == &key) {
-            let entry = cache.remove(index).expect("cache index is valid");
-            let prepared = Arc::clone(&entry.1);
-            cache.push_back(entry);
-            return Ok(prepared);
-        }
-    }
-    let prepared = Arc::new(prepare(&key)?);
     let mut cache = storage.lock().map_err(|_| "PolyCurve prepared cache poisoned")?;
     if let Some(index) = cache.iter().position(|(stored, _)| stored == &key) {
         let entry = cache.remove(index).expect("cache index is valid");
-        let existing = Arc::clone(&entry.1);
+        let prepared = Arc::clone(&entry.1);
         cache.push_back(entry);
-        return Ok(existing);
+        return Ok(prepared);
     }
+    let prepared = Arc::new(prepare(&key)?);
     if cache.len() >= PREPARED_CACHE_LIMIT { cache.pop_front(); }
     cache.push_back((key, Arc::clone(&prepared)));
     Ok(prepared)
@@ -98,7 +90,7 @@ pub(crate) fn render(curve: &PolyData, fill: [f32; 4], stroke: [f32; 4], stroke_
     let draw_fill = curve.closed && curve.vertices.len() > 2 && fill[3] > 0.0;
     let draw_stroke = stroke_width > 0.0 && (stroke[3] > 0.0 || colored && curve.vertices.iter().any(|vertex| vertex.rgba.is_some_and(|rgba| rgba[3] > 0.0)));
     if !draw_fill && !draw_stroke { return Ok(pixels); }
-    let prepared = cached_prepare(&PREPARED_CACHE, PreparationKey { curve: curve.clone(), fill, stroke, stroke_width, join, cap, quality: if colored { quality } else { None } })?;
+    let prepared = cached_prepare(&PREPARED_CACHE, PreparationKey { curve: curve.clone(), fill, stroke, stroke_width, join, cap, quality: if colored { quality } else { None }, cms: craft_nurbs::color::cms::active_settings() })?;
     let fill_prepared = &prepared.fill;
     let stroke_prepared = &prepared.stroke;
     for oy in (0..region.height).step_by(TILE as usize) {
@@ -195,7 +187,7 @@ mod tests {
         curve.colored = Some(composition_core::ColorStroke::default());
         for vertex in &mut curve.vertices { vertex.point[0] *= 20.0; vertex.point[1] *= 20.0; }
         curve.vertices[1].weight = 5.0;
-        let mut key = PreparationKey { curve, fill: [0.0; 4], stroke: [1.0; 4], stroke_width: 12.0, join: StrokeJoin::Round, cap: StrokeCap::Butt, quality: Some([2.0, 0.25]) };
+        let mut key = PreparationKey { curve, fill: [0.0; 4], stroke: [1.0; 4], stroke_width: 12.0, join: StrokeJoin::Round, cap: StrokeCap::Butt, quality: Some([2.0, 0.25]), cms: craft_nurbs::color::cms::active_settings() };
         let cache = Mutex::new(VecDeque::new());
         let fine = cached_prepare(&cache, key.clone()).unwrap();
         assert!(Arc::ptr_eq(&fine, &cached_prepare(&cache, key.clone()).unwrap()));

@@ -190,6 +190,7 @@ dependencies = [
  "composition-node-api",
  "composition-node-basic",
  "composition-node-registry",
+ "craft-nurbs",
  "serde_json",
 ]
 

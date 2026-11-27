@@ -6,6 +6,7 @@ license.workspace = true
 description = "Headless progressive composition graph executor"
 
 [dependencies]
+craft-nurbs.workspace = true
 composition-core.workspace = true
 composition-node-api.workspace = true
 composition-node-registry = { path = "../composition-node-registry" }

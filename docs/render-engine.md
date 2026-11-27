@@ -1,3 +1,5 @@
+> **Current status — 2026-11-27 (CORE-R17):** The active pull paths are sequential. The existing worker-count setting does not yet control a parallel ROI scheduler. The approved [parallel ROI rendering architecture](parallel-rendering.md) supersedes earlier scheduling plans and is targeted for CORE-R18; it is not implemented yet. The following sections are retained as historical design/migration records, not a description of current concurrency or current consumer paths.
+
 # Current migration, 2026-11-22
 
 The code formerly in `composecraft-render` now belongs to `crates/composition-engine`; `composecraft-render` remains a pure re-export crate for compatibility. `composition-engine::RenderEngine::submit` takes an immutable prepared graph with all render settings embedded, plus a `RegionSource` for pixels. `composition-engine::render_prepared` is the synchronous headless entrypoint. Old call signatures remain available during migration only. `composition-core` owns the normalized script and the graph evaluator. The historical milestones and unimplemented ROI/OFX limitations below remain applicable.
