@@ -132,7 +132,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
     };
     let mut polygon_points = Vec::new();
     let mut native_pixels = None;
-    if let NodeOp::PolyCurve { curve, fill, stroke, stroke_width, join, cap, fill_enabled, stroke_enabled, .. } = &node.op {
+    if let NodeOp::PolyCurve { curve, fill, stroke, stroke_width, join, cap, fill_enabled, stroke_enabled, adaptive_sampling, max_segment_length_px, max_deviation_px, .. } = &node.op {
         if curve.mode == CurveMode::Nurbs || curve.colored.is_some() {
             if let Some(b) = generated_bounds {
                 let left = b[0].max(request.region.x);
@@ -141,7 +141,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
                 let bottom = b[3].min(request.region.y + request.region.height);
                 if left < right && top < bottom {
                     let region = Region { x: left, y: top, width: right - left, height: bottom - top };
-                    let pixels = super::nurbs_raster::render(curve, if *fill_enabled { *fill } else { [0.0; 4] }, *stroke, if *stroke_enabled { *stroke_width } else { 0.0 }, *join, *cap, region)?;
+                    let pixels = super::nurbs_raster::render(curve, if *fill_enabled { *fill } else { [0.0; 4] }, *stroke, if *stroke_enabled { *stroke_width } else { 0.0 }, *join, *cap, adaptive_sampling.then_some([*max_segment_length_px, *max_deviation_px]), region)?;
                     native_pixels = Some((region, pixels));
                 }
             }

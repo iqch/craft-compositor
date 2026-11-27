@@ -397,7 +397,7 @@ dependencies = [
 [[package]]
 name = "craft-nurbs"
 version = "0.22.0"
-source = "git+https://github.com/iqch/craft-nurbs.git?rev=21a29737b1fd432074923d0f5a118a4329a90f82#21a29737b1fd432074923d0f5a118a4329a90f82"
+source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#2ba2b47b9142288e6c73da89246b950a7553dc94"
 dependencies = [
  "craft-nurbs-math",
  "image",
@@ -412,7 +412,7 @@ dependencies = [
 [[package]]
 name = "craft-nurbs-math"
 version = "0.22.0"
-source = "git+https://github.com/iqch/craft-nurbs.git?rev=21a29737b1fd432074923d0f5a118a4329a90f82#21a29737b1fd432074923d0f5a118a4329a90f82"
+source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#2ba2b47b9142288e6c73da89246b950a7553dc94"
 dependencies = [
  "kurbo",
  "serde",
@@ -1697,7 +1697,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 [[package]]
 name = "vectorcraft-color"
 version = "0.22.0"
-source = "git+https://github.com/iqch/craft-nurbs.git?rev=21a29737b1fd432074923d0f5a118a4329a90f82#21a29737b1fd432074923d0f5a118a4329a90f82"
+source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#2ba2b47b9142288e6c73da89246b950a7553dc94"
 dependencies = [
  "craft-cms",
  "craft-color-ui",
@@ -1712,7 +1712,7 @@ dependencies = [
 [[package]]
 name = "vectorcraft-geom"
 version = "0.22.0"
-source = "git+https://github.com/iqch/craft-nurbs.git?rev=21a29737b1fd432074923d0f5a118a4329a90f82#21a29737b1fd432074923d0f5a118a4329a90f82"
+source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#2ba2b47b9142288e6c73da89246b950a7553dc94"
 dependencies = [
  "craft-nurbs-math",
  "kurbo",
@@ -1723,7 +1723,7 @@ dependencies = [
 [[package]]
 name = "vectorcraft-pathops"
 version = "0.22.0"
-source = "git+https://github.com/iqch/craft-nurbs.git?rev=21a29737b1fd432074923d0f5a118a4329a90f82#21a29737b1fd432074923d0f5a118a4329a90f82"
+source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#2ba2b47b9142288e6c73da89246b950a7553dc94"
 dependencies = [
  "kurbo",
  "linesweeper",

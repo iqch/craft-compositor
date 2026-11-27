@@ -1133,9 +1133,9 @@ mod node_contract_tests {
             let mut graph = Graph::new();
             let mut op = NodeOp::poly_curve_default();
             let NodeOp::PolyCurve { curve, options, fill_enabled, stroke_width, join, cap, .. } = &mut op else { unreachable!() };
-            options.width = 64;
-            options.height = 64;
-            curve.vertices = [[20.0, 20.0], [40.0, 40.0]].into_iter().map(PolyVertex::new).collect();
+            options.width = 96;
+            options.height = 96;
+            curve.vertices = [[32.0, 32.0], [64.0, 64.0]].into_iter().map(PolyVertex::new).collect();
             curve.mode = mode;
             curve.closed = false;
             curve.colored = colored.then(composition_core::ColorStroke::default);
@@ -1144,14 +1144,14 @@ mod node_contract_tests {
             *join = StrokeJoin::Bevel;
             *cap = StrokeCap::Square;
             let node = graph.add(op, "Square cap").unwrap();
-            let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(node, 64, 64)).unwrap());
+            let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(node, 96, 96)).unwrap());
             let executor = PacketExecutor::new(prepared, Arc::new(RegionSourceAdapter { source: Arc::new(super::super::FrameSources::default()) })).unwrap();
-            let full = executor.request_native_frame(node, 0, 1, Region { x: 0, y: 0, width: 64, height: 64 }).unwrap();
-            let sub = executor.request_native_frame(node, 0, 1, Region { x: 7, y: 20, width: 1, height: 1 }).unwrap();
-            let bounds = full.raster_info().unwrap().crop_bounds.unwrap();
-            assert!(bounds[0] <= 5 && bounds[1] <= 5 && bounds[2] >= 55 && bounds[3] >= 55);
+            let full = executor.request_native_frame(node, 0, 1, Region { x: 0, y: 0, width: 96, height: 96 }).unwrap();
+            let sub = executor.request_native_frame(node, 0, 1, Region { x: 19, y: 32, width: 1, height: 1 }).unwrap();
+            let bounds = full.raster_info().unwrap().crop_bounds.unwrap_or_else(|| panic!("expected non-full crop for {mode:?}, colored={colored}"));
+            assert!(bounds[0] <= 17 && bounds[1] <= 17 && bounds[2] >= 79 && bounds[3] >= 79);
             assert_eq!(sub.raster_info().unwrap().crop_bounds, Some(bounds));
-            let pixel = full.raster(RASTER_CHANNEL).unwrap().pixels[20 * 64 + 7];
+            let pixel = full.raster(RASTER_CHANNEL).unwrap().pixels[32 * 96 + 19];
             assert!(pixel.rgba[3] > 0.5);
             assert!((sub.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba[3] - pixel.rgba[3]).abs() <= 0.02);
         }

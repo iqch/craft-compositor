@@ -476,6 +476,34 @@ mod tests {
     }
 
     #[test]
+    fn polycurve_sampling_defaults_and_serialized_parameters() {
+        let mut wire = serde_json::to_value(crate::NodeOp::poly_curve_default()).unwrap();
+        assert_eq!(wire["adaptive_sampling"], true);
+        assert_eq!(wire["max_segment_length_px"], 2.0);
+        assert_eq!(wire["max_deviation_px"], 0.25);
+        for name in ["adaptive_sampling", "max_segment_length_px", "max_deviation_px"] { wire.as_object_mut().unwrap().remove(name); }
+        let migrated = serde_json::from_value::<crate::NodeOp>(wire).unwrap();
+        assert_eq!(migrated, crate::NodeOp::poly_curve_default());
+        let mut edited = migrated;
+        let crate::NodeOp::PolyCurve { adaptive_sampling, max_segment_length_px, max_deviation_px, .. } = &mut edited else { unreachable!() };
+        *adaptive_sampling = false;
+        *max_segment_length_px = 1.0;
+        *max_deviation_px = 0.125;
+        assert!(edited.validate().is_ok());
+        assert_eq!(serde_json::from_value::<crate::NodeOp>(serde_json::to_value(&edited).unwrap()).unwrap(), edited);
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut invalid_op = edited.clone();
+            let crate::NodeOp::PolyCurve { max_segment_length_px, .. } = &mut invalid_op else { unreachable!() };
+            *max_segment_length_px = invalid;
+            assert!(invalid_op.validate().is_err());
+            let mut invalid_op = edited.clone();
+            let crate::NodeOp::PolyCurve { max_deviation_px, .. } = &mut invalid_op else { unreachable!() };
+            *max_deviation_px = invalid;
+            assert!(invalid_op.validate().is_err());
+        }
+    }
+
+    #[test]
     fn generator_operations_round_trip_with_flat_options() {
         for op in [crate::NodeOp::shape_default(), crate::NodeOp::ramp_default(), crate::NodeOp::poly_curve_default()] {
             let value = serde_json::to_value(&op).unwrap();

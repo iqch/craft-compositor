@@ -12,6 +12,8 @@ pub fn default_writer_roi_rows() -> u32 { 16 }
 pub fn default_writer_force_resolution() -> bool { true }
 pub fn default_generator_width() -> u32 { 1920 }
 pub fn default_generator_height() -> u32 { 1080 }
+pub fn default_curve_segment_length_px() -> f64 { 2.0 }
+pub fn default_curve_deviation_px() -> f64 { 0.25 }
 pub fn default_checkerboard_cell_size() -> f32 { 64.0 }
 pub fn default_fit_background() -> [f32; 4] { [0.0, 0.0, 0.0, 0.0] }
 
@@ -110,7 +112,7 @@ pub enum NodeOp {
     Crop { x: u32, y: u32, width: u32, height: u32 },
     Shape { mode: ShapeMode, rgba: [f32; 4], corner_one: [f32; 2], corner_two: [f32; 2], #[serde(flatten)] options: GeneratorOptions },
     Ramp { mode: RampMode, gradient: RampData, #[serde(flatten)] options: GeneratorOptions },
-    PolyCurve { curve: PolyData, #[serde(default)] curve_source: CurveSource, #[serde(default = "default_enabled")] fill_enabled: bool, #[serde(default = "default_enabled")] stroke_enabled: bool, fill: [f32; 4], stroke: [f32; 4], stroke_width: f32, join: StrokeJoin, #[serde(default)] cap: StrokeCap, #[serde(flatten)] options: GeneratorOptions },
+    PolyCurve { curve: PolyData, #[serde(default)] curve_source: CurveSource, #[serde(default = "default_enabled")] fill_enabled: bool, #[serde(default = "default_enabled")] stroke_enabled: bool, fill: [f32; 4], stroke: [f32; 4], stroke_width: f32, join: StrokeJoin, #[serde(default)] cap: StrokeCap, #[serde(default = "default_enabled")] adaptive_sampling: bool, #[serde(default = "default_curve_segment_length_px")] max_segment_length_px: f64, #[serde(default = "default_curve_deviation_px")] max_deviation_px: f64, #[serde(flatten)] options: GeneratorOptions },
     Pan { #[serde(default)] zoom_origin: [f32; 2], #[serde(default)] zoom: f32, #[serde(default)] zoom_neutral: f32, #[serde(default, rename = "move")] move_by: [f32; 2] },
     ImageInput,
     Read { filename: String, first_frame: i32, last_frame: i32, before: BoundaryMode, after: BoundaryMode },
@@ -207,7 +209,7 @@ impl NodeOp {
 
     pub fn shape_default() -> Self { Self::Shape { mode: ShapeMode::Box, rgba: [1.0; 4], corner_one: [100.0, 100.0], corner_two: [500.0, 400.0], options: GeneratorOptions::default() } }
     pub fn ramp_default() -> Self { Self::Ramp { mode: RampMode::Linear, gradient: RampData::default(), options: GeneratorOptions::default() } }
-    pub fn poly_curve_default() -> Self { Self::PolyCurve { curve: PolyData::default(), curve_source: CurveSource::Local, fill_enabled: true, stroke_enabled: true, fill: [1.0; 4], stroke: [0.0, 0.0, 0.0, 1.0], stroke_width: 2.0, join: StrokeJoin::Round, cap: StrokeCap::Butt, options: GeneratorOptions::default() } }
+    pub fn poly_curve_default() -> Self { Self::PolyCurve { curve: PolyData::default(), curve_source: CurveSource::Local, fill_enabled: true, stroke_enabled: true, fill: [1.0; 4], stroke: [0.0, 0.0, 0.0, 1.0], stroke_width: 2.0, join: StrokeJoin::Round, cap: StrokeCap::Butt, adaptive_sampling: true, max_segment_length_px: default_curve_segment_length_px(), max_deviation_px: default_curve_deviation_px(), options: GeneratorOptions::default() } }
 
     pub fn crop_default() -> Self {
         Self::Crop { x: 0, y: 0, width: 0, height: 0 }
@@ -248,7 +250,7 @@ impl NodeOp {
         match self {
             Self::Shape { rgba, corner_one, corner_two, .. } => { drawing::validate_color(*rgba).map_err(Error::Invalid)?; drawing::validate_point(*corner_one).map_err(Error::Invalid)?; drawing::validate_point(*corner_two).map_err(Error::Invalid)?; }
             Self::Ramp { gradient, .. } => gradient.validate().map_err(Error::Invalid)?,
-            Self::PolyCurve { curve, fill, stroke, stroke_width, .. } => { curve.validate().map_err(Error::Invalid)?; drawing::validate_color(*fill).map_err(Error::Invalid)?; drawing::validate_color(*stroke).map_err(Error::Invalid)?; if !stroke_width.is_finite() || !(0.0..=32768.0).contains(stroke_width) { return Err(Error::Invalid("invalid PolyCurve stroke width".into())); } }
+            Self::PolyCurve { curve, fill, stroke, stroke_width, max_segment_length_px, max_deviation_px, .. } => { craft_nurbs::SamplingOptions { max_segment_length_px: *max_segment_length_px, max_deviation_px: *max_deviation_px }.validate().map_err(|error| Error::Invalid(error.to_string()))?; curve.validate().map_err(Error::Invalid)?; drawing::validate_color(*fill).map_err(Error::Invalid)?; drawing::validate_color(*stroke).map_err(Error::Invalid)?; if !stroke_width.is_finite() || !(0.0..=32768.0).contains(stroke_width) { return Err(Error::Invalid("invalid PolyCurve stroke width".into())); } }
             Self::Solid { rgba } => {
                 if rgba.iter().any(|v| !v.is_finite()) || !(0.0..=1.0).contains(&rgba[3]) {
                     return Err(Error::Invalid("solid RGBA must be finite and alpha in [0, 1]".into()));

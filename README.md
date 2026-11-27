@@ -16,13 +16,19 @@ No GUI, egui, Python, application documents or process orchestration. ComposeCra
 
 ## Build and test
 
+```cmd
+scripts\build\build.cmd
+```
+
+Since CORE-R11, the default Windows build is a publishing pipeline: check all workspace targets, test the workspace (including doc tests), build release, stage all non-ignored changes outside `scripts/`, commit with the revision from `composecraft-runtime::SOURCE_REVISION`, and push `main` to `origin`. A failed step stops the pipeline and returns its nonzero exit code. The full console log is retained under `scripts\logs`. The publishing mode requires a checkout on `main` with `origin` pointing to the Craft Compositor repository. Review `.gitignore` and keep unrelated changes out of the working tree before running it. Ignored source files under crate `src` and ignored crate manifests are rejected rather than silently omitted or force-added. The entire `scripts/` directory is local and excluded from automatic Git staging, regardless of ignore rules. Staged additions and modifications under `scripts/` block publication. Explicitly staged removals of previously tracked scripts are preserved and committed, allowing `git rm --cached` cleanup without removing local files. Existing tracked scripts are not removed automatically. When there are no staged changes, the commit is skipped and any pending commits are still pushed. If push fails, the successful local commit remains available for a retry.
+
+Use `scripts\build\build.cmd local` for check, tests, and release without Git staging, commit, or push. `scripts\build\check.cmd` remains a check/test-only command. The `debug`, `check`, and `test` build modes remain non-publishing. Windows PowerShell (5.1 or newer), Cargo, and Git (publishing mode) must be in PATH. No global dependency update is performed.
+
 ```powershell
-cargo check --workspace --all-targets
-cargo test --workspace
 cargo run -p composition-engine --example scanlines
 ```
 
-Native OFX compilation requires a C compiler. `craft-nurbs` is fetched from its Git repository. The first Cargo invocation creates the workspace lockfile; commit the resolved lockfile after verification. External OFX plugin installation is optional for synthetic fixtures and required for actual plugin tests. No binary plugins are included.
+Native OFX compilation requires a C compiler. `craft-nurbs` is fetched from its Git repository. The first Cargo invocation creates the workspace lockfile; the publishing pipeline stages it after verification (it must not be ignored). External OFX plugin installation is optional for synthetic fixtures and required for actual plugin tests. No binary plugins are included.
 
 ## Consumer integration
 
@@ -33,3 +39,15 @@ See [migration and updates](docs/consumer-integration.md). Keep crate and public
 CORE-R08 extends the [native PolyCurve contract](docs/polycurve-nurbs.md) with named incoming geometry, knot-preserving refinement, colored profiles, spline packets and Pan geometry. The delta includes CORE-R07 changes. Validate the core before advancing app dependencies.
 
 CORE-R09 adds independent stroke caps for PolyCurve. See the sampling follow-up in [the PolyCurve contract](docs/polycurve-nurbs.md).
+
+CORE-R10 adds CN.003 length-bounded colored stroke sampling and a bounded prepared geometry cache. The dependency follows the published `craft-nurbs` main branch; run the complete check/build before publishing and commit the resolved lockfile.
+
+CORE-R11 automates the verified Windows check/test/build/commit/push pipeline; rendering APIs and algorithms are unchanged.
+
+CORE-R12 stores build logs in the local `scripts/logs` directory and excludes local scripts from automatic publication. Rendering APIs and algorithms are unchanged.
+
+CORE-R13 supplies the complete local build launcher, PowerShell pipeline and check wrapper together. The launcher and log announce the pipeline version to distinguish it from the legacy release-only script. Rendering APIs and algorithms are unchanged.
+
+CORE-R14 corrects the adaptive sampling density test to inspect the nested `PreparedCurve.stroke` and permits explicitly staged removals of formerly tracked local scripts while still rejecting additions and modifications. No rendering algorithm changes.
+
+CORE-R15 corrects the diagonal square cap regression fixture: the larger canvas leaves room for the conservative colored stroke crop, which must be non-full in this test. A full-canvas crop is represented by None. The pixel and ROI checks remain enabled for polygon, plain NURBS and colored NURBS. No rendering or pipeline changes.
