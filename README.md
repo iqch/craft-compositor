@@ -1,5 +1,9 @@
 # Craft Compositor
 
+## CORE-R23 — Craft NURBS CN.006 adoption candidate
+
+Follow the latest published `craft-nurbs` GitHub `main` without a package version or manifest SHA pin. Run `scripts/build/adopt-cn006.ps1` to refresh the lockfile to the current GitHub HEAD, then validate the workspace without commit/push. Re-run the script to refresh again. Keep the existing lockfile until the script updates it; applying this delta alone does not migrate it. Public graph/packet formats, NURBS and SDF node code, linear-premultiplied float semantics and ROI contracts are unchanged. See [CN.006 migration](docs/craft-nurbs-cn006-migration.md). This is an unverified migration candidate, not a release.
+
 ## CORE-R22 — frame-based context time
 
 `Context.time` is the floating-point frame coordinate, not seconds. At integer frame 9 it is 9.0, independently of FPS. Explicit host subframes are preserved. Existing AnimCurve x values are not automatically converted.

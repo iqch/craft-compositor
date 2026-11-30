@@ -11,7 +11,7 @@ pub mod io_pipeline;
 
 pub use composition_core::{ContextFields, ContextNode};
 
-pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R22";
+pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R23";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectSettings {
