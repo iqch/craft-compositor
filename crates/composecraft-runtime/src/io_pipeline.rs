@@ -19,44 +19,44 @@ pub fn connected_writer(graph: &Graph, output: NodeId) -> Option<NodeId> {
     }
 }
 
-fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(NodeId) -> Result<[u32; 2], String>, project: [u32; 2], frame: i32, seen: &mut HashSet<NodeId>) -> Result<[u32; 2], String> {
+fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(NodeId) -> Result<[u32; 2], String>, project: [u32; 2], frame: i32, context: &composition_core::ContextNode, seen: &mut HashSet<NodeId>) -> Result<[u32; 2], String> {
     if !seen.insert(node_id) {
         return Err(format!("cycle while resolving output size at node {node_id}"));
     }
     let result = (|| {
         let node = graph.node(node_id).ok_or_else(|| format!("missing node {node_id}"))?;
         if node.disabled {
-            return node.inputs.first().copied().flatten().ok_or_else(|| format!("disabled node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, seen));
+            return node.inputs.first().copied().flatten().ok_or_else(|| format!("disabled node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen));
         }
-        let operation = node.operation_at(frame);
+        let operation = graph.resolved_operation(node_id, frame, context)?;
         match &operation {
-            NodeOp::Viewer | NodeOp::Output | NodeOp::ContainerOutput { .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, seen)),
+            NodeOp::Viewer | NodeOp::Output | NodeOp::ContainerOutput { .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::Write { format, force_resolution, .. } => {
                 let forced_size = if *force_resolution { format.as_ref().and_then(|value| value.dimensions) } else { None };
                 if let Some(dimensions) = forced_size {
                     Ok(dimensions)
                 } else {
-                    node.inputs.first().copied().flatten().ok_or_else(|| format!("Writer {node_id} has no raster input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, seen))
+                    node.inputs.first().copied().flatten().ok_or_else(|| format!("Writer {node_id} has no raster input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen))
                 }
             }
-            NodeOp::Invert | NodeOp::Exposure { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, seen)),
-            NodeOp::Merge { format_source, swap, .. } => node.inputs.get(format_source.input_index() ^ (*swap as usize)).copied().flatten().ok_or_else(|| format!("Merge {node_id} has no selected format source input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, seen)),
-            NodeOp::Over => node.inputs.get(1).copied().flatten().ok_or_else(|| format!("Over {node_id} has no background input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, seen)),
+            NodeOp::Invert | NodeOp::Exposure { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
+            NodeOp::Merge { format_source, swap, .. } => node.inputs.get(format_source.input_index() ^ (*swap as usize)).copied().flatten().ok_or_else(|| format!("Merge {node_id} has no selected format source input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
+            NodeOp::Over => node.inputs.get(1).copied().flatten().ok_or_else(|| format!("Over {node_id} has no background input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::Background { width, height, .. } | NodeOp::Checkerboard { width, height, .. } => {
                 if let Some(upstream) = node.inputs.first().copied().flatten() {
-                    node_output_size(graph, upstream, describe_reader, project, frame, seen)
+                    node_output_size(graph, upstream, describe_reader, project, frame, context, seen)
                 } else {
                     Ok([*width, *height])
                 }
             }
             NodeOp::Shape { options, .. } | NodeOp::Ramp { options, .. } | NodeOp::PolyCurve { options, .. } | NodeOp::CurveRegion { options, .. } => {
-                if node.input_outputs.first().copied().unwrap_or(0) == 0 { if let Some(upstream) = node.inputs.first().copied().flatten() { return node_output_size(graph, upstream, describe_reader, project, frame, seen); } }
+                if node.input_outputs.first().copied().unwrap_or(0) == 0 { if let Some(upstream) = node.inputs.first().copied().flatten() { return node_output_size(graph, upstream, describe_reader, project, frame, context, seen); } }
                 Ok([options.width, options.height])
             }
             NodeOp::SdfMeta { options, .. } => Ok([options.width, options.height]),
             NodeOp::Fit { width, height, .. } => {
                 if let Some(size_source) = node.inputs.get(1).copied().flatten() {
-                    node_output_size(graph, size_source, describe_reader, project, frame, seen).or(Ok([*width, *height]))
+                    node_output_size(graph, size_source, describe_reader, project, frame, context, seen).or(Ok([*width, *height]))
                 } else {
                     Ok([*width, *height])
                 }
@@ -69,7 +69,7 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
                 for (slot, input) in node.inputs.iter().enumerate() {
                     let size = if let Some(upstream) = input {
                         if node.input_outputs.get(slot).copied().unwrap_or(0) != 0 { return Err(format!("OFX {node_id} cannot resolve auxiliary input {slot}")); }
-                        Some(node_output_size(graph, *upstream, describe_reader, project, frame, seen)?)
+                        Some(node_output_size(graph, *upstream, describe_reader, project, frame, context, seen)?)
                     } else { None };
                     sizes.push(size);
                 }
@@ -85,16 +85,25 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
 }
 
 fn output_size(graph: &Graph, output: NodeId, source: &dyn ExternalSource, settings: &ProjectSettings, frame: i32) -> Result<[u32; 2], String> {
-    node_output_size(graph, output, &|id| source.describe_raster(id)?.and_then(|format| format.dimensions).ok_or_else(|| format!("Reader {id} did not declare raster dimensions")), [settings.width, settings.height], frame, &mut HashSet::new())
+    node_output_size(graph, output, &|id| source.describe_raster(id)?.and_then(|format| format.dimensions).ok_or_else(|| format!("Reader {id} did not declare raster dimensions")), [settings.width, settings.height], frame, &context_for(graph, settings, frame)?, &mut HashSet::new())
+}
+
+fn context_for(graph: &Graph, settings: &ProjectSettings, frame: i32) -> Result<composition_core::ContextNode, String> {
+    if let Some(context) = graph.context_override() { return Ok(context.clone()); }
+    composition_core::ContextNode::new(frame, (f64::from(frame) - f64::from(settings.first_frame)) / f64::from(settings.frame_rate), graph.context_fields().clone())
+}
+
+fn file_source(graph: &Graph, settings: &ProjectSettings, frame: i32) -> Result<FileSource, String> {
+    Ok(FileSource::new(Arc::new(graph.resolved_reader_snapshot(frame, &context_for(graph, settings, frame)?)?)))
 }
 
 pub fn raster_dimensions(graph: &Graph, settings: &ProjectSettings, node: NodeId, frame: i32) -> Result<[u32; 2], String> {
-    let source = FileSource::new(Arc::new(graph.clone()));
+    let source = file_source(graph, settings, frame)?;
     output_size(graph, node, &source, settings, frame)
 }
 
 pub fn prepare(graph: &Graph, settings: &ProjectSettings, output: NodeId, frame: i32) -> Result<(Arc<PreparedGraph>, Arc<dyn ExternalSource>), String> {
-    let source: Arc<dyn ExternalSource> = Arc::new(FileSource::new(Arc::new(graph.clone())));
+    let source: Arc<dyn ExternalSource> = Arc::new(file_source(graph, settings, frame)?);
     let [width, height] = output_size(graph, output, source.as_ref(), settings, frame)?;
     let mut render = RenderSettings::for_output(output, width, height);
     render.frame = frame;
@@ -102,7 +111,7 @@ pub fn prepare(graph: &Graph, settings: &ProjectSettings, output: NodeId, frame:
     render.last_frame = settings.last_frame.max(frame);
     render.frame_rate = settings.frame_rate;
     if let Some(writer) = connected_writer(graph, output) {
-        if let Some(NodeOp::Write { roi_rows, .. }) = graph.node(writer).map(|node| &node.op) { render.stripe_rows = *roi_rows; }
+        if let NodeOp::Write { roi_rows, .. } = graph.resolved_operation(writer, frame, &context_for(graph, settings, frame)?)? { render.stripe_rows = roi_rows.clamp(1, 256); }
     }
     let prepared = Arc::new(PreparedGraph::new(graph.clone(), render)?);
     Ok((prepared, source))
@@ -115,7 +124,7 @@ pub fn executor(graph: &Graph, settings: &ProjectSettings, output: NodeId, frame
 }
 
 pub fn data_executor(graph: &Graph, settings: &ProjectSettings, output: NodeId, frame: i32, context: ExecutionContext) -> Result<Arc<PacketExecutor>, String> {
-    let source: Arc<dyn ExternalSource> = Arc::new(FileSource::new(Arc::new(graph.clone())));
+    let source: Arc<dyn ExternalSource> = Arc::new(file_source(graph, settings, frame)?);
     let mut render = RenderSettings::for_output(output, settings.width, settings.height);
     render.frame = frame;
     render.first_frame = settings.first_frame.min(frame);
@@ -431,7 +440,7 @@ mod tests {
         graph.connect(background, checker, 0).unwrap();
         graph.connect(checker, viewer, 0).unwrap();
         assert!(prepare(&graph, &ProjectSettings::default(), viewer, 1).is_ok());
-        let source: Arc<dyn ExternalSource> = Arc::new(FileSource::new(Arc::new(graph.clone())));
+        let source: Arc<dyn ExternalSource> = Arc::new(file_source(&graph, &ProjectSettings::default(), 1).unwrap());
         assert_eq!(output_size(&graph, viewer, source.as_ref(), &ProjectSettings::default(), 1).unwrap(), [1280, 720]);
 
         let mut graph2 = Graph::new();

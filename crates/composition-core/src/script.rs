@@ -1,4 +1,4 @@
-use crate::{ContextFields, ContextNode, Graph, NodeId, NodeOp};
+use crate::{ContextNode, Graph, NodeId, NodeOp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -81,7 +81,7 @@ impl PreparedGraph {
         let rate = f64::from(self.render.frame_rate);
         if !rate.is_finite() || rate <= 0.0 { return Err("Context requires a finite positive frame rate".into()); }
         let time = (f64::from(render_frame) - f64::from(self.render.first_frame)) / rate;
-        ContextNode::new(render_frame, time, ContextFields::new())
+        ContextNode::new(render_frame, time, self.graph.context_fields().clone())
     }
 
     pub fn with_context_node(mut self, context: ContextNode) -> Self {
@@ -147,6 +147,7 @@ fn setting_i32(settings: &Value, key: &str) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ContextFields;
     use serde_json::json;
 
     #[test]

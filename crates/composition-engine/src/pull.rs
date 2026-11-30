@@ -403,9 +403,10 @@ impl PacketExecutor {
         render.frame = request.frame;
         render.first_frame = request.frame;
         render.last_frame = request.frame;
+        let context = self.context_node_at(request.frame)?;
         let nested_graph = Arc::new(inner);
-        let external = self.source.for_graph(Arc::clone(&nested_graph));
-        let prepared = Arc::new(PreparedGraph::new((*nested_graph).clone(), render)?.with_context_node(self.context_node_at(request.frame)?));
+        let external = self.source.for_graph(Arc::new(nested_graph.resolved_reader_snapshot(request.frame, &context)?));
+        let prepared = Arc::new(PreparedGraph::new((*nested_graph).clone(), render)?.with_context_node(context));
         let source = Arc::new(ContainerSource { canvas: request.canvas, images, external });
         let executor = PacketExecutor::with_context_registry(prepared, source, self.context, Arc::new(self.registry.fresh_scope()))?;
         executor.request_frame(endpoint, 0, request.frame, request.region)
@@ -415,7 +416,7 @@ impl PacketExecutor {
         let base = self.prepared.graph.node(node).ok_or_else(|| format!("missing node {node}"))?;
         if base.disabled || !matches!(&base.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) { return Ok(None); }
         let mut n = base.clone();
-        n.op = base.operation_at(self.prepared.render.frame);
+        n.op = self.prepared.graph.resolved_operation(base.id, self.prepared.render.frame, &self.context_node_at(self.prepared.render.frame)?)?;
         let kernel = self.registry.get(&n.op).ok_or("missing geometry kernel")?;
         let mut description = kernel.output_descriptions(&n).into_iter().nth(1).ok_or("missing geometry output")?;
         if matches!(&n.op, NodeOp::PolyCurve { curve_source: composition_core::CurveSource::Input, .. }) {
@@ -432,8 +433,9 @@ impl PacketExecutor {
 
     pub fn output_descriptions(&self, node: NodeId) -> Result<Vec<OutputDescription>, String> {
         let base = self.prepared.graph.node(node).ok_or_else(|| format!("missing node {node}"))?;
+        if matches!(base.op, NodeOp::AnimCurve { .. }) { return Ok(Vec::new()); }
         let mut evaluated = base.clone();
-        evaluated.op = base.operation_at(self.prepared.render.frame);
+        evaluated.op = self.prepared.graph.resolved_operation(base.id, self.prepared.render.frame, &self.context_node_at(self.prepared.render.frame)?)?;
         let instance = &evaluated;
         let kernel = self.registry.get(&instance.op).ok_or_else(|| format!("node {} has no registered kernel", instance.id))?;
         let mut descriptions = kernel.output_descriptions(instance);
@@ -666,7 +668,8 @@ impl PacketExecutor {
 
     fn writer_source_region(&self, node: NodeId, request: RenderRequest, generation: u64) -> Result<Packet, String> {
         let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Writer node {node}"))?;
-        let NodeOp::Write { border, interpolation, .. } = &instance.op else {
+        let evaluated = self.prepared.graph.resolved_operation(node, request.frame, &self.context_node_at(request.frame)?)?;
+        let NodeOp::Write { border, interpolation, .. } = &evaluated else {
             return Err(format!("node {node} is not a Writer"));
         };
         let mut adapter = instance.clone();
@@ -693,9 +696,9 @@ impl PacketExecutor {
     }
 
     fn writer_eligible(&self, node: NodeId, frame: i32) -> Result<bool, String> {
-        let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Write node {node}"))?;
-        let NodeOp::Write { first_frame, last_frame, frame_increment, .. } = &instance.op else { return Err(format!("node {node} is not a Write node")); };
-        Ok(frame >= *first_frame && frame <= *last_frame && (i64::from(frame) - i64::from(*first_frame)) % i64::from(*frame_increment) == 0)
+        let evaluated = self.prepared.graph.resolved_operation(node, frame, &self.context_node_at(frame)?)?;
+        let NodeOp::Write { first_frame, last_frame, frame_increment, .. } = &evaluated else { return Err(format!("node {node} is not a Write node")); };
+        Ok(*frame_increment > 0 && frame >= *first_frame && frame <= *last_frame && (i64::from(frame) - i64::from(*first_frame)) % i64::from(*frame_increment) == 0)
     }
 
     fn commit_writer(&self, node: NodeId, request: RenderRequest, generation: u64, packet: &Packet, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
@@ -747,9 +750,9 @@ impl PacketExecutor {
         let _job = self.writer_job.try_lock().map_err(|_| "another Writer job is active")?;
         if !self.writer_eligible(node, frame)? || cancelled.load(Ordering::Acquire) { return Ok(0); }
         let render = &self.prepared.render;
-        let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Write node {node}"))?;
-        let NodeOp::Write { roi_rows, delay, .. } = &instance.op else { return Err(format!("node {node} is not a Write node")); };
-        let (rows, delay) = (*roi_rows, *delay);
+        let evaluated = self.prepared.graph.resolved_operation(node, frame, &self.context_node_at(frame)?)?;
+        let NodeOp::Write { roi_rows, delay, .. } = &evaluated else { return Err(format!("node {node} is not a Write node")); };
+        let (rows, delay) = ((*roi_rows).clamp(1, 256), (*delay).min(60_000));
         let canvas = (render.width, render.height);
         let region = Region { x: 0, y: 0, width: canvas.0, height: canvas.1 };
         self.validate_request(RenderRequest { region, frame, canvas })?;
@@ -843,7 +846,7 @@ impl PacketExecutor {
         }
         let source_instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing node {node}"))?;
         let mut animated_instance = source_instance.clone();
-        animated_instance.op = source_instance.operation_at(request.frame);
+        animated_instance.op = self.prepared.graph.resolved_operation(source_instance.id, request.frame, &self.context_node_at(request.frame)?)?;
         let instance = &animated_instance;
         if output >= instance.outputs.len() {
             return Err(format!("node {node} has no output {output}"));

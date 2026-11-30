@@ -17,6 +17,7 @@ impl ContextNode {
         if !time.is_finite() {
             return Err("Context.time must be finite".into());
         }
+        if serde_json::to_vec(&fields).map_err(|e| e.to_string())?.len() > 1024 * 1024 { return Err("Context exceeds 1 MiB".into()); }
         for name in fields.keys() {
             if matches!(name.as_str(), "frame" | "time") {
                 return Err(format!("Context.{name} is reserved by the host"));

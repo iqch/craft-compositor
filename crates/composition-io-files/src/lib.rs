@@ -322,13 +322,13 @@ impl OutputFrame {
 /// JPEG's encoder cannot be fed a random-access ROI, so both formats currently
 /// write the final file at completion rather than a partially valid file.
 pub struct FileSink {
-    graph: Arc<Graph>,
+    prepared: PreparedGraph,
     frames: Mutex<HashMap<FrameKey, OutputFrame>>,
 }
 
 impl FileSink {
     pub fn new(prepared: &PreparedGraph) -> Self {
-        Self { graph: Arc::new(prepared.graph.clone()), frames: Mutex::new(HashMap::new()) }
+        Self { prepared: prepared.clone(), frames: Mutex::new(HashMap::new()) }
     }
 }
 
@@ -343,8 +343,8 @@ impl ExternalSink for FileSink {
     }
 
     fn write(&self, node: NodeId, request: RenderRequest, packet: &Packet) -> Result<(), String> {
-        let writer = self.graph.node(node).ok_or_else(|| format!("missing Writer {node}"))?;
-        let NodeOp::Write { filename, format, force_resolution, .. } = &writer.op else { return Err(format!("node {node} is not a file Writer")); };
+        let writer = self.prepared.graph.resolved_operation(node, request.frame, &self.prepared.context_node_at(request.frame)?)?;
+        let NodeOp::Write { filename, format, force_resolution, .. } = &writer else { return Err(format!("node {node} is not a file Writer")); };
         let filename = source_path(filename, request.frame)?;
         let image_format = path_format(&filename)?;
         let [width, height] = if *force_resolution {

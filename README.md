@@ -1,5 +1,9 @@
 # Craft Compositor
 
+## CORE-R21 — parameter bindings and AnimCurve
+
+See [parameter bindings](docs/parameter-bindings.md). This release adds a serialized context dictionary, parameter providers, and parameter-only animation curves.
+
 ## CORE-R20 — serialize native OFX test fixtures
 
 Native fixture tests share C globals for host and suite pointers. Route every fixture call through the existing process-wide OFX runtime mutex for the entire native fixture lifetime. Keep parallel Rust test execution, all fixture assertions, the CORE-R19 Context contract and production rendering unchanged.

@@ -11,7 +11,7 @@ pub mod io_pipeline;
 
 pub use composition_core::{ContextFields, ContextNode};
 
-pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R20";
+pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R21";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectSettings {
@@ -189,13 +189,14 @@ fn layer_executor(graph: &Graph, node: NodeId, width: u32, height: u32, frame: i
     settings.last_frame = frame;
     let context = match graph.context_override() {
         Some(context) => context.clone(),
-        None => ContextNode::new(frame, (f64::from(frame) - 1.0) / f64::from(settings.frame_rate), ContextFields::new())?,
+        None => ContextNode::new(frame, (f64::from(frame) - 1.0) / f64::from(settings.frame_rate), graph.context_fields().clone())?,
     };
+    let reader_graph = graph.resolved_reader_snapshot(frame, &context)?;
     let prepared = PreparedGraph::new(graph.clone(), settings)?.with_context_node(context);
     let source = LayerSource {
         reader: Some(reader),
         frame: Arc::new(Frame { width, height, pixels: premultiplied_rgba.iter().map(|rgba| Pixel { rgba: *rgba }).collect() }),
-        files: FileSource::new(Arc::new(graph.clone())),
+        files: FileSource::new(Arc::new(reader_graph)),
     };
     PacketExecutor::new(Arc::new(prepared), Arc::new(source))
 }
@@ -274,6 +275,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn exposure_resolves_context_binding_in_embedded_render() {
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::ImageInput, INPUT_NAME).unwrap();
+        let exp = graph.add(NodeOp::Exposure { stops: 0.0 }, "Exposure").unwrap();
+        let output = graph.add(NodeOp::Output, OUTPUT_NAME).unwrap();
+        graph.connect(source, exp, 0).unwrap(); graph.connect(exp, output, 0).unwrap();
+        graph.set_binding(exp, "stops", "$strength").unwrap();
+        let script = serde_json::to_value(PreparedGraph::new(graph,RenderSettings::for_output(output,1,1)).unwrap()).unwrap();
+        let context = ContextNode::from_json(1,0.0,&serde_json::json!({"strength":1.0})).unwrap();
+        let result = render_with_metadata_and_context(&script,1,1,1,&context,&[[0.1,0.2,0.3,1.0]]).unwrap();
+        assert!((result.pixels[0][0]-0.2).abs()<1.0e-5);
+    }
+
 
     #[test]
     fn template_has_locked_single_source_and_sink() {

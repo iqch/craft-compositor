@@ -17,6 +17,8 @@ pub fn default_curve_deviation_px() -> f64 { 0.25 }
 pub fn default_checkerboard_cell_size() -> f32 { 64.0 }
 pub fn default_fit_background() -> [f32; 4] { [0.0, 0.0, 0.0, 0.0] }
 
+mod binding;
+pub use binding::{AnimSpline, CurveExtrapolation, bindable, context_value, coerce_parameter};
 mod raster;
 mod onscreen;
 mod color_ops;
@@ -119,6 +121,7 @@ pub enum NodeOp {
     ImageInput,
     Read { filename: String, first_frame: i32, last_frame: i32, before: BoundaryMode, after: BoundaryMode },
     Exposure { stops: f32 },
+    AnimCurve { time: f64, splines: Vec<AnimSpline> },
     Invert,
     Grade {
         black_point: [f32; 3], white_point: [f32; 3], lift: [f32; 3], gain: [f32; 3],
@@ -244,7 +247,7 @@ impl NodeOp {
 
     pub fn input_count(&self) -> usize {
         match self {
-            Self::Solid { .. } | Self::ImageInput | Self::Read { .. } | Self::ContainerInput { .. } => 0,
+            Self::Solid { .. } | Self::ImageInput | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
             Self::Background { .. } | Self::Checkerboard { .. } => 1,
             Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } => 2,
             Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } | Self::SdfMeta { inputs, .. } => *inputs,
@@ -255,6 +258,10 @@ impl NodeOp {
     fn validate(&self) -> Result<(), Error> {
         if let Some(options) = self.generator_options() { options.validate().map_err(Error::Invalid)?; }
         match self {
+            Self::AnimCurve { time, splines } => {
+                let mut names = HashSet::new();
+                if !time.is_finite() || splines.len() > 256 || splines.iter().any(|s| !s.valid() || !names.insert(&s.name)) { return Err(Error::Invalid("invalid AnimCurve splines".into())); }
+            }
             Self::Shape { rgba, corner_one, corner_two, .. } => { drawing::validate_color(*rgba).map_err(Error::Invalid)?; drawing::validate_point(*corner_one).map_err(Error::Invalid)?; drawing::validate_point(*corner_two).map_err(Error::Invalid)?; }
             Self::Ramp { gradient, .. } => gradient.validate().map_err(Error::Invalid)?,
             Self::PolyCurve { curve, fill, stroke, stroke_width, max_segment_length_px, max_deviation_px, .. } => { craft_nurbs::SamplingOptions { max_segment_length_px: *max_segment_length_px, max_deviation_px: *max_deviation_px }.validate().map_err(|error| Error::Invalid(error.to_string()))?; curve.validate().map_err(Error::Invalid)?; drawing::validate_color(*fill).map_err(Error::Invalid)?; drawing::validate_color(*stroke).map_err(Error::Invalid)?; if !stroke_width.is_finite() || !(0.0..=32768.0).contains(stroke_width) { return Err(Error::Invalid("invalid PolyCurve stroke width".into())); } }
@@ -389,6 +396,8 @@ pub struct Node {
     pub op: NodeOp,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub animation: std::collections::BTreeMap<String, std::collections::BTreeMap<i32, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bindings: std::collections::BTreeMap<String, String>,
     pub inputs: Vec<Option<NodeId>>,
     #[serde(default)]
     pub input_outputs: Vec<usize>,
@@ -501,10 +510,12 @@ pub struct Graph {
     nodes: Vec<Node>,
     #[serde(skip)]
     context_override: Option<ContextNode>,
+    #[serde(default, skip_serializing_if = "ContextFields::is_empty")]
+    context_fields: ContextFields,
 }
 
 #[derive(Deserialize)]
-struct GraphWire { version: u32, next_id: NodeId, nodes: Vec<Node> }
+struct GraphWire { version: u32, next_id: NodeId, nodes: Vec<Node>, #[serde(default)] context_fields: ContextFields }
 
 impl From<GraphWire> for Graph {
     fn from(mut wire: GraphWire) -> Self {
@@ -517,7 +528,7 @@ impl From<GraphWire> for Graph {
                 }
             }
         }
-        Self { version: wire.version, next_id: wire.next_id, nodes: wire.nodes, context_override: None }
+        Self { version: wire.version, next_id: wire.next_id, nodes: wire.nodes, context_override: None, context_fields: wire.context_fields }
     }
 }
 
@@ -529,7 +540,23 @@ impl Default for Graph {
 
 impl Graph {
     pub fn new() -> Self {
-        Self { version: 1, next_id: 1, nodes: Vec::new(), context_override: None }
+        Self { version: 1, next_id: 1, nodes: Vec::new(), context_override: None, context_fields: ContextFields::new() }
+    }
+
+    pub fn context_fields(&self) -> &ContextFields { &self.context_fields }
+
+    pub fn set_context_fields(&mut self, fields: ContextFields) -> Result<(), Error> {
+        ContextNode::new(0, 0.0, fields.clone()).map_err(Error::Invalid)?;
+        self.context_fields = fields;
+        Ok(())
+    }
+
+    pub fn set_binding(&mut self, id: NodeId, parameter: &str, binding: &str) -> Result<(), Error> {
+        let node = self.nodes.iter_mut().find(|node| node.id == id).ok_or(Error::MissingNode(id))?;
+        if binding.trim().is_empty() { node.bindings.remove(parameter); return Ok(()); }
+        if !parameter_fields(&node.op).get(parameter).is_some_and(bindable) { return Err(Error::Invalid(format!("parameter {parameter} cannot be bound"))); }
+        node.bindings.insert(parameter.to_owned(), binding.trim().to_owned());
+        Ok(())
     }
 
     pub fn context_override(&self) -> Option<&ContextNode> { self.context_override.as_ref() }
@@ -548,6 +575,8 @@ impl Graph {
 
     pub fn add(&mut self, op: NodeOp, name: impl Into<String>) -> Result<NodeId, Error> {
         op.validate()?;
+        let name = name.into();
+        if name.starts_with('$') { return Err(Error::Invalid("node names cannot start with $".into())); }
         if self.nodes.len() >= MAX_NODES {
             return Err(Error::Invalid(format!("graph limit: {MAX_NODES} nodes")));
         }
@@ -558,7 +587,7 @@ impl Graph {
             outputs[0].name = "raster".into();
         }
         // Viewer is a terminal consumer, not a source of output ports.
-        if matches!(&op, NodeOp::Viewer) {
+        if matches!(&op, NodeOp::Viewer | NodeOp::AnimCurve { .. }) {
             outputs.clear();
         }
         if let NodeOp::Placeholder { outputs: count, .. } = &op {
@@ -568,7 +597,8 @@ impl Graph {
             outputs = Self::container_output_ports(content, *count);
         }
         ensure_drawing_output(&op, &mut outputs);
-        self.nodes.push(Node { id, name: name.into(), description: String::new(), color: None, disabled: false, inputs: vec![None; op.input_count()], input_outputs: vec![0; op.input_count()], outputs, reference: None, animation: Default::default(), op });
+        let bindings = if matches!(&op, NodeOp::AnimCurve { .. }) { std::collections::BTreeMap::from([("time".into(), "$time".into())]) } else { Default::default() };
+        self.nodes.push(Node { id, name, description: String::new(), color: None, disabled: false, inputs: vec![None; op.input_count()], input_outputs: vec![0; op.input_count()], outputs, reference: None, animation: Default::default(), bindings, op });
         Ok(id)
     }
 
@@ -582,7 +612,7 @@ impl Graph {
                 node.animation.remove("weights");
             } else { return Err(Error::Invalid("new operation has a different input count".into())); }
         }
-        if matches!(&op, NodeOp::Viewer) {
+        if matches!(&op, NodeOp::Viewer | NodeOp::AnimCurve { .. }) {
             node.outputs.clear();
         } else if node.outputs.is_empty() {
             node.outputs = default_output_ports();
@@ -594,6 +624,7 @@ impl Graph {
             node.outputs[0].name = "raster".into();
         }
         ensure_drawing_output(&op, &mut node.outputs);
+        if matches!(&op, NodeOp::AnimCurve { .. }) && !matches!(&node.op, NodeOp::AnimCurve { .. }) { node.bindings.insert("time".into(), "$time".into()); }
         node.op = op;
         Ok(())
     }
@@ -605,12 +636,15 @@ impl Graph {
         if original.op.input_count() != node.op.input_count() { return Err(Error::Invalid("parameter update changed input count".into())); }
         original.op = node.op;
         original.animation = node.animation;
+        original.bindings = node.bindings;
         Ok(())
     }
 
     pub fn rename(&mut self, id: NodeId, name: impl Into<String>) -> Result<(), Error> {
         let node = self.nodes.iter_mut().find(|node| node.id == id).ok_or(Error::MissingNode(id))?;
-        node.name = name.into();
+        let name = name.into();
+        if name.starts_with('$') { return Err(Error::Invalid("node names cannot start with $".into())); }
+        node.name = name;
         Ok(())
     }
 
@@ -683,7 +717,7 @@ impl Graph {
         replacement.inputs.resize(new_count, None);
         replacement.input_outputs.resize(new_count, 0);
         if matches!(&replacement.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) && !matches!(&op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. } | NodeOp::Container { .. }) { replacement.outputs.truncate(1); }
-        if matches!(&op, NodeOp::Viewer) {
+        if matches!(&op, NodeOp::Viewer | NodeOp::AnimCurve { .. }) {
             replacement.outputs.clear();
         } else if replacement.outputs.is_empty() {
             replacement.outputs = default_output_ports();
@@ -695,6 +729,7 @@ impl Graph {
             replacement.outputs = Self::container_output_ports(content, *outputs);
         }
         ensure_drawing_output(&op, &mut replacement.outputs);
+        if matches!(&op, NodeOp::AnimCurve { .. }) && !matches!(&replacement.op, NodeOp::AnimCurve { .. }) { replacement.bindings.insert("time".into(), "$time".into()); }
         replacement.op = op;
         let index = self.nodes.iter().position(|node| node.id == id).ok_or(Error::MissingNode(id))?;
         let previous = std::mem::replace(&mut self.nodes[index], replacement);
@@ -712,9 +747,9 @@ impl Graph {
     }
 
     pub fn set_outputs(&mut self, id: NodeId, mut outputs: Vec<OutputPort>) -> Result<(), Error> {
-        let viewer = matches!(self.node(id).ok_or(Error::MissingNode(id))?.op, NodeOp::Viewer);
+        let viewer = matches!(self.node(id).ok_or(Error::MissingNode(id))?.op, NodeOp::Viewer | NodeOp::AnimCurve { .. });
         if viewer && !outputs.is_empty() {
-            return Err(Error::Invalid("Viewer has no output ports".into()));
+            return Err(Error::Invalid("Parameter-only node or Viewer has no output ports".into()));
         }
         if !viewer && (outputs.is_empty() || outputs.len() > 64) {
             return Err(Error::Invalid("node requires 1..64 packet outputs".into()));
@@ -947,12 +982,15 @@ impl Graph {
         if self.nodes.len() > MAX_NODES {
             return Err(Error::Invalid("too many nodes".into()));
         }
+        ContextNode::new(0, 0.0, self.context_fields.clone()).map_err(Error::Invalid)?;
         let mut ids = HashSet::new();
         for node in &self.nodes {
+            if node.name.starts_with('$') { return Err(Error::Invalid("node names cannot start with $".into())); }
             if node.id == 0 || !ids.insert(node.id) {
                 return Err(Error::Invalid("zero or duplicate node ID".into()));
             }
             node.op.validate()?;
+            if matches!(node.op, NodeOp::AnimCurve { .. }) && !node.outputs.is_empty() { return Err(Error::Invalid("AnimCurve has no raster ports".into())); }
             if let NodeOp::Container { inputs, outputs, content } = &node.op {
                 let nested = Self::from_container_content(content)?;
                 let input_ids = Self::boundary_indices(&nested, true);
@@ -966,11 +1004,11 @@ impl Graph {
             // Legacy serialized Viewer nodes may still include their old RGBA port;
             // it is ignored and never becomes connectable. New Viewers have zero ports.
             let legacy_viewer = matches!(node.op, NodeOp::Viewer) && node.outputs.len() == 1 && node.outputs[0].kind == OutputKind::RgbaImage;
-            let terminal_viewer = matches!(node.op, NodeOp::Viewer) && node.outputs.is_empty();
+            let terminal_viewer = matches!(node.op, NodeOp::Viewer | NodeOp::AnimCurve { .. }) && node.outputs.is_empty();
             if !(legacy_viewer || terminal_viewer) && (node.outputs.is_empty() || node.outputs.len() > 64) {
                 return Err(Error::Invalid(format!("invalid outputs on node {}", node.id)));
             }
-            if !matches!(node.op, NodeOp::Viewer) && node.outputs.is_empty() {
+            if !matches!(node.op, NodeOp::Viewer | NodeOp::AnimCurve { .. }) && node.outputs.is_empty() {
                 return Err(Error::Invalid(format!("node {} requires an output port", node.id)));
             }
             if !node.input_outputs.is_empty() && node.input_outputs.len() != node.inputs.len() {

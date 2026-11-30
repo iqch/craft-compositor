@@ -89,6 +89,7 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::ImageInput => "image_input",
         NodeOp::Read { .. } => "read",
         NodeOp::Exposure { .. } => "exposure",
+        NodeOp::AnimCurve { .. } => "anim_curve",
         NodeOp::Invert => "invert",
         NodeOp::Grade { .. } => "grade",
         NodeOp::ColorCorrect { .. } => "color_correct",
