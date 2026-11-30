@@ -1,5 +1,9 @@
 # Craft Compositor
 
+## CORE-R22 — frame-based context time
+
+`Context.time` is the floating-point frame coordinate, not seconds. At integer frame 9 it is 9.0, independently of FPS. Explicit host subframes are preserved. Existing AnimCurve x values are not automatically converted.
+
 ## CORE-R21 — parameter bindings and AnimCurve
 
 See [parameter bindings](docs/parameter-bindings.md). This release adds a serialized context dictionary, parameter providers, and parameter-only animation curves.

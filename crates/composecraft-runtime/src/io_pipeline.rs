@@ -88,9 +88,9 @@ fn output_size(graph: &Graph, output: NodeId, source: &dyn ExternalSource, setti
     node_output_size(graph, output, &|id| source.describe_raster(id)?.and_then(|format| format.dimensions).ok_or_else(|| format!("Reader {id} did not declare raster dimensions")), [settings.width, settings.height], frame, &context_for(graph, settings, frame)?, &mut HashSet::new())
 }
 
-fn context_for(graph: &Graph, settings: &ProjectSettings, frame: i32) -> Result<composition_core::ContextNode, String> {
+fn context_for(graph: &Graph, _settings: &ProjectSettings, frame: i32) -> Result<composition_core::ContextNode, String> {
     if let Some(context) = graph.context_override() { return Ok(context.clone()); }
-    composition_core::ContextNode::new(frame, (f64::from(frame) - f64::from(settings.first_frame)) / f64::from(settings.frame_rate), graph.context_fields().clone())
+    composition_core::ContextNode::new(frame, f64::from(frame), graph.context_fields().clone())
 }
 
 fn file_source(graph: &Graph, settings: &ProjectSettings, frame: i32) -> Result<FileSource, String> {

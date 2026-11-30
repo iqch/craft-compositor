@@ -11,7 +11,7 @@ pub mod io_pipeline;
 
 pub use composition_core::{ContextFields, ContextNode};
 
-pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R21";
+pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R22";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectSettings {
@@ -189,7 +189,7 @@ fn layer_executor(graph: &Graph, node: NodeId, width: u32, height: u32, frame: i
     settings.last_frame = frame;
     let context = match graph.context_override() {
         Some(context) => context.clone(),
-        None => ContextNode::new(frame, (f64::from(frame) - 1.0) / f64::from(settings.frame_rate), graph.context_fields().clone())?,
+        None => ContextNode::new(frame, f64::from(frame), graph.context_fields().clone())?,
     };
     let reader_graph = graph.resolved_reader_snapshot(frame, &context)?;
     let prepared = PreparedGraph::new(graph.clone(), settings)?.with_context_node(context);

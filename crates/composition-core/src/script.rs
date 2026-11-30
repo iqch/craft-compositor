@@ -80,7 +80,7 @@ impl PreparedGraph {
         }
         let rate = f64::from(self.render.frame_rate);
         if !rate.is_finite() || rate <= 0.0 { return Err("Context requires a finite positive frame rate".into()); }
-        let time = (f64::from(render_frame) - f64::from(self.render.first_frame)) / rate;
+        let time = f64::from(render_frame);
         ContextNode::new(render_frame, time, self.graph.context_fields().clone())
     }
 
@@ -159,11 +159,12 @@ mod tests {
         render.last_frame = 30;
         let script = PreparedGraph::new(graph, render).unwrap();
         let original = serde_json::to_value(&script).unwrap();
-        assert_eq!(script.context_node().unwrap().parameters(), ContextFields::from([("frame".into(), json!(13)), ("time".into(), json!(0.5))]));
+        assert_eq!(script.context_node().unwrap().parameters(), ContextFields::from([("frame".into(), json!(13)), ("time".into(), json!(13.0))]));
         let host = ContextNode::from_json(7, 0.28125, &json!({"strength": 0.7})).unwrap();
         let execution = script.clone().with_context_node(host.clone());
         assert_eq!(execution.context_node().unwrap(), host);
         assert_eq!(execution.context_node_at(14).unwrap().frame(), 14);
+        assert_eq!(execution.context_node_at(14).unwrap().time(), 14.0);
         assert_eq!(execution.context_node_at(14).unwrap().get("strength"), None);
         assert_eq!(script.context_node().unwrap().get("strength"), None);
         assert_eq!(serde_json::to_value(&execution).unwrap(), original);

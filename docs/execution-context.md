@@ -6,7 +6,7 @@ Every valid prepared script has one implicit logical `Context` node, including o
 
 `Context.frame` is an `i32`. `Context.time` is a finite `f64`. In addition, the host supplies an arbitrary JSON object of named fields, including strings, integer/floating numbers, booleans, arrays, objects and null. No fixed field count is imposed by this core type. The reserved names `frame` and `time` cannot be overridden by the additional object. Reject non-object values and empty/control-character field names. Do not use `target` as a reserved parameter.
 
-Time units: the proposed standalone convention is elapsed seconds, with zero at `render.first_frame`, computed as `(frame - first_frame) / frame_rate`. The explicit host time is accepted as supplied, including fractional/subframe values and negative times; the core does not reconstruct it from the integer frame. Both hosts must agree on the scene-frame origin and time convention before releasing host integration. The graph-only branch preview API has no project-rate argument; without an explicit Context it uses one-based frames at the existing default 24 fps. The separate existing integer `render_frame` still controls Reader, animation tracks and OFX in R19. It is not replaced by Context.frame.
+Time units: `time` is the floating-point frame coordinate, using the same origin as `frame`; at frame 9 it is 9.0. The explicit host value is accepted as supplied, including fractional/subframe values and negative times. The separate existing integer render frame still controls Reader, animation tracks and OFX. It is not replaced by Context.frame.
 
 ## Host API
 
