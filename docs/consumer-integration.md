@@ -1,6 +1,10 @@
+# CORE-R19 — Context handoff
+
+See [execution context](execution-context.md). The embedded host can construct a `ContextNode` from an integer scene frame, an explicit floating-point scene time, and a JSON object, then pass it to `render_with_metadata_and_context`. Keep the existing integer render frame argument unchanged for Reader, animation and OFX. Do not write per-render values back into the saved graph. The ComposeCraft editor and AniCraft FX UI require separate host patches after core validation.
+
 # Shared parallel rendering — approved follow-up (2026-11-27)
 
-See [parallel ROI rendering](parallel-rendering.md). CORE-R17 is the current source baseline; CORE-R18 is the first planned scheduler implementation, not an available release. Consumers must use the shared library scheduler and a bounded process-wide CPU budget; no per-layer or per-Viewer pools. Preserve existing synchronous APIs, graph/packet contracts and permissions, and use immutable frame/document snapshots. ComposeCraft owns progressive GUI consumption and settings; AniCraft owns stale-frame rejection and host lifecycle. Validate the core before binding both consumers to the same verified published commit. The historical migration steps below describe the original extraction; they are not instructions to re-extract the library.
+See [parallel ROI rendering](parallel-rendering.md). CORE-R18 is the implemented scheduler source baseline for the CORE-R19 Context foundation. Consumers must use the shared library scheduler and a bounded process-wide CPU budget; no per-layer or per-Viewer pools. Preserve existing synchronous APIs, graph/packet contracts and permissions, and use immutable frame/document snapshots. ComposeCraft owns progressive GUI consumption and settings; AniCraft owns stale-frame rejection and host lifecycle. Validate the core before binding both consumers to the same verified published commit. The historical migration steps below describe the original extraction; they are not instructions to re-extract the library.
 
 # Consumer migration and updates
 

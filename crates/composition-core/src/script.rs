@@ -1,4 +1,4 @@
-use crate::{Graph, NodeId, NodeOp};
+use crate::{ContextFields, ContextNode, Graph, NodeId, NodeOp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -70,6 +70,25 @@ impl PreparedGraph {
         Ok(script)
     }
 
+    pub fn context_node(&self) -> Result<ContextNode, String> {
+        self.context_node_at(self.render.frame)
+    }
+
+    pub fn context_node_at(&self, render_frame: i32) -> Result<ContextNode, String> {
+        if render_frame == self.render.frame {
+            if let Some(context) = self.graph.context_override() { return Ok(context.clone()); }
+        }
+        let rate = f64::from(self.render.frame_rate);
+        if !rate.is_finite() || rate <= 0.0 { return Err("Context requires a finite positive frame rate".into()); }
+        let time = (f64::from(render_frame) - f64::from(self.render.first_frame)) / rate;
+        ContextNode::new(render_frame, time, ContextFields::new())
+    }
+
+    pub fn with_context_node(mut self, context: ContextNode) -> Self {
+        self.graph.set_context_override(context);
+        self
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 { return Err(format!("unsupported composition script version {}", self.version)); }
         self.graph.validate().map_err(|error| error.to_string())?;
@@ -129,6 +148,27 @@ fn setting_i32(settings: &Value, key: &str) -> Result<i32, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn implicit_context_is_available_for_old_scripts_and_not_serialized() {
+        let mut graph = Graph::new();
+        let output = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        let mut render = RenderSettings::for_output(output, 32, 17);
+        render.frame = 13;
+        render.last_frame = 30;
+        let script = PreparedGraph::new(graph, render).unwrap();
+        let original = serde_json::to_value(&script).unwrap();
+        assert_eq!(script.context_node().unwrap().parameters(), ContextFields::from([("frame".into(), json!(13)), ("time".into(), json!(0.5))]));
+        let host = ContextNode::from_json(7, 0.28125, &json!({"strength": 0.7})).unwrap();
+        let execution = script.clone().with_context_node(host.clone());
+        assert_eq!(execution.context_node().unwrap(), host);
+        assert_eq!(execution.context_node_at(14).unwrap().frame(), 14);
+        assert_eq!(execution.context_node_at(14).unwrap().get("strength"), None);
+        assert_eq!(script.context_node().unwrap().get("strength"), None);
+        assert_eq!(serde_json::to_value(&execution).unwrap(), original);
+        let decoded = JsonGraphAdapter.prepare_value(original).unwrap();
+        assert_eq!(decoded.context_node().unwrap(), script.context_node().unwrap());
+    }
 
     #[test]
     fn render_configuration_is_required() {

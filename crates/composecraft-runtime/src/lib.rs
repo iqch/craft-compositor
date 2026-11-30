@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 pub mod io_pipeline;
 
-pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R18";
+pub use composition_core::{ContextFields, ContextNode};
+
+pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R20";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectSettings {
@@ -127,6 +129,17 @@ pub fn render(script: &Value, width: u32, height: u32, frame: i32, premultiplied
 
 pub fn render_with_metadata(script: &Value, width: u32, height: u32, frame: i32, premultiplied_rgba: &[[f32; 4]]) -> Result<RenderOutput, String> {
     let (prepared, boundary) = validate_script(script)?;
+    let context = prepared.context_node_at(frame)?;
+    render_prepared_layer(prepared, boundary, width, height, frame, context, premultiplied_rgba)
+}
+
+pub fn render_with_metadata_and_context(script: &Value, width: u32, height: u32, render_frame: i32, context: &ContextNode, premultiplied_rgba: &[[f32; 4]]) -> Result<RenderOutput, String> {
+    let (prepared, boundary) = validate_script(script)?;
+    render_prepared_layer(prepared, boundary, width, height, render_frame, context.clone(), premultiplied_rgba)
+}
+
+fn render_prepared_layer(mut prepared: PreparedGraph, boundary: Boundaries, width: u32, height: u32, frame: i32, context: ContextNode, premultiplied_rgba: &[[f32; 4]]) -> Result<RenderOutput, String> {
+    prepared.graph.set_context_override(context);
     let result = render_branch(&prepared.graph, boundary.writer, width, height, frame, premultiplied_rgba)?;
     let count = (width as usize).checked_mul(height as usize).ok_or("image allocation overflow")?;
     let mut pixels = vec![[0.0; 4]; count];
@@ -174,7 +187,11 @@ fn layer_executor(graph: &Graph, node: NodeId, width: u32, height: u32, frame: i
     settings.frame = frame;
     settings.first_frame = frame;
     settings.last_frame = frame;
-    let prepared = PreparedGraph::new(graph.clone(), settings)?;
+    let context = match graph.context_override() {
+        Some(context) => context.clone(),
+        None => ContextNode::new(frame, (f64::from(frame) - 1.0) / f64::from(settings.frame_rate), ContextFields::new())?,
+    };
+    let prepared = PreparedGraph::new(graph.clone(), settings)?.with_context_node(context);
     let source = LayerSource {
         reader: Some(reader),
         frame: Arc::new(Frame { width, height, pixels: premultiplied_rgba.iter().map(|rgba| Pixel { rgba: *rgba }).collect() }),
@@ -244,6 +261,18 @@ pub fn decode_float_raster(bytes: &[u8]) -> Result<(u32,u32,i32,Vec<[f32;4]>), S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn embedded_context_api_preserves_legacy_pass_through_and_script() {
+        let script = super::template(2, 2).unwrap();
+        let original = script.clone();
+        let pixels = vec![[0.2, 0.1, 0.3, 1.0]; 4];
+        let context = super::ContextNode::from_json(5, 0.2375, &serde_json::json!({"strength": 0.8})).unwrap();
+        let old = super::render_with_metadata(&script, 2, 2, 7, &pixels).unwrap();
+        let new = super::render_with_metadata_and_context(&script, 2, 2, 7, &context, &pixels).unwrap();
+        assert_eq!(old, new);
+        assert_eq!(script, original);
+    }
+
     use super::*;
 
     #[test]

@@ -499,6 +499,8 @@ pub struct Graph {
     pub version: u32,
     next_id: NodeId,
     nodes: Vec<Node>,
+    #[serde(skip)]
+    context_override: Option<ContextNode>,
 }
 
 #[derive(Deserialize)]
@@ -515,7 +517,7 @@ impl From<GraphWire> for Graph {
                 }
             }
         }
-        Self { version: wire.version, next_id: wire.next_id, nodes: wire.nodes }
+        Self { version: wire.version, next_id: wire.next_id, nodes: wire.nodes, context_override: None }
     }
 }
 
@@ -527,8 +529,14 @@ impl Default for Graph {
 
 impl Graph {
     pub fn new() -> Self {
-        Self { version: 1, next_id: 1, nodes: Vec::new() }
+        Self { version: 1, next_id: 1, nodes: Vec::new(), context_override: None }
     }
+
+    pub fn context_override(&self) -> Option<&ContextNode> { self.context_override.as_ref() }
+
+    pub fn set_context_override(&mut self, context: ContextNode) { self.context_override = Some(context); }
+
+    pub fn clear_context_override(&mut self) { self.context_override = None; }
 
     pub fn nodes(&self) -> &[Node] {
         &self.nodes
@@ -1426,6 +1434,8 @@ mod disabled_node_tests {
 
 }
 
+mod context;
+pub use context::{ContextFields, ContextNode};
 mod script;
 pub use script::{GraphInputAdapter, JsonGraphAdapter, PreparedGraph, RenderSettings};
 

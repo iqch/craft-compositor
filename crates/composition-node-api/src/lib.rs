@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use composition_core::{Graph, Node, NodeId, Pixel};
+use composition_core::{ContextNode, Graph, Node, NodeId, Pixel};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -295,6 +295,7 @@ pub trait UpstreamRequests {
     fn input_curve_data(&self, slot: usize, request: RenderRequest) -> Result<Arc<Packet>, String> { self.input(slot, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request }) }
     fn external(&self, node: NodeId, request: RenderRequest) -> Result<Option<Arc<Packet>>, String>;
     fn input_output_description(&self, slot: usize) -> Result<Option<OutputDescription>, String>;
+    fn context_node(&self, _request: RenderRequest) -> Result<ContextNode, String> { Err("Context is unavailable in this upstream adapter".into()) }
     fn generation(&self) -> u64 { 0 }
     fn project_canvas(&self) -> Option<[u32; 2]> { None }
 }

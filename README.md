@@ -1,8 +1,16 @@
 # Craft Compositor
 
-## Approved next architecture — parallel ROI rendering (CORE-R18 target)
+## CORE-R20 — serialize native OFX test fixtures
 
-See [parallel ROI rendering](docs/parallel-rendering.md) for the agreed shared scheduler, worker budgets, Writer progress/invalidation separation, Viewer and embedded FX integration, node capabilities, OFX/NURBS constraints and acceptance tests. This is a design decision, not an implemented revision: CORE-R17 still uses sequential active pull paths despite exposing `workers`. The runtime revision remains CORE-R17.
+Native fixture tests share C globals for host and suite pointers. Route every fixture call through the existing process-wide OFX runtime mutex for the entire native fixture lifetime. Keep parallel Rust test execution, all fixture assertions, the CORE-R19 Context contract and production rendering unchanged.
+
+## CORE-R19 — implicit execution Context (foundation)
+
+See [execution context](docs/execution-context.md). Every prepared script exposes one virtual `Context` with integer `frame`, floating-point `time`, and arbitrary host-provided JSON fields. Runtime snapshots are isolated from serialized scripts and from concurrent executions. Kernels can read the Context through `UpstreamRequests`; generic parameter references, editor UI and the AniCraft host field are not implemented by this core delta.
+
+## CORE-R18 — parallel ROI rendering
+
+See [parallel ROI rendering](docs/parallel-rendering.md) for the shared scheduler, worker budgets, Writer progress/invalidation separation, Viewer and embedded FX integration, node capabilities, OFX/NURBS constraints and acceptance tests. The CORE-R18 source includes the scheduler implementation.
 
 ## CORE-R17 - test dependency correction
 

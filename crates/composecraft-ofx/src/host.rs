@@ -325,6 +325,11 @@ pub fn render_effect(path: &Path, identifier: &str, parameters: &Map<String, Val
 
 #[cfg(test)]
 mod tests {
+    fn run_fixture(test: unsafe extern "C" fn() -> i32) -> i32 {
+        let _guard = crate::runtime_mutex().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe { test() }
+    }
+
     unsafe extern "C" {
         fn composecraft_ofx_native_self_test() -> i32;
         fn composecraft_ofx_native_image_contract_test() -> i32;
@@ -354,145 +359,145 @@ mod tests {
 
     #[test]
     fn native_render_error_exposes_recent_host_suite_calls() {
-        let result = unsafe { composecraft_ofx_native_render_suite_trace_test() };
+        let result = run_fixture(composecraft_ofx_native_render_suite_trace_test);
         assert_eq!(result, 0, "Native render suite trace fixture failure {result}");
     }
 
     #[test]
     fn native_image_property_trace_identifies_failed_image_queries() {
-        let result = unsafe { composecraft_ofx_native_image_property_trace_test() };
+        let result = run_fixture(composecraft_ofx_native_image_property_trace_test);
         assert_eq!(result, 0, "OFX image property trace fixture failed at stage {result}");
     }
 
     #[test]
     fn native_failed_source_image_property_is_reported_before_output() {
-        let result = unsafe { composecraft_ofx_native_image_failure_render_test() };
+        let result = run_fixture(composecraft_ofx_native_image_failure_render_test);
         assert_eq!(result, 0, "OFX failed Source image property regression at stage {result}");
     }
 
     #[test]
     fn native_missing_optional_image_matrix_does_not_abort_render() {
-        let result = unsafe { composecraft_ofx_native_optional_image_transform_test() };
+        let result = run_fixture(composecraft_ofx_native_optional_image_transform_test);
         assert_eq!(result, 0, "Missing optional OFX matrix regression failed at stage {result}");
     }
 
     #[test]
     fn native_sequence_actions_include_required_properties() {
-        let result = unsafe { composecraft_ofx_native_sequence_contract_test() };
+        let result = run_fixture(composecraft_ofx_native_sequence_contract_test);
         assert_eq!(result, 0, "OFX sequence contract fixture failed at stage {result}");
     }
 
     #[test]
     fn native_sequence_failures_report_the_correct_action() {
-        let result = unsafe { composecraft_ofx_native_sequence_failure_stage_test() };
+        let result = run_fixture(composecraft_ofx_native_sequence_failure_stage_test);
         assert_eq!(result, 0, "OFX sequence error action fixture failed at stage {result}");
     }
 
     #[test]
     fn context_fallback_discards_rejected_descriptors() {
-        let result = unsafe { composecraft_ofx_native_context_fallback_test() };
+        let result = run_fixture(composecraft_ofx_native_context_fallback_test);
         assert_eq!(result, 0, "Context fallback left stale clips or parameters: {result}");
     }
 
     #[test]
     fn choice_parameter_has_empty_hint_before_plugin_writes_it() {
-        let result = unsafe { composecraft_ofx_native_card3d_parameter_hint_test() };
+        let result = run_fixture(composecraft_ofx_native_card3d_parameter_hint_test);
         assert_eq!(result, 0, "OFX Card3D parameter hint fixture failed at stage {result}");
     }
 
     #[test]
     fn project_extent_exists_during_create_instance() {
-        let result = unsafe { composecraft_ofx_native_checker_project_extent_test() };
+        let result = run_fixture(composecraft_ofx_native_checker_project_extent_test);
         assert_eq!(result, 0, "OFX CheckerBoard project extent fixture failed at stage {result}");
     }
 
     #[test]
     fn unsupported_context_is_reported_without_fake_host_capability() {
-        let result = unsafe { composecraft_ofx_native_anaglyph_rejection_test() };
+        let result = run_fixture(composecraft_ofx_native_anaglyph_rejection_test);
         assert_eq!(result, 0, "OFX status 5 diagnostic fixture failed at stage {result}");
     }
 
     #[test]
     fn rejected_contexts_report_parameter_property_probes() {
-        let result = unsafe { composecraft_ofx_native_context_failure_details_test() };
+        let result = run_fixture(composecraft_ofx_native_context_failure_details_test);
         assert_eq!(result, 0, "Context failure diagnostics did not report the missing parameter property: {result}");
     }
 
     #[test]
     fn native_arena_descriptor_includes_suites_and_safe_defaults() {
-        let result = unsafe { composecraft_ofx_native_arena_descriptor_test() };
+        let result = run_fixture(composecraft_ofx_native_arena_descriptor_test);
         assert_eq!(result, 0);
     }
 
     #[test]
     fn native_choice_metadata_reaches_the_description_boundary() {
-        let result = unsafe { composecraft_ofx_native_choice_descriptor_metadata_test() };
+        let result = run_fixture(composecraft_ofx_native_choice_descriptor_metadata_test);
         assert_eq!(result, 0, "OFX Choice metadata fixture failed at stage {result}");
     }
 
     #[test]
     fn native_arena_support_descriptor_arrays_start_empty_and_append() {
-        let result = unsafe { composecraft_ofx_native_arena_array_contract_test() };
+        let result = run_fixture(composecraft_ofx_native_arena_array_contract_test);
         assert_eq!(result, 0, "Arena's OFX Support descriptor array contract failed: {result}");
     }
 
     #[test]
     fn native_arena_failed_describe_identifies_missing_property() {
-        let result = unsafe { composecraft_ofx_native_arena_failure_trace_test() };
+        let result = run_fixture(composecraft_ofx_native_arena_failure_trace_test);
         assert_eq!(result, 0);
     }
 
     #[test]
     fn ofx_host_exposes_required_properties_without_vegas_keyframe_suite() {
-        let result = unsafe { composecraft_ofx_native_host_properties_test() };
+        let result = run_fixture(composecraft_ofx_native_host_properties_test);
         assert_eq!(result, 0, "OpenFX Support host property validation fixture failed at stage {result}");
     }
 
     #[test]
     fn gmic_uses_legacy_rgba_full_frame_contract() {
-        let result = unsafe { composecraft_ofx_native_gmic_rgba_compatibility_test() };
+        let result = run_fixture(composecraft_ofx_native_gmic_rgba_compatibility_test);
         assert_eq!(result, 0, "G'MIC RGBA-only compatibility fixture failed at stage {result}");
     }
 
     #[test]
     fn ofx_host_accepts_host_supported_clip_preferences() {
-        let result = unsafe { composecraft_ofx_native_advertisement_fallback_test() };
+        let result = run_fixture(composecraft_ofx_native_advertisement_fallback_test);
         assert_eq!(result, 0, "OFX host-compatible RGB/Alpha clip preference fixture failed: {result}");
     }
 
     #[test]
     fn ofx_host_rejects_invalid_component_with_requested_name() {
-        let result = unsafe { composecraft_ofx_native_invalid_component_test() };
+        let result = run_fixture(composecraft_ofx_native_invalid_component_test);
         assert_eq!(result, 0, "OFX native invalid component validation failed at stage {result}");
     }
 
     #[test]
     fn ofx_host_accepts_none_for_disconnected_input() {
-        let result = unsafe { composecraft_ofx_native_optional_input_test() };
+        let result = run_fixture(composecraft_ofx_native_optional_input_test);
         assert_eq!(result, 0, "OFX native optional input negotiation failed at stage {result}");
     }
 
     #[test]
     fn ofx_host_renders_rgb_and_alpha_components() {
-        let result = unsafe { composecraft_ofx_native_components_test() };
+        let result = run_fixture(composecraft_ofx_native_components_test);
         assert_eq!(result, 0, "OFX native component negotiation failed at stage {result}");
     }
 
     #[test]
     fn ofx_host_renders_subregions_with_distinct_input_and_output_bounds() {
-        let result = unsafe { composecraft_ofx_native_tile_test() };
+        let result = run_fixture(composecraft_ofx_native_tile_test);
         assert_eq!(result, 0, "OFX native ROI fixture failed at stage {result}");
     }
 
     #[test]
     fn ofx_images_expose_required_unique_identity_and_render_scale() {
-        let result = unsafe { composecraft_ofx_native_image_contract_test() };
+        let result = run_fixture(composecraft_ofx_native_image_contract_test);
         assert_eq!(result, 0, "OpenFX Support ImageBase metadata contract failed at stage {result}");
     }
 
     #[test]
     fn ofx_host_executes_fixture_with_parameter_and_image_suites() {
-        let result = unsafe { composecraft_ofx_native_self_test() };
+        let result = run_fixture(composecraft_ofx_native_self_test);
         assert_eq!(result, 0, "OFX fixture host test failed at stage {result}");
     }
 }

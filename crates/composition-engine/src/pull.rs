@@ -1,4 +1,4 @@
-use composition_core::{FitAlign, FitMode, Graph, MergeFormatSource, Node, NodeId, NodeOp, Pixel, PreparedGraph, RenderSettings};
+use composition_core::{ContextNode, FitAlign, FitMode, Graph, MergeFormatSource, Node, NodeId, NodeOp, Pixel, PreparedGraph, RenderSettings};
 use composition_node_basic::BasicKernel;
 use composition_node_api::NodeKernel;
 use composition_node_api::{raster_output, Channel, ChannelContract, ChannelDescription, DirtyStamp, ExternalSink, ExternalSource, OutputDescription, Packet, Raster, RasterFormat, Region, RenderRequest, UpstreamRequests, ViewerSink, DIRTY_CHANNEL, RASTER_CHANNEL, RasterInfo};
@@ -277,6 +277,10 @@ impl PacketExecutor {
         self.context
     }
 
+    pub fn context_node_at(&self, render_frame: i32) -> Result<ContextNode, String> {
+        self.prepared.context_node_at(render_frame)
+    }
+
     pub fn with_cache_limits(mut self, bytes: usize, entries: usize) -> Self {
         self.cache = Arc::new(Mutex::new(PacketCache::new(bytes, entries)));
         self
@@ -401,7 +405,7 @@ impl PacketExecutor {
         render.last_frame = request.frame;
         let nested_graph = Arc::new(inner);
         let external = self.source.for_graph(Arc::clone(&nested_graph));
-        let prepared = Arc::new(PreparedGraph::new((*nested_graph).clone(), render)?);
+        let prepared = Arc::new(PreparedGraph::new((*nested_graph).clone(), render)?.with_context_node(self.context_node_at(request.frame)?));
         let source = Arc::new(ContainerSource { canvas: request.canvas, images, external });
         let executor = PacketExecutor::with_context_registry(prepared, source, self.context, Arc::new(self.registry.fresh_scope()))?;
         executor.request_frame(endpoint, 0, request.frame, request.region)
@@ -968,6 +972,10 @@ impl UpstreamRequests for InputResolver<'_> {
         self.executor.source.read(node, request).map(|value| value.map(Arc::new))
     }
 
+    fn context_node(&self, request: RenderRequest) -> Result<ContextNode, String> {
+        self.executor.context_node_at(request.frame)
+    }
+
     fn generation(&self) -> u64 { self.source_generation }
 
     fn project_canvas(&self) -> Option<[u32; 2]> { Some([self.executor.prepared.render.width, self.executor.prepared.render.height]) }
@@ -1320,6 +1328,46 @@ mod node_contract_tests {
         let input = Arc::new(RegionSourceAdapter { source: Arc::new(sources) });
         let executor = PacketExecutor::with_context(Arc::clone(&prepared), input, ExecutionContext::DiskExport).unwrap();
         (executor, reader, viewer, writer, prepared)
+    }
+
+    struct ContextProbeKernel;
+
+    impl NodeKernel for ContextProbeKernel {
+        fn output_descriptions(&self, node: &Node) -> Vec<OutputDescription> {
+            BasicKernel.output_descriptions(node)
+        }
+
+        fn evaluate(&self, _node: &Node, _output: usize, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
+            let context = upstream.context_node(request)?;
+            let amount = context.get("amount").and_then(|value| value.as_f64()).ok_or("missing Context.amount")?;
+            let pixel = Pixel::from_straight([amount as f32, context.time() as f32, context.frame() as f32 / 100.0, 1.0]);
+            let mut packet = Packet::new();
+            packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, vec![pixel; request.region.width as usize * request.region.height as usize])?))?;
+            Ok(packet)
+        }
+    }
+
+    #[test]
+    fn kernel_reads_immutable_host_context_without_cross_execution_cache() {
+        let mut graph = Graph::new();
+        let node = graph.add(NodeOp::Background { rgba: [0.0, 0.0, 0.0, 1.0], width: 2, height: 2 }, "Probe").unwrap();
+        let prepared = PreparedGraph::new(graph, RenderSettings::for_output(node, 2, 2)).unwrap();
+        let mut registry = NodeRegistry::builtin();
+        registry.register("background", Arc::new(ContextProbeKernel));
+        let registry = Arc::new(registry);
+        let region = Region { x: 0, y: 0, width: 2, height: 2 };
+        let first = ContextNode::from_json(5, 0.125, &serde_json::json!({"amount": 0.25})).unwrap();
+        let second = ContextNode::from_json(8, 0.5, &serde_json::json!({"amount": 0.75})).unwrap();
+        let left = PacketExecutor::with_registry(Arc::new(prepared.clone().with_context_node(first)), Arc::new(composition_node_api::EmptySource), registry.clone()).unwrap();
+        let right = PacketExecutor::with_registry(Arc::new(prepared.clone().with_context_node(second)), Arc::new(composition_node_api::EmptySource), registry).unwrap();
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| left.render_raster_frame(node, 0, 1, region, false).unwrap().0);
+            let b = scope.spawn(|| right.render_raster_frame(node, 0, 1, region, false).unwrap().0);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_eq!(a[0].rgba, [0.25, 0.125, 0.05, 1.0]);
+        assert_eq!(b[0].rgba, [0.75, 0.5, 0.08, 1.0]);
+        assert_eq!(prepared.context_node().unwrap().get("amount"), None);
     }
 
     #[test]
