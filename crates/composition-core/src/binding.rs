@@ -252,10 +252,174 @@ impl Graph {
     }
 }
 
+
+/// A temporary bound-parameter override used only in a render snapshot.
+/// It never alters the serialized graph or the source animation curve.
+impl Graph {
+    pub fn preview_bound_tweak(&self, destination: NodeId, parameter: &str, value: &Value, frame: i32) -> Result<Self, String> {
+        let source = self.node(destination).ok_or("tweak target node is missing")?;
+        if !source.bindings.get(parameter).is_some_and(|b| !b.trim().is_empty()) { return Err("parameter is not bound".into()); }
+        let template = source.parameter_values_at(frame).get(parameter).cloned().ok_or("tweak target parameter is missing")?;
+        if !bindable(&template) { return Err("parameter is not tweakable".into()); }
+        let typed = coerce_parameter(value, &template).ok_or("tweak value is incompatible with destination parameter")?;
+        let operation = override_operation(&source.operation_at(frame), &BTreeMap::from([(parameter.to_owned(), typed)]))?;
+        let mut graph = self.clone();
+        graph.set_op(destination, operation).map_err(|error| error.to_string())?;
+        graph.set_binding(destination, parameter, "").map_err(|error| error.to_string())?;
+        if let Some(node) = graph.nodes.iter_mut().find(|node| node.id == destination) { node.animation.remove(parameter); }
+        Ok(graph)
+    }
+
+    /// Insert or replace current-time keys on each source AnimCurve spline.
+    /// Validates everything on a private graph clone, so partial updates do not escape.
+    pub fn key_bound_parameter(&mut self, destination: NodeId, parameter: &str, value: &Value, time: f64) -> Result<usize, String> {
+        if !time.is_finite() { return Err("key time must be finite".into()); }
+        let target = self.node(destination).ok_or("bound destination node not found")?;
+        let expression = target.bindings.get(parameter).filter(|s| !s.trim().is_empty()).ok_or("parameter is not bound")?.trim();
+        let template = parameter_fields(&target.op).get(parameter).cloned().ok_or("bound parameter does not exist")?;
+        if !bindable(&template) { return Err("bound parameter is not keyable".into()); }
+        let checked = coerce_parameter(value, &template).ok_or("edited value does not match the parameter type or shape")?;
+        fn flatten(value: &Value, result: &mut Vec<f64>) -> Result<(), String> {
+            if let Value::Array(items) = value {
+                for item in items { flatten(item, result)?; }
+            } else {
+                result.push(numeric(value).ok_or("curve keys require numeric or boolean components")?);
+            }
+            Ok(())
+        }
+        let mut values = Vec::new();
+        flatten(&checked, &mut values)?;
+        if values.is_empty() { return Err("bound value has no components".into()); }
+        let references: Vec<(String, String)> = if expression.contains(',') {
+            let parts: Vec<_> = expression.split(',').map(str::trim).collect();
+            if parts.len() != values.len() || parts.iter().any(|part| part.is_empty()) { return Err("binding list length does not match parameter components".into()); }
+            parts.into_iter().map(|part| {
+                let (node, spline) = part.rsplit_once('.').ok_or("component binding must be Node.spline")?;
+                if node.is_empty() || spline.is_empty() { return Err("component binding must be Node.spline".into()); }
+                Ok((node.to_owned(), spline.to_owned()))
+            }).collect::<Result<_, String>>()?
+        } else if let Some((node, spline)) = expression.rsplit_once('.') {
+            if values.len() != 1 || node.is_empty() || spline.is_empty() { return Err("multicomponent keys require a component list or a source AnimCurve node name".into()); }
+            vec![(node.to_owned(), spline.to_owned())]
+        } else {
+            if expression.starts_with('$') { return Err("external context binding is not a writable AnimCurve".into()); }
+            let matching = self.nodes().iter().filter(|node| node.name == expression).collect::<Vec<_>>();
+            if matching.len() != 1 { return Err("binding source node is missing or ambiguous".into()); }
+            let NodeOp::AnimCurve { splines, .. } = &matching[0].op else { return Err("binding source is not an AnimCurve node".into()); };
+            let color = color_parameter(&target.op, parameter, values.len());
+            let mut refs = Vec::new();
+            for index in 0..values.len() {
+                let names = component_aliases(values.len(), index, color);
+                let candidates: Vec<_> = splines.iter().filter(|spline| names.iter().any(|name| name == &spline.name)).collect();
+                if candidates.len() != 1 { return Err(format!("source requires exactly one spline alias for component {}", index + 1)); }
+                refs.push((expression.to_owned(), candidates[0].name.clone()));
+            }
+            refs
+        };
+        let mut next = self.clone();
+        let count = values.len();
+        for ((node_name, spline_name), new_value) in references.into_iter().zip(values) {
+            let sources = next.nodes().iter().filter(|node| node.name == node_name).collect::<Vec<_>>();
+            if sources.len() != 1 { return Err(format!("source node '{node_name}' is missing or ambiguous")); }
+            let source_id = sources[0].id;
+            let mut operation = sources[0].op.clone();
+            let NodeOp::AnimCurve { splines, .. } = &mut operation else { return Err(format!("source '{node_name}' is not an AnimCurve node")); };
+            let spline = splines.iter_mut().find(|spline| spline.name == spline_name).ok_or_else(|| format!("source spline '{node_name}.{spline_name}' does not exist"))?;
+            let index = spline.points.partition_point(|point| point[0] < time);
+            if spline.points.get(index).is_some_and(|point| point[0] == time) { spline.points[index][1] = new_value; }
+            else {
+                if spline.points.len() >= 8192 { return Err(format!("spline '{node_name}.{spline_name}' reached its key limit")); }
+                spline.points.insert(index, [time, new_value]);
+            }
+            next.set_op(source_id, operation).map_err(|error| error.to_string())?;
+        }
+        next.validate().map_err(|error| error.to_string())?;
+        *self = next;
+        Ok(count)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn key_bound_parameter_writes_source_splines_atomically() {
+        use serde_json::json;
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::AnimCurve { time: 1.0, splines: vec![
+            AnimSpline { name: "red".into(), ..Default::default() },
+            AnimSpline { name: "g".into(), ..Default::default() },
+            AnimSpline { name: "blue".into(), ..Default::default() },
+            AnimSpline { name: "a".into(), ..Default::default() },
+        ] }, "Channels").unwrap();
+        let dest = graph.add(NodeOp::Background { rgba: [0.0; 4], width: 2, height: 2 }, "Background").unwrap();
+        graph.set_binding(dest, "rgba", "Channels").unwrap();
+        assert_eq!(graph.key_bound_parameter(dest, "rgba", &json!([0.1, 0.2, 0.3, 0.4]), 9.0).unwrap(), 4);
+        let NodeOp::AnimCurve { splines, .. } = &graph.node(source).unwrap().op else { panic!("AnimCurve expected"); };
+        assert_eq!(splines.iter().map(|s| s.points.iter().find(|p| p[0] == 9.0).unwrap()[1]).collect::<Vec<_>>(), vec![0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(graph.key_bound_parameter(dest, "rgba", &json!([0.7, 0.8, 0.9, 1.0]), 9.0).unwrap(), 4);
+        let NodeOp::AnimCurve { splines, .. } = &graph.node(source).unwrap().op else { panic!("AnimCurve expected"); };
+        assert_eq!(splines[0].points.iter().filter(|p| p[0] == 9.0).count(), 1);
+        assert_eq!(splines[0].points.iter().find(|p| p[0] == 9.0).unwrap()[1], 0.7);
+        assert!(graph.key_bound_parameter(dest, "rgba", &json!([1.0, 2.0]), 10.0).is_err());
+        assert!(graph.key_bound_parameter(dest, "rgba", &json!([0.1, 0.2, 0.3, 0.4]), f64::NAN).is_err());
+        assert_eq!(graph.node(dest).unwrap().bindings["rgba"], "Channels");
+    }
+
+    #[test]
+    fn key_bound_parameter_explicit_component_list_and_rejection() {
+        use serde_json::json;
+        let mut graph = Graph::new();
+        let a = graph.add(NodeOp::AnimCurve { time: 0.0, splines: vec![AnimSpline::default()] }, "X").unwrap();
+        let b = graph.add(NodeOp::AnimCurve { time: 0.0, splines: vec![AnimSpline::default()] }, "Y").unwrap();
+        let dest = graph.add(NodeOp::Ofx { plugin_identifier: "unit-test".into(), plugin_path: "unit-test.ofx".into(), inputs: 1, input_names: vec![], parameter_layout: vec![], parameters: std::collections::BTreeMap::from([("point".into(), json!([0.0, 0.0]))]), controls_description: String::new() }, "Point").unwrap();
+        graph.set_binding(dest, "point", "X.value, Y.value").unwrap();
+        let param = "point";
+        assert_eq!(graph.key_bound_parameter(dest, param, &json!([4.0, 5.0]), 3.0).unwrap(), 2);
+        assert_eq!(match &graph.node(a).unwrap().op { NodeOp::AnimCurve { splines, .. } => splines[0].evaluate(3.0), _ => 0.0 }, 4.0);
+        assert_eq!(match &graph.node(b).unwrap().op { NodeOp::AnimCurve { splines, .. } => splines[0].evaluate(3.0), _ => 0.0 }, 5.0);
+    }
+
+    #[test]
+    fn temporary_tweak_is_render_only_and_key_commit_is_atomic() {
+        use serde_json::json;
+        let mut graph = Graph::new();
+        let curve = graph.add(NodeOp::AnimCurve { time: 0.0, splines: vec![AnimSpline::default()] }, "Curve").unwrap();
+        let backdrop = graph.add(NodeOp::Exposure { stops: 0.0 }, "Exposure").unwrap();
+        graph.set_binding(backdrop, "stops", "Curve.value").unwrap();
+        let original = serde_json::to_string(&graph).unwrap();
+        let preview = graph.preview_bound_tweak(backdrop, "stops", &json!(1.5), 12).unwrap();
+        assert_eq!(serde_json::to_string(&graph).unwrap(), original);
+        assert_eq!(preview.node(backdrop).unwrap().bindings.get("stops"), None);
+        assert!(matches!(preview.node(backdrop).unwrap().op, NodeOp::Exposure { stops } if stops == 1.5));
+        assert_eq!(graph.key_bound_parameter(backdrop, "stops", &json!(2.5), 12.0).unwrap(), 1);
+        let NodeOp::AnimCurve { splines, .. } = &graph.node(curve).unwrap().op else { panic!("curve missing"); };
+        assert_eq!(splines[0].evaluate(12.0), 2.5);
+        let before = serde_json::to_string(&graph).unwrap();
+        assert!(graph.key_bound_parameter(backdrop, "stops", &json!("wrong"), 13.0).is_err());
+        assert_eq!(serde_json::to_string(&graph).unwrap(), before);
+    }
+
+    #[test]
+    fn multi_component_key_supports_mixed_color_aliases() {
+        use serde_json::json;
+        let mut graph = Graph::new();
+        let channels = graph.add(NodeOp::AnimCurve { time: 0.0, splines: vec![
+            AnimSpline { name: "red".into(), ..Default::default() },
+            AnimSpline { name: "g".into(), ..Default::default() },
+            AnimSpline { name: "blue".into(), ..Default::default() },
+            AnimSpline { name: "a".into(), ..Default::default() },
+        ]}, "Channels").unwrap();
+        let bg = graph.add(NodeOp::Background { rgba: [0.0; 4], width: 2, height: 2 }, "BG").unwrap();
+        graph.set_binding(bg, "rgba", "Channels").unwrap();
+        assert_eq!(graph.key_bound_parameter(bg, "rgba", &json!([0.1,0.2,0.3,0.4]), 5.0).unwrap(), 4);
+        assert_eq!(graph.key_bound_parameter(bg, "rgba", &json!([0.7,0.8,0.9,1.0]), 5.0).unwrap(), 4);
+        let NodeOp::AnimCurve { splines, .. } = &graph.node(channels).unwrap().op else { panic!("curve missing"); };
+        assert_eq!(splines.iter().map(|spline| spline.points.iter().filter(|point| point[0] == 5.0).count()).collect::<Vec<_>>(), vec![1; 4]);
+        assert_eq!(splines[0].evaluate(5.0), 0.7);
+    }
+
     #[test]
     fn components_and_numeric_bool() {
         let context = ContextNode::from_json(4, 0.25, &json!({"center":[12.5,0,2,3],"enabled":true,"label":"shot"})).unwrap();
