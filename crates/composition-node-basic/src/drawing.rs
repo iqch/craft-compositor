@@ -118,6 +118,18 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
         *curve = source.as_ref().clone();
     }
     if let NodeOp::PolyCurve { curve, fill_enabled, fill, .. } = &mut resolved_node.op { curve.fill_rgba = fill_enabled.then_some(*fill); }
+    // Raster texture belongs to the independent second PolyCurve socket; it never
+    // supplies the geometry of socket 0 or changes the Apply/Crop semantics.
+    let texture = if matches!(&resolved_node.op, NodeOp::PolyCurve { curve, .. } if curve.colored.is_some()) && node.inputs.get(1).copied().flatten().is_some() {
+        let source_description = upstream.input_output_description(1)?;
+        let texture_size = source_description.as_ref().and_then(|description| description.channels.iter().find_map(|channel| match &channel.contract {
+            ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => format.dimensions,
+            _ => None,
+        })).unwrap_or([request.canvas.0, request.canvas.1]);
+        let texture_request = RenderRequest { canvas: (texture_size[0], texture_size[1]), region: Region { x: 0, y: 0, width: texture_size[0], height: texture_size[1] }, ..request };
+        let packet = upstream.input(1, texture_request)?;
+        Some(packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?.clone())
+    } else { None };
     let node = &resolved_node;
     let input_crop = input.as_ref().and_then(|p| p.raster_info()).and_then(|info| info.crop_bounds);
     let limit = if options.use_crop { input_crop.unwrap_or(full) } else { full };
@@ -159,7 +171,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
                 let bottom = b[3].min(request.region.y + request.region.height);
                 if left < right && top < bottom {
                     let region = Region { x: left, y: top, width: right - left, height: bottom - top };
-                    let pixels = super::nurbs_raster::render(curve, if *fill_enabled { *fill } else { [0.0; 4] }, *stroke, if *stroke_enabled { *stroke_width } else { 0.0 }, *join, *cap, adaptive_sampling.then_some([*max_segment_length_px, *max_deviation_px]), region)?;
+                    let pixels = super::nurbs_raster::render(curve, if *fill_enabled { *fill } else { [0.0; 4] }, *stroke, if *stroke_enabled { *stroke_width } else { 0.0 }, *join, *cap, adaptive_sampling.then_some([*max_segment_length_px, *max_deviation_px]), region, texture.as_ref())?;
                     native_pixels = Some((region, pixels));
                 }
             }

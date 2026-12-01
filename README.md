@@ -1,5 +1,10 @@
 # Craft Compositor
 
+## CORE-R24 — textured colored curves and component bindings (candidate)
+
+PolyCurve has a second `Raster` input, independent of `Source`. In colored-curve mode, its premultiplied linear RGBA texture is mapped along the native curve strip. Existing one-input graphs acquire an unconnected second socket at load time. Multi-component bindings accept positional comma-separated scalar references, single references to entire arrays, or a bare provider-node name. In node-only color bindings, channel parameters must use `red/green/blue/alpha` or `r/g/b/a`, and may mix those aliases. OFX RGB/RGBA parameter types use color channels even if their field names are opaque. No source dependencies or raster format contracts are changed. This candidate requires local Cargo validation before acceptance.
+
+
 ## CORE-R23 — Craft NURBS CN.006 adoption candidate
 
 Follow the latest published `craft-nurbs` GitHub `main` without a package version or manifest SHA pin. Run `scripts/build/adopt-cn006.ps1` to refresh the lockfile to the current GitHub HEAD, then validate the workspace without commit/push. Re-run the script to refresh again. Keep the existing lockfile until the script updates it; applying this delta alone does not migrate it. Public graph/packet formats, NURBS and SDF node code, linear-premultiplied float semantics and ROI contracts are unchanged. See [CN.006 migration](docs/craft-nurbs-cn006-migration.md). This is an unverified migration candidate, not a release.

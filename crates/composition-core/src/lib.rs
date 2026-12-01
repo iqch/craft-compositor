@@ -173,6 +173,7 @@ impl NodeOp {
                 if let Some(name) = graph.nodes().iter().find(|node| matches!(node.op, Self::ContainerInput { index: slot } if slot == index)).map(|node| node.name.as_str()) { return name.to_owned(); }
             }
         }
+        if matches!(self, Self::PolyCurve { .. }) { return match index { 0 => "Source".into(), 1 => "Raster".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::CurveRegion { .. }) { return match index { 0 => "Outer".into(), 1 => "Inner".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::SdfMeta { .. }) { return format!("Curve {}", index + 1); }
         if self.input_count() == 1 { return "Source".into(); }
@@ -249,7 +250,7 @@ impl NodeOp {
         match self {
             Self::Solid { .. } | Self::ImageInput | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
             Self::Background { .. } | Self::Checkerboard { .. } => 1,
-            Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } => 2,
+            Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } => 2,
             Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } | Self::SdfMeta { inputs, .. } => *inputs,
             _ => 1,
         }
@@ -521,6 +522,10 @@ impl From<GraphWire> for Graph {
     fn from(mut wire: GraphWire) -> Self {
         let drawing_nodes: HashSet<NodeId> = wire.nodes.iter().filter(|node| matches!(node.op, NodeOp::Ramp { .. })).map(|node| node.id).collect();
         for node in &mut wire.nodes {
+            if matches!(&node.op, NodeOp::PolyCurve { .. }) && node.inputs.len() == 1 {
+                node.inputs.push(None);
+                if !node.input_outputs.is_empty() { node.input_outputs.push(0); }
+            }
             ensure_drawing_output(&node.op, &mut node.outputs);
             for (slot, input) in node.inputs.iter().enumerate() {
                 if input.is_some_and(|id| drawing_nodes.contains(&id)) {
@@ -1129,8 +1134,44 @@ impl std::error::Error for Error {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_single_socket_polycurve_is_migrated_without_reconnecting_source() {
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::Shape { mode: ShapeMode::Box, rgba: [1.0; 4], corner_one: [0.0; 2], corner_two: [100.0; 2], options: GeneratorOptions::default() }, "Source").unwrap();
+        let curve = graph.add(NodeOp::poly_curve_default(), "Curve").unwrap();
+        graph.connect(source, curve, 0).unwrap();
+        let mut wire = serde_json::to_value(&graph).unwrap();
+        let node = wire["nodes"].as_array_mut().unwrap().iter_mut().find(|node| node["id"] == serde_json::json!(curve)).unwrap();
+        node["inputs"] = serde_json::json!([source]);
+        node["input_outputs"] = serde_json::json!([0]);
+        let loaded: Graph = serde_json::from_value(wire).unwrap();
+        assert_eq!(loaded.node(curve).unwrap().inputs, vec![Some(source), None]);
+        assert_eq!(loaded.node(curve).unwrap().input_outputs, vec![0, 0]);
+    }
+
     use super::*;
 
+
+    #[test]
+    fn polycurve_raster_socket_and_legacy_graph_upgrade() {
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::Background { rgba: [1.0; 4], width: 64, height: 64 }, "Image").unwrap();
+        let curve = graph.add(NodeOp::poly_curve_default(), "Curve").unwrap();
+        assert_eq!(graph.node(curve).unwrap().op.input_name(0), "Source");
+        assert_eq!(graph.node(curve).unwrap().op.input_name(1), "Raster");
+        graph.connect(source, curve, 1).unwrap();
+        assert_eq!(graph.node(curve).unwrap().inputs, vec![None, Some(source)]);
+        graph.disconnect(curve, 1).unwrap();
+        graph.connect(source, curve, 0).unwrap();
+        let mut legacy = serde_json::to_value(&graph).unwrap();
+        let node = legacy["nodes"].as_array_mut().unwrap().iter_mut().find(|node| node["id"] == curve).unwrap();
+        node["inputs"].as_array_mut().unwrap().truncate(1);
+        node["input_outputs"].as_array_mut().unwrap().truncate(1);
+        let migrated: Graph = serde_json::from_value(legacy).unwrap();
+        migrated.validate().unwrap();
+        assert_eq!(migrated.node(curve).unwrap().inputs, vec![Some(source), None]);
+        assert_eq!(migrated.node(curve).unwrap().input_outputs, vec![0, 0]);
+    }
 
     #[test]
     fn refuses_cycles_without_changing_connections() {
