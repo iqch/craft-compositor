@@ -142,7 +142,87 @@ pub struct PolyData {
 }
 
 impl Default for PolyData {
-    fn default() -> Self { Self { vertices: vec![[100.0, 100.0].into(), [500.0, 100.0].into(), [500.0, 400.0].into(), [100.0, 400.0].into()], closed: true, mode: CurveMode::Nurbs, name: default_curve_name(), fill_rgba: None, colored: None, native: None } }
+    fn default() -> Self { Self { vertices: [[100.0, 100.0], [500.0, 100.0], [500.0, 400.0], [100.0, 400.0]].into_iter().map(|point| PolyVertex { rgba: Some([1.0; 4]), ..PolyVertex::new(point) }).collect(), closed: true, mode: CurveMode::Nurbs, name: default_curve_name(), fill_rgba: None, colored: None, native: None } }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PolyCurveLayer {
+    pub curve: PolyData,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default = "over")]
+    pub blend: MergeOperation,
+    #[serde(default = "yes")]
+    pub fill_enabled: bool,
+    #[serde(default = "yes")]
+    pub stroke_enabled: bool,
+    #[serde(default)]
+    pub fill: [f32; 4],
+    #[serde(default = "white")]
+    pub stroke: [f32; 4],
+    #[serde(default = "default_stroke_width")]
+    pub stroke_width: f32,
+    #[serde(default = "default_join")]
+    pub join: StrokeJoin,
+    #[serde(default)]
+    pub cap: StrokeCap,
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub file: Option<craft_nurbs::CurveFile>,
+}
+fn white() -> [f32; 4] { [1.0; 4] }
+fn default_stroke_width() -> f32 { 2.0 }
+fn default_join() -> StrokeJoin { StrokeJoin::Round }
+impl Default for PolyCurveLayer {
+    fn default() -> Self { Self { curve: PolyData::default(), enabled: true, blend: MergeOperation::Over, fill_enabled: true, stroke_enabled: true, fill: [1.0; 4], stroke: [1.0; 4], stroke_width: 2.0, join: StrokeJoin::Round, cap: StrokeCap::Butt, file_path: String::new(), file: None } }
+}
+impl PolyCurveLayer {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.file_path.len() > 32_768 { return Err("CurveFile path too long".into()); }
+        if let Some(file) = &self.file { file.validate().map_err(|e| e.to_string())?; }
+        self.curve.validate()?;
+        validate_color(self.fill)?;
+        validate_color(self.stroke)?;
+        if !self.stroke_width.is_finite() || !(0.0..=32768.0).contains(&self.stroke_width) { return Err("invalid PolyCurve block stroke width".into()); }
+        Ok(())
+    }
+}
+
+pub fn parse_polycurve_bundle_json(text: &str) -> Result<(PolyData, craft_nurbs::CurveFile), String> {
+    let file = craft_nurbs::CurveFile::from_json(text).map_err(|e| e.to_string())?;
+    let root = file.curve(file.root).ok_or("CurveFile root not found")?;
+    let controls = root.path.controls();
+    let corners = root.path.corners();
+    if controls.len() < 2 { return Err("CurveFile root has fewer than two controls".into()); }
+    let vertices: Vec<PolyVertex> = controls.iter().enumerate().take(512).map(|(index, control)| PolyVertex {
+        point: [control.position.x as f32, control.position.y as f32],
+        weight: control.weight,
+        rgba: Some(native_color(control.color)),
+        corner: corners.contains(&index),
+    }).collect();
+    let curve = PolyData { name: "Curve".to_owned(), fill_rgba: None, colored: root.colored.clone(), native: (controls.len() <= 512).then(|| root.path.clone()), vertices, closed: root.path.is_periodic(), mode: CurveMode::Nurbs };
+    curve.validate()?;
+    Ok((curve, file))
+}
+
+pub fn encode_polycurve_bundle_json(curve: &PolyData, source: Option<&craft_nurbs::CurveFile>, stroke: [f32; 4], stroke_width: f32) -> Result<String, String> {
+    use craft_nurbs::{color::{Color, Paint}, geom::Affine, model::{Appearance, Curve, StrokeStyle}};
+    let mut bundle = if let Some(source) = source { source.clone() } else {
+        let path = curve.native_path(stroke)?;
+        let mut style = StrokeStyle::new(Paint::solid(Color::WHITE), stroke_width as _);
+        style.miter_limit = 4.0;
+        craft_nurbs::CurveFile::new(Curve { path, xf: Affine::IDENTITY, appearance: Appearance { fill: Paint::None, stroke: style }, colored: curve.colored.clone(), opacity: 1.0, visible: true })
+    };
+    let root = bundle.root;
+    if let Some(record) = bundle.curves.iter_mut().find(|record| record.id == root) {
+        if record.curve.path.controls().len() == curve.vertices.len() {
+            record.curve.path = curve.native_path(stroke)?;
+            record.curve.colored = curve.colored.clone();
+        }
+    }
+    bundle.validate().map_err(|e| e.to_string())?;
+    bundle.to_json().map_err(|e| e.to_string())
 }
 
 impl PolyData {
@@ -240,7 +320,9 @@ impl PolyData {
         }
         let placement = curve_insertion(self, point, if self.mode == CurveMode::Polygon { threshold } else { 0.0 });
         if self.vertices.iter().any(|v| v.point == placement.point) { return Ok(false); }
-        self.vertices.insert(placement.index, PolyVertex::new(placement.point));
+        let mut inserted = PolyVertex::new(placement.point);
+        if self.colored.is_some() { inserted.rgba = Some([1.0; 4]); }
+        self.vertices.insert(placement.index, inserted);
         self.native = None;
         Ok(true)
     }
@@ -444,6 +526,7 @@ mod tests {
         assert_eq!(legacy.vertices[0], PolyVertex::new([1.0, 2.0]));
         let mut curve = PolyData::default();
         assert_eq!(curve.mode, CurveMode::Nurbs);
+        assert!(curve.vertices.iter().all(|vertex| vertex.rgba == Some([1.0; 4])));
         curve.vertices[1].weight = 2.5;
         curve.vertices[1].corner = true;
         curve.vertices[1].rgba = Some([0.2, 0.4, 0.8, 0.5]);
@@ -464,6 +547,16 @@ mod tests {
         assert_eq!(ramp_stops(&data,RampMode::Conical),stops);
         data.end.point = [0.0,1.0];
         assert!((conical_position(&data, [0.0,12.0])).abs()<1e-6);
+    }
+
+    #[test]
+    fn newly_inserted_colored_control_is_opaque_white() {
+        let mut curve = PolyData::default();
+        curve.colored = Some(Default::default());
+        let prior = curve.vertices.len();
+        assert!(curve.insert_at([200.0, -50.0], 0.0, [1.0; 4]).unwrap());
+        assert_eq!(curve.vertices.len(), prior + 1);
+        assert!(curve.vertices.iter().all(|vertex| vertex.rgba == Some([1.0; 4])));
     }
 
     #[test]

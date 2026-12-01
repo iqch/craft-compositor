@@ -398,26 +398,64 @@ dependencies = [
 
 [[package]]
 name = "craft-nurbs"
-version = "0.22.0"
-source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#2ba2b47b9142288e6c73da89246b950a7553dc94"
+version = "0.23.0"
+source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#6725f7c757ca7b991babccca46f86843fe1110eb"
 dependencies = [
+ "craft-nurbs-color",
+ "craft-nurbs-geom",
  "craft-nurbs-math",
+ "craft-nurbs-pathops",
  "image",
  "rayon",
  "serde",
- "vectorcraft-color",
- "vectorcraft-geom",
- "vectorcraft-pathops",
+ "serde_json",
  "vello_cpu",
 ]
 
 [[package]]
+name = "craft-nurbs-color"
+version = "0.23.0"
+source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#6725f7c757ca7b991babccca46f86843fe1110eb"
+dependencies = [
+ "craft-cms",
+ "craft-color-ui",
+ "craft-theme",
+ "kurbo",
+ "moxcms",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "craft-nurbs-geom"
+version = "0.23.0"
+source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#6725f7c757ca7b991babccca46f86843fe1110eb"
+dependencies = [
+ "craft-nurbs-math",
+ "kurbo",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "craft-nurbs-math"
-version = "0.22.0"
-source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#2ba2b47b9142288e6c73da89246b950a7553dc94"
+version = "0.23.0"
+source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#6725f7c757ca7b991babccca46f86843fe1110eb"
 dependencies = [
  "kurbo",
  "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "craft-nurbs-pathops"
+version = "0.23.0"
+source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#6725f7c757ca7b991babccca46f86843fe1110eb"
+dependencies = [
+ "craft-nurbs-geom",
+ "kurbo",
+ "linesweeper",
  "thiserror",
 ]
 
@@ -1695,43 +1733,6 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
-
-[[package]]
-name = "vectorcraft-color"
-version = "0.22.0"
-source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#2ba2b47b9142288e6c73da89246b950a7553dc94"
-dependencies = [
- "craft-cms",
- "craft-color-ui",
- "craft-theme",
- "kurbo",
- "moxcms",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "vectorcraft-geom"
-version = "0.22.0"
-source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#2ba2b47b9142288e6c73da89246b950a7553dc94"
-dependencies = [
- "craft-nurbs-math",
- "kurbo",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "vectorcraft-pathops"
-version = "0.22.0"
-source = "git+https://github.com/iqch/craft-nurbs.git?branch=main#2ba2b47b9142288e6c73da89246b950a7553dc94"
-dependencies = [
- "kurbo",
- "linesweeper",
- "thiserror",
- "vectorcraft-geom",
-]
 
 [[package]]
 name = "vello_common"

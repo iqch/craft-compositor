@@ -14,7 +14,7 @@ fn decode_srgb(value: f32) -> f32 {
     if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
 }
 
-fn linear_pixel(bytes: &[u8]) -> Pixel {
+pub(crate) fn linear_pixel(bytes: &[u8]) -> Pixel {
     let alpha = bytes[3] as f32 / 255.0;
     if alpha == 0.0 { return Pixel { rgba: [0.0; 4] }; }
     Pixel { rgba: [decode_srgb(bytes[0] as f32 / 255.0 / alpha) * alpha, decode_srgb(bytes[1] as f32 / 255.0 / alpha) * alpha, decode_srgb(bytes[2] as f32 / 255.0 / alpha) * alpha, alpha] }
@@ -118,7 +118,9 @@ pub(crate) fn render(curve: &PolyData, fill: [f32; 4], stroke: [f32; 4], stroke_
                     let outline = match (texture_map.as_ref(), texture) {
                         (Some(mapping), Some(texture)) if outline.rgba[3] > 0.0 => {
                             let texel = mapping.sample([region.x as f32 + ox as f32 + x as f32 + 0.5, region.y as f32 + oy as f32 + y as f32 + 0.5], texture);
-                            Pixel { rgba: texel.rgba.map(|channel| channel * outline.rgba[3]) }
+                            // Both source pixels are premultiplied linear RGBA.
+                            // Multiply color AND alpha; multiplying only by outline alpha loses the vertex tint.
+                            Pixel { rgba: std::array::from_fn(|channel| texel.rgba[channel] * outline.rgba[channel]) }
                         }
                         _ => outline,
                     };
@@ -164,6 +166,22 @@ mod tests {
         let uncolored = draw(&curve, full_region, Some(&image));
         let default = draw(&curve, full_region, None);
         assert_eq!(uncolored, default);
+    }
+
+    #[test]
+    fn connected_texture_keeps_colored_vertex_tint() {
+        let mut curve = PolyData { vertices: vec![PolyVertex::new([20.0, 20.0]), PolyVertex::new([75.0, 20.0])], mode: CurveMode::Nurbs, closed: false, ..PolyData::default() };
+        curve.colored = Some(Default::default());
+        for vertex in &mut curve.vertices { vertex.rgba = Some([1.0, 0.25, 0.0, 1.0]); }
+        let image = Raster::new(Region { x: 0, y: 0, width: 2, height: 1 }, vec![Pixel::from_straight([1.0; 4]); 2]).unwrap();
+        let roi = Region { x: 0, y: 0, width: 96, height: 48 };
+        let plain = render(&curve, [0.0; 4], [1.0; 4], 12.0, StrokeJoin::Round, StrokeCap::Butt, Some([2.0, 0.25]), roi, None).unwrap();
+        let textured = render(&curve, [0.0; 4], [1.0; 4], 12.0, StrokeJoin::Round, StrokeCap::Butt, Some([2.0, 0.25]), roi, Some(&image)).unwrap();
+        let center = 20 * 96 + 45;
+        assert!(plain[center].rgba[3] > 0.5);
+        assert!(textured[center].rgba[0] > 2.0 * textured[center].rgba[1]);
+        assert!(textured[center].rgba[2] < 0.05);
+        assert!((textured[center].rgba[3] - plain[center].rgba[3]).abs() < 0.02);
     }
 
     #[test]

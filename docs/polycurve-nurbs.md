@@ -52,3 +52,7 @@ NURBS and colored curves use `PreparedCurve`; ordinary Polygon uses the existing
 ## Verification
 
 CN.002 declarations inspected in the supplied source archive: ControlPoint.color, NurbsPath::{with_topology,insert_vertex,set_control,knots,evaluate}, ColorStroke/Profile, StrokeStyle, PreparedCurve, raster::Request. TOML workspace inheritance and ZIP contents checked. Regression tests added for exact geometry through insertion, JSON and Pan, spline domains and a named source -> Pan -> input PolyCurve packet/render with both paints disabled at source. Rust compilation, tests, and GUI execution are not available in the authoring environment. Run `scripts\\build\\check.cmd` before publishing or updating consumers. CORE-R06 is the last confirmed passing test baseline.
+
+## CORE-R26 multi-block and native CN.007 JSON
+
+PolyCurve supports ordered independent layers with separate merge modes. CN.007 JSON is parsed/serialized by the core without file access; applications own their paths, storage policy and updates. Each imported block contains the full native `CurveFile` (native, pasted and Debris records), with a separate editable root control facade. Debris phases are evaluated using `DebrisFrames` before premultiplied blending. See `docs/progress/2026-12-01-core-r26-polycurve-cn007.md` for the validation boundary.

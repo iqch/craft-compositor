@@ -1,6 +1,7 @@
 use composition_core::{ramp_color, ramp_stops, conical_position, merge_pixel, MergeOperation, Node, NodeOp, Pixel, CurveMode, CurveSource, RampMode, RasterInfo, ShapeMode, StrokeJoin, StrokeCap};
 use composition_node_api::{Channel, ChannelContract, Packet, Raster, RasterFormat, Region, RenderRequest, UpstreamRequests, RASTER_CHANNEL};
 
+mod curve_stack { include!("curve_stack.rs"); }
 type Point = [f32; 2];
 type Bounds = [u32; 4];
 
@@ -21,6 +22,27 @@ fn clipped(b: [f32; 4], limit: Bounds) -> Option<Bounds> {
 fn union(a: Option<Bounds>, b: Option<Bounds>) -> Option<Bounds> {
     match (a, b) { (Some(a), Some(b)) => Some([a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]), (a, b) => a.or(b) }
 }
+/// Bounds of one non-imported PolyCurve block in global canvas coordinates.
+/// A native bundle/path may contain pasted curves and Debris outside its root
+/// controls, so callers must conservatively use the full allowed extent for it.
+fn polycurve_block_bounds(curve: &composition_core::PolyData, fill_enabled: bool, fill: [f32; 4], stroke_enabled: bool, stroke: [f32; 4], stroke_width: f32, join: StrokeJoin, cap: StrokeCap, limit: Bounds) -> Option<Bounds> {
+    if curve.native.is_some() { return Some(limit); }
+    let has_fill = fill_enabled && curve.closed && curve.vertices.len() > 2 && fill[3] > 0.0;
+    let has_stroke = stroke_enabled && stroke_width > 0.0 && (stroke[3] > 0.0 || curve.colored.is_some() && curve.vertices.iter().any(|vertex| vertex.rgba.is_some_and(|rgba| rgba[3] > 0.0)));
+    if !has_fill && !has_stroke { return None; }
+    let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for vertex in &curve.vertices {
+        let p = vertex.point;
+        b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
+    }
+    let native = curve.mode == CurveMode::Nurbs || curve.colored.is_some();
+    let join_factor: f32 = if join == StrokeJoin::Miter { 4.0 } else { 1.0 };
+    let cap_factor: f32 = if !curve.closed && cap == StrokeCap::Square { std::f32::consts::SQRT_2 } else { 1.0 };
+    let factor = join_factor.max(cap_factor);
+    let padding = if has_stroke { curve.colored.as_ref().map_or(stroke_width * 0.5 * factor, |colored| colored.offset_amount.abs() as f32 + stroke_width * factor) } else { 0.0 } + if native { 1.0 } else { 0.0 };
+    clipped([b[0] - padding, b[1] - padding, b[2] + padding, b[3] + padding], limit)
+}
+
 fn polygon_contains(p: Point, vertices: &[Point]) -> bool {
     let mut result = false;
     for (a, b) in vertices.iter().zip(vertices.iter().cycle().skip(1)) {
@@ -120,7 +142,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
     if let NodeOp::PolyCurve { curve, fill_enabled, fill, .. } = &mut resolved_node.op { curve.fill_rgba = fill_enabled.then_some(*fill); }
     // Raster texture belongs to the independent second PolyCurve socket; it never
     // supplies the geometry of socket 0 or changes the Apply/Crop semantics.
-    let texture = if matches!(&resolved_node.op, NodeOp::PolyCurve { curve, .. } if curve.colored.is_some()) && node.inputs.get(1).copied().flatten().is_some() {
+    let texture = if matches!(&resolved_node.op, NodeOp::PolyCurve { curve, extra_curves, .. } if curve.colored.is_some() || extra_curves.iter().any(|layer| layer.curve.colored.is_some())) && node.inputs.get(1).copied().flatten().is_some() {
         let source_description = upstream.input_output_description(1)?;
         let texture_size = source_description.as_ref().and_then(|description| description.channels.iter().find_map(|channel| match &channel.contract {
             ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => format.dimensions,
@@ -144,38 +166,33 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
     let generated_bounds = match &node.op {
         NodeOp::Shape { .. } => clipped(shape_bounds, limit),
         NodeOp::Ramp { .. } => Some(limit),
-        NodeOp::PolyCurve { curve, stroke_width, join, cap, fill, stroke, fill_enabled, stroke_enabled, .. } => {
-            let has_fill = *fill_enabled && curve.closed && curve.vertices.len() > 2 && fill[3] > 0.0;
-            let has_stroke = *stroke_enabled && *stroke_width > 0.0 && (stroke[3] > 0.0 || curve.colored.is_some() && curve.vertices.iter().any(|vertex| vertex.rgba.is_some_and(|rgba| rgba[3] > 0.0)));
-            if !has_fill && !has_stroke { None } else {
-            let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-            for vertex in &curve.vertices { let p = vertex.point; b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]; }
-            let native = curve.mode == CurveMode::Nurbs || curve.colored.is_some();
-            let join_factor: f32 = if *join == StrokeJoin::Miter { 4.0 } else { 1.0 };
-            let cap_factor: f32 = if !curve.closed && *cap == StrokeCap::Square { std::f32::consts::SQRT_2 } else { 1.0 };
-            let factor = join_factor.max(cap_factor);
-            let padding = if has_stroke { curve.colored.as_ref().map_or(*stroke_width * 0.5 * factor, |colored| colored.offset_amount.abs() as f32 + *stroke_width * factor) } else { 0.0 } + if native { 1.0 } else { 0.0 };
-            clipped([b[0]-padding, b[1]-padding, b[2]+padding, b[3]+padding], limit)
+        NodeOp::PolyCurve { curve, extra_curves, primary_enabled, primary_file, fill_enabled, fill, stroke_enabled, stroke, stroke_width, join, cap, .. } => {
+            let mut extent = if !*primary_enabled { None } else if primary_file.is_some() { Some(limit) } else {
+                polycurve_block_bounds(curve, *fill_enabled, *fill, *stroke_enabled, *stroke, *stroke_width, *join, *cap, limit)
+            };
+            for block in extra_curves.iter().filter(|block| block.enabled) {
+                let block_extent = if block.file.is_some() { Some(limit) } else {
+                    polycurve_block_bounds(&block.curve, block.fill_enabled, block.fill, block.stroke_enabled, block.stroke, block.stroke_width, block.join, block.cap, limit)
+                };
+                extent = union(extent, block_extent);
             }
-        }
+            extent
+        },
         _ => None,
     };
-    let mut polygon_points = Vec::new();
+    let polygon_points: Vec<Point> = Vec::new();
     let mut native_pixels = None;
-    if let NodeOp::PolyCurve { curve, fill, stroke, stroke_width, join, cap, fill_enabled, stroke_enabled, adaptive_sampling, max_segment_length_px, max_deviation_px, .. } = &node.op {
-        if curve.mode == CurveMode::Nurbs || curve.colored.is_some() {
-            if let Some(b) = generated_bounds {
-                let left = b[0].max(request.region.x);
-                let top = b[1].max(request.region.y);
-                let right = b[2].min(request.region.x + request.region.width);
-                let bottom = b[3].min(request.region.y + request.region.height);
-                if left < right && top < bottom {
-                    let region = Region { x: left, y: top, width: right - left, height: bottom - top };
-                    let pixels = super::nurbs_raster::render(curve, if *fill_enabled { *fill } else { [0.0; 4] }, *stroke, if *stroke_enabled { *stroke_width } else { 0.0 }, *join, *cap, adaptive_sampling.then_some([*max_segment_length_px, *max_deviation_px]), region, texture.as_ref())?;
-                    native_pixels = Some((region, pixels));
-                }
+    if matches!(&node.op, NodeOp::PolyCurve { .. }) {
+        if let Some(b) = generated_bounds {
+            let left = b[0].max(request.region.x);
+            let top = b[1].max(request.region.y);
+            let right = b[2].min(request.region.x + request.region.width);
+            let bottom = b[3].min(request.region.y + request.region.height);
+            if left < right && top < bottom {
+                let region = Region { x: left, y: top, width: right - left, height: bottom - top };
+                native_pixels = Some((region, curve_stack::render_stack(&node.op, region, texture.as_ref())?));
             }
-        } else { polygon_points = curve.control_points(); }
+        }
     }
     let stops = if let NodeOp::Ramp { gradient, mode, .. } = &node.op { ramp_stops(gradient, *mode) } else { Vec::new() };
     let count = (request.region.width as usize).checked_mul(request.region.height as usize).ok_or("generator ROI too large")?;
@@ -274,6 +291,43 @@ mod tests {
             let p = [x as f32 + 0.5, y as f32 + 0.5];
             assert_eq!(stroke_contains(p, &closed, true, 4.0, StrokeJoin::Bevel, StrokeCap::Butt), stroke_contains(p, &closed, true, 4.0, StrokeJoin::Bevel, StrokeCap::Square));
         } }
+    }
+    #[test]
+    fn polycurve_square_caps_keep_tight_crop_even_with_thick_stroke() {
+        let mut curve = composition_core::PolyData::polygon([[32.0, 32.0], [64.0, 64.0]], false);
+        let limit = [0, 0, 96, 96];
+        let bounds = polycurve_block_bounds(&curve, false, [0.0; 4], true, [1.0; 4], 20.0, StrokeJoin::Bevel, StrokeCap::Square, limit).unwrap();
+        assert!(bounds[0] <= 17 && bounds[1] <= 17 && bounds[2] >= 79 && bounds[3] >= 79);
+        assert_ne!(bounds, limit);
+        curve.mode = CurveMode::Nurbs;
+        let native_bounds = polycurve_block_bounds(&curve, false, [0.0; 4], true, [1.0; 4], 20.0, StrokeJoin::Bevel, StrokeCap::Square, limit).unwrap();
+        assert_ne!(native_bounds, limit);
+    }
+    #[test]
+    fn polycurve_fill_without_stroke_uses_single_native_coverage_pixel() {
+        let mut curve = composition_core::PolyData::polygon([[8.0, 8.0], [32.0, 8.0], [32.0, 32.0], [8.0, 32.0]], true);
+        curve.mode = CurveMode::Nurbs;
+        assert_eq!(polycurve_block_bounds(&curve, true, [1.0; 4], true, [1.0; 4], 0.0, StrokeJoin::Round, StrokeCap::Butt, [0, 0, 40, 40]), Some([7, 7, 33, 33]));
+    }
+    #[test]
+    fn polycurve_ignores_hidden_blocks_and_unions_visible_bounds() {
+        let mut op = NodeOp::poly_curve_default();
+        let NodeOp::PolyCurve { primary_enabled, extra_curves, .. } = &mut op else { unreachable!() };
+        *primary_enabled = false;
+        let mut visible = composition_core::PolyCurveLayer::default();
+        visible.curve = composition_core::PolyData::polygon([[20.0, 20.0], [40.0, 20.0]], false);
+        visible.stroke_width = 2.0;
+        let mut hidden = visible.clone();
+        hidden.curve = composition_core::PolyData::polygon([[70.0, 70.0], [85.0, 70.0]], false);
+        hidden.enabled = false;
+        extra_curves.extend([visible, hidden]);
+        let NodeOp::PolyCurve { curve, primary_enabled, extra_curves, primary_file, fill_enabled, fill, stroke_enabled, stroke, stroke_width, join, cap, .. } = &op else { unreachable!() };
+        let limit = [0, 0, 96, 96];
+        let mut extent = if !*primary_enabled { None } else if primary_file.is_some() { Some(limit) } else { polycurve_block_bounds(curve, *fill_enabled, *fill, *stroke_enabled, *stroke, *stroke_width, *join, *cap, limit) };
+        for block in extra_curves.iter().filter(|block| block.enabled) {
+            extent = union(extent, polycurve_block_bounds(&block.curve, block.fill_enabled, block.fill, block.stroke_enabled, block.stroke, block.stroke_width, block.join, block.cap, limit));
+        }
+        assert_eq!(extent, Some([19, 19, 41, 21]));
     }
     #[test]
     fn crop_union_enlarges_for_shape_outside_input_crop() {
