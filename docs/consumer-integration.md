@@ -17,3 +17,16 @@ Create the new Git repository and commit/push the engine yourself. Then execute 
 For subsequent engine changes: edit/test only this repository, publish a new commit, then run the same binding command with its new SHA and rebuild both hosts. No rendering source in either consumer needs changing unless the public API changes. Each executable links the Rust library statically: replacing the source or updating a lockfile alone does not update an already built binary. This is not a runtime DLL.
 
 The initial app revisions are CC R12.47 and AC-FX-R18. The engine has its own revision label (`composecraft_runtime::SOURCE_REVISION`) for diagnostics. Standalone Viewer/Writer orchestration now lives in `composecraft-runtime::io_pipeline`; the controller reexports `ProjectSettings` and forwards to that library. Algorithms and file/OFX behavior are preserved from R12.46, not rewritten.
+
+## Merge mixed raster/geometry output (R15)
+
+Merge combines raster pixels when raster inputs exist and preserves
+`curves` (`Curves`) and `native.curves` (`NativeCurves`) from both inputs
+in merge order. Source packets containing one `curve` are promoted to
+the multi-curve channel. Curve-only inputs are valid: evaluation
+returns geometry channels without synthesizing a raster buffer.
+The consumer must not infer that a raster channel exists merely from
+the node's static output description; always inspect the packet.
+The mix control at zero suppresses the foreground's geometry, just
+as it suppresses its raster contribution. Native CurveFile data stay
+authored; rasterization remains a separate consumer operation.

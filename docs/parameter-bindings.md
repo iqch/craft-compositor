@@ -9,3 +9,24 @@ AnimCurve is a parameter-only node with no raster ports. Its `time` input is bou
 The resolver is used by the packet execution path, output sizing and nominal-frame file source preparation. The latter must be revisited for multi-frame rendering with one reused executor, especially dynamically bound Reader paths. Parameter resolution is currently per lookup; future work can add a per-render immutable resolved snapshot cache. Existing keyframe animation is evaluated first; a binding overrides the result. Context is inherited by embedded containers; node-to-node bindings are local to a scope.
 
 Check `cargo check --workspace --all-targets --jobs 8`, then `cargo test --workspace --jobs 8`. Added tests in composition-core and composecraft-runtime. The delta was not compiled in the authoring environment.
+
+## Dynamic Ramp / PolyCurve binding projections (R15)
+
+Ramp parameters are enumerated from actual stops: `point_1`, `rgba_1`
+for the start, `point_2`, `rgba_2` for the end, and `point_3`,
+`rgba_3`, etc. for its additional vertices. No synthetic parameters
+are listed for nonexistent stops. An animation or binding targets the
+authored vertex field, not a second copy of its data.
+
+PolyCurve parameters expose independent indexed groups per curve:
+`enabled_N`, `fill_N`, `stroke_N`, `stroke_width_N` (N begins at 1).
+Existing control points in each block have `point_N_M`, `weight_N_M`,
+and `rgba_N_M` when a vertex actually has an RGBA override.
+N identifies the curve block; M identifies its current control point.
+Indexing changes when the user reorders/deletes blocks or vertices.
+Legacy whole-object parameter fields are retained for old scripts.
+
+These synthesized names are projections into the current authored
+operation. They do not persist duplicate vertex arrays. If a vertex
+or block is removed, the name is no longer listed as bindable, and
+existing stale bindings should be discarded by the editor upon commit.

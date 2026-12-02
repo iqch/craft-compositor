@@ -424,16 +424,80 @@ fn parameter_fields(operation: &NodeOp) -> std::collections::BTreeMap<String, se
     if let NodeOp::Ofx { parameters, .. } = operation { return parameters.clone(); }
     let Ok(serde_json::Value::Object(mut fields)) = serde_json::to_value(operation) else { return Default::default(); };
     for name in ["kind", "content", "inputs", "outputs", "plugin_identifier", "plugin_path", "input_names", "parameter_layout", "controls_description"] { fields.remove(name); }
+    match operation {
+        NodeOp::Ramp { gradient, .. } => {
+            for (index, vertex) in std::iter::once(&gradient.start).chain(std::iter::once(&gradient.end)).chain(gradient.vertices.iter()).enumerate() {
+                let i = index + 1;
+                fields.insert(format!("point_{i}"), serde_json::json!(vertex.point));
+                fields.insert(format!("rgba_{i}"), serde_json::json!(vertex.rgba));
+            }
+        }
+        NodeOp::PolyCurve { curve, extra_curves, primary_enabled, fill, stroke, stroke_width, .. } => {
+            for (index, (data, enabled, fill, stroke, width)) in std::iter::once((curve, *primary_enabled, *fill, *stroke, *stroke_width)).chain(extra_curves.iter().map(|block| (&block.curve, block.enabled, block.fill, block.stroke, block.stroke_width))).enumerate() {
+                let i = index + 1;
+                fields.insert(format!("enabled_{i}"), serde_json::json!(enabled));
+                fields.insert(format!("fill_{i}"), serde_json::json!(fill));
+                fields.insert(format!("stroke_{i}"), serde_json::json!(stroke));
+                fields.insert(format!("stroke_width_{i}"), serde_json::json!(width));
+                for (vertex_index, vertex) in data.vertices.iter().enumerate() {
+                    let j = vertex_index + 1;
+                    fields.insert(format!("point_{i}_{j}"), serde_json::json!(vertex.point));
+                    fields.insert(format!("weight_{i}_{j}"), serde_json::json!(vertex.weight));
+                    if let Some(rgba) = vertex.rgba { fields.insert(format!("rgba_{i}_{j}"), serde_json::json!(rgba)); }
+                }
+            }
+        }
+        _ => {}
+    }
     fields.into_iter().collect()
+}
+
+// A synthetic parameter is an addressable projection of an existing authored
+// field. It has no independent storage, so removed vertices/curve blocks also
+// remove their bindings from the current parameter listing.
+fn synthetic_path(operation: &NodeOp, name: &str) -> Option<Vec<String>> {
+    if let NodeOp::Ramp { gradient, .. } = operation {
+        let (property, number) = name.rsplit_once('_')?;
+        if property != "point" && property != "rgba" { return None; }
+        let index = number.parse::<usize>().ok()?.checked_sub(1)?;
+        let mut path = vec!["gradient".into()];
+        if index == 0 { path.push("start".into()); }
+        else if index == 1 { path.push("end".into()); }
+        else if index - 2 < gradient.vertices.len() { path.extend(["vertices".into(), (index - 2).to_string()]); }
+        else { return None; }
+        path.push(property.into());
+        return Some(path);
+    }
+    if let NodeOp::PolyCurve { extra_curves, curve, .. } = operation {
+        let segments: Vec<_> = name.split('_').collect();
+        let (property, block_index, vertex_index) = match segments.as_slice() {
+            ["stroke", "width", block] => ("stroke_width", block.parse::<usize>().ok()?.checked_sub(1)?, None),
+            [property @ ("fill" | "stroke" | "enabled"), block] => (*property, block.parse::<usize>().ok()?.checked_sub(1)?, None),
+            [property @ ("point" | "rgba" | "weight"), block, vertex] => (*property, block.parse::<usize>().ok()?.checked_sub(1)?, Some(vertex.parse::<usize>().ok()?.checked_sub(1)?)),
+            _ => return None,
+        };
+        if block_index > extra_curves.len() { return None; }
+        let mut path = if block_index == 0 { Vec::new() } else { vec!["extra_curves".into(), (block_index - 1).to_string()] };
+        if let Some(vertex) = vertex_index {
+            let data = if block_index == 0 { curve } else { &extra_curves[block_index - 1].curve };
+            if vertex >= data.vertices.len() || (property == "rgba" && data.vertices[vertex].rgba.is_none()) { return None; }
+            path.extend(["curve".into(), "vertices".into(), vertex.to_string(), property.into()]);
+        } else if block_index == 0 && property == "enabled" { path.push("primary_enabled".into()); }
+        else { path.push(property.into()); }
+        return Some(path);
+    }
+    None
 }
 
 fn override_operation(operation: &NodeOp, parameters: &std::collections::BTreeMap<String, serde_json::Value>) -> Result<NodeOp, String> {
     let mut original = serde_json::to_value(operation).map_err(|error| error.to_string())?;
-    let fields = original.as_object_mut().ok_or("node parameters require an object")?;
-    let target = if matches!(operation, NodeOp::Ofx { .. }) { fields.get_mut("parameters").and_then(serde_json::Value::as_object_mut).ok_or("OpenFX parameters must be an object")? } else { fields };
     for (key, value) in parameters {
-        if !target.contains_key(key) { return Err(format!("unknown parameter {key}")); }
-        target.insert(key.clone(), value.clone());
+        let path = synthetic_path(operation, key).unwrap_or_else(|| if matches!(operation, NodeOp::Ofx { .. }) { vec!["parameters".into(), key.clone()] } else { vec![key.clone()] });
+        let mut current = &mut original;
+        for segment in path {
+            current = if let Ok(index) = segment.parse::<usize>() { current.get_mut(index) } else { current.get_mut(segment.as_str()) }.ok_or_else(|| format!("unknown parameter {key}"))?;
+        }
+        *current = value.clone();
     }
     serde_json::from_value::<NodeOp>(original).map_err(|error| error.to_string())
 }
@@ -1744,6 +1808,38 @@ mod container_graph_tests {
         let copy: Graph = serde_json::from_value(serde_json::to_value(&root).unwrap()).unwrap();
         copy.validate().unwrap();
         assert!(copy.scoped(&[outer, nested]).unwrap().node(extra).is_some());
+    }
+}
+
+#[cfg(test)]
+mod node_dynamic_parameters_tests {
+    use super::*;
+
+    #[test]
+    fn ramp_stop_parameters_track_actual_vertex_count_and_apply_independently() {
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::ramp_default(), "Ramp").unwrap();
+        let node = graph.node(id).unwrap();
+        let params = node.parameter_values_at(1);
+        assert!(params.contains_key("point_1") && params.contains_key("rgba_2"));
+        assert!(!params.contains_key("point_3"));
+        let op = override_operation(&node.op, &std::collections::BTreeMap::from([("rgba_2".into(), serde_json::json!([0.1, 0.3, 0.7, 0.5]))])).unwrap();
+        assert!(matches!(op, NodeOp::Ramp { gradient, .. } if gradient.end.rgba == [0.1, 0.3, 0.7, 0.5]));
+        assert!(override_operation(&node.op, &std::collections::BTreeMap::from([("rgba_3".into(), serde_json::json!([1, 1, 1, 1]))])).is_err());
+    }
+
+    #[test]
+    fn polycurve_parameters_are_unique_and_removed_with_blocks() {
+        let mut graph = Graph::new();
+        let mut op = NodeOp::poly_curve_default();
+        if let NodeOp::PolyCurve { extra_curves, .. } = &mut op { extra_curves.push(PolyCurveLayer::default()); }
+        let id = graph.add(op, "PolyCurve").unwrap();
+        let node = graph.node(id).unwrap();
+        let params = node.parameter_values_at(1);
+        assert!(params.contains_key("point_1_1") && params.contains_key("point_2_1") && params.contains_key("stroke_width_2"));
+        assert!(!params.contains_key("point_3_1"));
+        let op = override_operation(&node.op, &std::collections::BTreeMap::from([("point_2_1".into(), serde_json::json!([240.0, 320.0]))])).unwrap();
+        assert!(matches!(op, NodeOp::PolyCurve { extra_curves, .. } if extra_curves[0].curve.vertices[0].point == [240.0, 320.0]));
     }
 }
 
