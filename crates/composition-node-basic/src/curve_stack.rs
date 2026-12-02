@@ -77,12 +77,24 @@ fn file_image(file: &CurveFile, edit: &PolyData, stroke: [f32; 4], region: Regio
             record.curve.colored = edit.colored.clone();
         }
     }
+    authored_image(&file, region)
+}
+
+fn authored_image(file: &CurveFile, region: Region) -> Result<Vec<Pixel>, String> {
     file.validate().map_err(|e| e.to_string())?;
     let mut result = blank(region);
     for record in &file.curves {
         if record.curve.visible { over(&mut result, &render_native(&record.curve, region)?, MergeOperation::Over); }
     }
     for binding in &file.debris { over(&mut result, &debris_image(&file, binding, region)?, MergeOperation::Over); }
+    Ok(result)
+}
+
+/// Full native bundles from a host, including authored pasted subtrees and live Debris.
+/// No PolyData proxy is written over the native controls.
+pub(super) fn render_native_bundles(files: &[CurveFile], region: Region) -> Result<Vec<Pixel>, String> {
+    let mut result = blank(region);
+    for file in files { over(&mut result, &authored_image(file, region)?, MergeOperation::Over); }
     Ok(result)
 }
 

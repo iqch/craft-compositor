@@ -1,9 +1,60 @@
 #![forbid(unsafe_code)]
 
 use composition_core::{BoundaryMode, Node, NodeOp, Pixel};
-use composition_node_api::{raster_output, Channel, NodeKernel, OutputDescription, Packet, Raster, RasterFormat, RenderRequest, UpstreamRequests, RASTER_CHANNEL};
+use composition_node_api::{raster_output, Channel, ChannelContract, ChannelDescription, NodeKernel, OutputDescription, Packet, Raster, RasterFormat, RenderRequest, UpstreamRequests, RASTER_CHANNEL, RASTER_INFO_CHANNEL, NATIVE_CURVES_CHANNEL};
 
 pub struct ReadKernel;
+/// Explicitly typed host boundary: combined, raster only, native curves only.
+pub struct ExternalSourceKernel;
+
+impl NodeKernel for ExternalSourceKernel {
+    fn output_descriptions(&self, node: &Node) -> Vec<OutputDescription> {
+        let native = ChannelDescription { name: NATIVE_CURVES_CHANNEL.into(), contract: ChannelContract::NativeCurves };
+        let mut combined = raster_output(&node.outputs[0].name, RasterFormat::rgba32f(None));
+        combined.channels.push(native.clone());
+        let raster = raster_output(&node.outputs[1].name, RasterFormat::rgba32f(None));
+        let curves = OutputDescription { name: node.outputs[2].name.clone(), channels: vec![native] };
+        vec![combined, raster, curves]
+    }
+
+    fn evaluate(&self, node: &Node, output: usize, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
+        if !matches!(node.op, NodeOp::ExternalSource) { return Err("ExternalSource kernel received another node kind".into()); }
+        if output == 2 {
+            let files = upstream.external_curves(node.id, request)?.ok_or_else(|| format!("ExternalSource {} has no native curves for frame {}", node.id, request.frame))?;
+            let mut packet = Packet::new();
+            packet.insert(NATIVE_CURVES_CHANNEL, Channel::NativeCurves(files))?;
+            return Ok(packet);
+        }
+        if output > 2 { return Err(format!("ExternalSource {} has no output {output}", node.id)); }
+        let source = upstream.external(node.id, request)?.ok_or_else(|| format!("ExternalSource {} is not available for frame {}", node.id, request.frame))?;
+        let raster = source.channel(RASTER_CHANNEL).or_else(|| source.channel("RGBA"));
+        if output == 1 {
+            let mut packet = Packet::new();
+            let Some(Channel::Raster(image)) = raster else { return Err(format!("ExternalSource {} has no raster for frame {}", node.id, request.frame)); };
+            packet.insert(RASTER_CHANNEL, Channel::Raster(image.clone()))?;
+            if let Some(Channel::RasterInfo(info)) = source.channel(RASTER_INFO_CHANNEL) { packet.insert(RASTER_INFO_CHANNEL, Channel::RasterInfo(info.clone()))?; }
+            return Ok(packet);
+        }
+        let mut packet = Packet::new();
+        for (name, channel) in source.channels() {
+            if name == "RGBA" { continue; }
+            packet.insert(name.clone(), channel.clone())?;
+        }
+        if packet.channel(RASTER_CHANNEL).is_none() {
+            if let Some(Channel::Raster(image)) = raster { packet.insert(RASTER_CHANNEL, Channel::Raster(image.clone()))?; }
+        }
+        if packet.channel(NATIVE_CURVES_CHANNEL).is_none() {
+            if let Some(curves) = upstream.external_curves(node.id, request)? {
+                packet.insert(NATIVE_CURVES_CHANNEL, Channel::NativeCurves(curves))?;
+            }
+        }
+        if packet.channel(RASTER_CHANNEL).is_none() && packet.channel(NATIVE_CURVES_CHANNEL).is_none() {
+            return Err(format!("ExternalSource {} provided neither raster nor curves", node.id));
+        }
+        Ok(packet)
+    }
+}
+
 pub struct WriteKernel;
 pub struct ViewerKernel;
 
@@ -103,6 +154,40 @@ impl NodeKernel for WriteKernel {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn external_source_outputs_keep_curves_and_raster_independent() {
+        use super::*;
+        use composition_core::{Graph, NodeOp};
+        use composition_node_api::{Region, UpstreamRequests};
+        use std::sync::Arc;
+
+        struct Mixed;
+        impl UpstreamRequests for Mixed {
+            fn input(&self, _slot: usize, _request: RenderRequest) -> Result<Arc<Packet>, String> { Err("not connected".into()) }
+            fn external(&self, _node: u64, request: RenderRequest) -> Result<Option<Arc<Packet>>, String> {
+                let mut packet = Packet::new();
+                packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, vec![Pixel::from_straight([0.7, 0.4, 0.2, 0.0])])?))?;
+                Ok(Some(Arc::new(packet)))
+            }
+            fn external_curves(&self, _node: u64, _request: RenderRequest) -> Result<Option<Arc<Vec<craft_nurbs::CurveFile>>>, String> { Ok(Some(Arc::new(vec![]))) }
+            fn input_output_description(&self, _slot: usize) -> Result<Option<OutputDescription>, String> { Ok(None) }
+        }
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::ExternalSource, "Source").unwrap();
+        let node = graph.node(source).unwrap();
+        let request = RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, frame: 7, canvas: (1, 1) };
+        let kernel = ExternalSourceKernel;
+        let combined = kernel.evaluate(node, 0, request, &Mixed).unwrap();
+        assert!(combined.raster(RASTER_CHANNEL).is_ok());
+        assert!(matches!(combined.channel(NATIVE_CURVES_CHANNEL), Some(Channel::NativeCurves(_))));
+        let raster = kernel.evaluate(node, 1, request, &Mixed).unwrap();
+        assert!(raster.raster(RASTER_CHANNEL).is_ok());
+        assert!(raster.channel(NATIVE_CURVES_CHANNEL).is_none());
+        let curves = kernel.evaluate(node, 2, request, &Mixed).unwrap();
+        assert!(curves.channel(RASTER_CHANNEL).is_none());
+        assert!(matches!(curves.channel(NATIVE_CURVES_CHANNEL), Some(Channel::NativeCurves(_))));
+    }
+
     use super::*;
 
     #[test]

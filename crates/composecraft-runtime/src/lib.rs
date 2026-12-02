@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-use composition_core::{BoundaryMode, Frame, Graph, JsonGraphAdapter, NodeId, NodeOp, Pixel, PreparedGraph, RenderSettings};
+use composition_core::{Frame, Graph, JsonGraphAdapter, NodeId, NodeOp, Pixel, PreparedGraph, RenderSettings};
 use composition_engine::PacketExecutor;
-use composition_node_api::{Channel, ExternalSource, Packet, Raster, RasterFormat, Region, RenderRequest, RASTER_CHANNEL};
+use composition_node_api::{Channel, ExternalSource, Packet, Raster, RasterFormat, Region, RenderRequest, RASTER_CHANNEL, NATIVE_CURVES_CHANNEL};
+use craft_nurbs::CurveFile;
 use composition_io_files::FileSource;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -48,7 +49,7 @@ pub struct Boundaries {
 
 pub fn template(width: u32, height: u32) -> Result<Value, String> {
     let mut graph = Graph::new();
-    let reader = graph.add(NodeOp::Read { filename: "$ANICRAFT_LAYER".into(), first_frame: -99999, last_frame: 99999, before: BoundaryMode::Hold, after: BoundaryMode::Hold }, INPUT_NAME).map_err(|error| error.to_string())?;
+    let reader = graph.add(NodeOp::ExternalSource, INPUT_NAME).map_err(|error| error.to_string())?;
     let writer = graph.add(NodeOp::Write { filename: String::new(), first_frame: -99999, last_frame: 99999, frame_increment: 1, format: None, force_resolution: true, roi_rows: 16, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear }, OUTPUT_NAME).map_err(|error| error.to_string())?;
     graph.connect(reader, writer, 0).map_err(|error| error.to_string())?;
     let viewer = graph.add(NodeOp::Viewer, "Viewer").map_err(|error| error.to_string())?;
@@ -68,12 +69,12 @@ pub fn template(width: u32, height: u32) -> Result<Value, String> {
 
 pub fn validate_script(data: &Value) -> Result<(PreparedGraph, Boundaries), String> {
     let script = JsonGraphAdapter.prepare_value(data.clone())?;
-    let readers: Vec<_> = script.graph.nodes().iter().filter(|node| node.name == INPUT_NAME && matches!(&node.op, NodeOp::Read { .. } | NodeOp::ImageInput)).collect();
+    let readers: Vec<_> = script.graph.nodes().iter().filter(|node| node.name == INPUT_NAME && matches!(&node.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ExternalSource)).collect();
     let writers: Vec<_> = script.graph.nodes().iter().filter(|node| matches!(&node.op, NodeOp::Write { .. } | NodeOp::Output)).collect();
     if readers.len() != 1 || writers.len() != 1 { return Err("embedded effects require one AC_LAYER input and one AC_RESULT output".into()); }
     let (reader, writer) = (readers[0], writers[0]);
     if writer.name != OUTPUT_NAME { return Err("embedded effect output must be AC_RESULT".into()); }
-    if script.graph.nodes().iter().any(|node| node.id != reader.id && (node.name == INPUT_NAME || matches!(&node.op, NodeOp::ImageInput))) {
+    if script.graph.nodes().iter().any(|node| node.id != reader.id && (node.name == INPUT_NAME || matches!(&node.op, NodeOp::ImageInput | NodeOp::ExternalSource))) {
         return Err("only AC_LAYER may be an external image input; additional file Readers are supported".into());
     }
     if script.render.output != writer.id { return Err("embedded effect output must be AC_RESULT".into()); }
@@ -85,13 +86,23 @@ pub fn validate_script(data: &Value) -> Result<(PreparedGraph, Boundaries), Stri
 struct LayerSource {
     reader: Option<NodeId>,
     frame: Arc<Frame>,
+    native_curves: Arc<Vec<CurveFile>>,
     files: FileSource,
 }
 
 impl ExternalSource for LayerSource {
     fn supports_parallel_roi(&self) -> bool { true }
     fn for_graph(&self, graph: Arc<Graph>) -> Option<Arc<dyn ExternalSource>> {
-        Some(Arc::new(Self { reader: None, frame: Arc::clone(&self.frame), files: FileSource::new(graph) }))
+        Some(Arc::new(Self { reader: None, frame: Arc::clone(&self.frame), native_curves: Arc::clone(&self.native_curves), files: FileSource::new(graph) }))
+    }
+
+    fn read_curves(&self, node: NodeId, _frame: i32) -> Result<Option<Arc<Vec<CurveFile>>>, String> {
+        if self.reader == Some(node) { return Ok(Some(Arc::clone(&self.native_curves))); }
+        Ok(None)
+    }
+
+    fn describe_native_curves(&self, node: NodeId) -> Result<bool, String> {
+        Ok(self.reader == Some(node) && !self.native_curves.is_empty())
     }
 
     fn describe_raster(&self, node: NodeId) -> Result<Option<RasterFormat>, String> {
@@ -113,6 +124,8 @@ impl ExternalSource for LayerSource {
         }
         let mut packet = Packet::new();
         packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
+        // The combined output always exposes both typed channels, even with no curves.
+        packet.insert(NATIVE_CURVES_CHANNEL, Channel::NativeCurves(Arc::clone(&self.native_curves)))?;
         Ok(Some(packet))
     }
 }
@@ -130,17 +143,24 @@ pub fn render(script: &Value, width: u32, height: u32, frame: i32, premultiplied
 pub fn render_with_metadata(script: &Value, width: u32, height: u32, frame: i32, premultiplied_rgba: &[[f32; 4]]) -> Result<RenderOutput, String> {
     let (prepared, boundary) = validate_script(script)?;
     let context = prepared.context_node_at(frame)?;
-    render_prepared_layer(prepared, boundary, width, height, frame, context, premultiplied_rgba)
+    render_prepared_layer(prepared, boundary, width, height, frame, context, premultiplied_rgba, &[])
 }
 
 pub fn render_with_metadata_and_context(script: &Value, width: u32, height: u32, render_frame: i32, context: &ContextNode, premultiplied_rgba: &[[f32; 4]]) -> Result<RenderOutput, String> {
     let (prepared, boundary) = validate_script(script)?;
-    render_prepared_layer(prepared, boundary, width, height, render_frame, context.clone(), premultiplied_rgba)
+    render_prepared_layer(prepared, boundary, width, height, render_frame, context.clone(), premultiplied_rgba, &[])
 }
 
-fn render_prepared_layer(mut prepared: PreparedGraph, boundary: Boundaries, width: u32, height: u32, frame: i32, context: ContextNode, premultiplied_rgba: &[[f32; 4]]) -> Result<RenderOutput, String> {
+/// Preserve native geometry alongside the raster at the embedded AC_LAYER reader.
+/// The files are validated before execution; no geometry is baked into pixels.
+pub fn render_with_native_curves_and_context(script: &Value, width: u32, height: u32, render_frame: i32, context: &ContextNode, premultiplied_rgba: &[[f32; 4]], native_curves: &[CurveFile]) -> Result<RenderOutput, String> {
+    let (prepared, boundary) = validate_script(script)?;
+    render_prepared_layer(prepared, boundary, width, height, render_frame, context.clone(), premultiplied_rgba, native_curves)
+}
+
+fn render_prepared_layer(mut prepared: PreparedGraph, boundary: Boundaries, width: u32, height: u32, frame: i32, context: ContextNode, premultiplied_rgba: &[[f32; 4]], native_curves: &[CurveFile]) -> Result<RenderOutput, String> {
     prepared.graph.set_context_override(context);
-    let result = render_branch(&prepared.graph, boundary.writer, width, height, frame, premultiplied_rgba)?;
+    let result = render_branch_with_native_curves(&prepared.graph, boundary.writer, width, height, frame, premultiplied_rgba, native_curves)?;
     let count = (width as usize).checked_mul(height as usize).ok_or("image allocation overflow")?;
     let mut pixels = vec![[0.0; 4]; count];
     let copy_width = result.image.width.min(width) as usize;
@@ -162,6 +182,10 @@ pub struct BranchOutput {
 }
 
 pub fn render_branch(graph: &Graph, output: NodeId, width: u32, height: u32, frame: i32, premultiplied_rgba: &[[f32; 4]]) -> Result<BranchOutput, String> {
+    render_branch_with_native_curves(graph, output, width, height, frame, premultiplied_rgba, &[])
+}
+
+pub fn render_branch_with_native_curves(graph: &Graph, output: NodeId, width: u32, height: u32, frame: i32, premultiplied_rgba: &[[f32; 4]], native_curves: &[CurveFile]) -> Result<BranchOutput, String> {
     let mut node = output;
     let mut port = 0;
     loop {
@@ -170,7 +194,7 @@ pub fn render_branch(graph: &Graph, output: NodeId, width: u32, height: u32, fra
         node = instance.inputs.first().copied().flatten().ok_or("preview output has no input")?;
         port = instance.input_outputs.first().copied().unwrap_or(0);
     }
-    let executor = layer_executor(graph, node, width, height, frame, premultiplied_rgba)?;
+    let executor = layer_executor_with_native_curves(graph, node, width, height, frame, premultiplied_rgba, native_curves)?;
     let [w,h] = executor.native_raster_size(node, port)?;
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 67_108_864 { return Err("branch raster exceeds pixel limit".into()); }
     let region = Region { x: 0, y: 0, width: w, height: h };
@@ -179,10 +203,16 @@ pub fn render_branch(graph: &Graph, output: NodeId, width: u32, height: u32, fra
 }
 
 fn layer_executor(graph: &Graph, node: NodeId, width: u32, height: u32, frame: i32, premultiplied_rgba: &[[f32; 4]]) -> Result<PacketExecutor, String> {
+    layer_executor_with_native_curves(graph, node, width, height, frame, premultiplied_rgba, &[])
+}
+
+fn layer_executor_with_native_curves(graph: &Graph, node: NodeId, width: u32, height: u32, frame: i32, premultiplied_rgba: &[[f32; 4]], native_curves: &[CurveFile]) -> Result<PacketExecutor, String> {
+    if native_curves.len() > 1024 { return Err("too many native CurveFile sources".into()); }
+    for file in native_curves { file.validate().map_err(|e| e.to_string())?; }
     let count = (width as usize).checked_mul(height as usize).ok_or("image allocation overflow")?;
     if count != premultiplied_rgba.len() || width == 0 || height == 0 || count > 67_108_864 { return Err("input surface dimensions do not match pixel buffer".into()); }
     if premultiplied_rgba.iter().flatten().any(|channel| !channel.is_finite()) { return Err("input surface has non-finite pixels".into()); }
-    let reader = graph.nodes().iter().find(|node| node.name == INPUT_NAME && matches!(node.op, NodeOp::Read { .. } | NodeOp::ImageInput)).ok_or("AC_LAYER is missing")?.id;
+    let reader = graph.nodes().iter().find(|node| node.name == INPUT_NAME && matches!(node.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ExternalSource)).ok_or("AC_LAYER is missing")?.id;
     let mut settings = RenderSettings::for_output(node, width, height);
     settings.frame = frame;
     settings.first_frame = frame;
@@ -197,12 +227,28 @@ fn layer_executor(graph: &Graph, node: NodeId, width: u32, height: u32, frame: i
         reader: Some(reader),
         frame: Arc::new(Frame { width, height, pixels: premultiplied_rgba.iter().map(|rgba| Pixel { rgba: *rgba }).collect() }),
         files: FileSource::new(Arc::new(reader_graph)),
+        native_curves: Arc::new(native_curves.to_vec()),
     };
     PacketExecutor::new(Arc::new(prepared), Arc::new(source))
 }
 
 pub fn request_layer_data(graph: &Graph, node: NodeId, port: usize, width: u32, height: u32, frame: i32, premultiplied_rgba: &[[f32; 4]]) -> Result<Arc<Packet>, String> {
     layer_executor(graph, node, width, height, frame, premultiplied_rgba)?.request_data_frame(node, port, frame)
+}
+
+/// Request both raster and authored native geometry from one graph output.
+pub fn request_layer_data_with_native_curves(graph: &Graph, node: NodeId, port: usize, width: u32, height: u32, frame: i32, premultiplied_rgba: &[[f32; 4]], native_curves: &[CurveFile]) -> Result<Arc<Packet>, String> {
+    let executor = layer_executor_with_native_curves(graph, node, width, height, frame, premultiplied_rgba, native_curves)?;
+    let descriptions = executor.output_descriptions(node)?;
+    let description = descriptions.get(port).ok_or_else(|| format!("node {node} has no output {port}"))?;
+    if !description.channels.iter().any(|channel| channel.name == RASTER_CHANNEL) {
+        return executor.request_data_frame(node, port, frame);
+    }
+    let [raster_width, raster_height] = executor.native_raster_size(node, port)?;
+    if raster_width == 0 || raster_height == 0 || u64::from(raster_width) * u64::from(raster_height) > 67_108_864 {
+        return Err("layer raster exceeds pixel limit".into());
+    }
+    executor.request_native_frame(node, port, frame, Region { x: 0, y: 0, width: raster_width, height: raster_height })
 }
 
 pub fn crop_for_viewer(result: BranchOutput) -> Result<(Frame, [u32; 4]), String> {
@@ -262,6 +308,47 @@ pub fn decode_float_raster(bytes: &[u8]) -> Result<(u32,u32,i32,Vec<[f32;4]>), S
 
 #[cfg(test)]
 mod tests {
+    use composition_core::BoundaryMode;
+
+    #[test]
+    fn embedded_reader_exposes_native_curves_and_pixels_in_the_same_packet() {
+        use craft_nurbs::{CurveFile, color::{Color, Paint}, geom::Affine, model::{Appearance, Curve, StrokeStyle}};
+        let mut graph = composition_core::Graph::new();
+        let reader = graph.add(composition_core::NodeOp::ImageInput, super::INPUT_NAME).unwrap();
+        let shape = composition_core::PolyData::default();
+        let path = shape.native_path([1.0; 4]).unwrap();
+        let curve = Curve { path, xf: Affine::IDENTITY, appearance: Appearance { fill: Paint::None, stroke: StrokeStyle::new(Paint::solid(Color::WHITE), 2.0) }, colored: None, opacity: 1.0, visible: true };
+        let file = CurveFile::new(curve);
+        let packet = super::request_layer_data_with_native_curves(&graph, reader, 0, 2, 2, 1, &[[0.1, 0.2, 0.3, 1.0]; 4], &[file.clone()]).unwrap();
+        let raster = packet.raster(composition_node_api::RASTER_CHANNEL).unwrap();
+        assert_eq!(raster.region, composition_node_api::Region { x: 0, y: 0, width: 2, height: 2 });
+        assert_eq!(raster.pixels.len(), 4);
+        assert!(raster.pixels.iter().all(|pixel| pixel.rgba == [0.1, 0.2, 0.3, 1.0]));
+        assert!(matches!(packet.channel(composition_node_api::NATIVE_CURVES_CHANNEL), Some(composition_node_api::Channel::NativeCurves(values)) if values.as_slice() == &[file]));
+    }
+
+    #[test]
+    fn external_source_three_ports_preserve_raster_and_curves() {
+        use craft_nurbs::{CurveFile, color::{Color, Paint}, geom::Affine, model::{Appearance, Curve, StrokeStyle}};
+        use composition_node_api::{Channel, NATIVE_CURVES_CHANNEL, RASTER_CHANNEL};
+        let mut graph = composition_core::Graph::new();
+        let source = graph.add(composition_core::NodeOp::ExternalSource, super::INPUT_NAME).unwrap();
+        let path = composition_core::PolyData::default().native_path([1.0; 4]).unwrap();
+        let curve = Curve { path, xf: Affine::IDENTITY, appearance: Appearance { fill: Paint::None, stroke: StrokeStyle::new(Paint::solid(Color::WHITE), 2.0) }, colored: None, opacity: 1.0, visible: true };
+        let file = CurveFile::new(curve);
+        let pixels = [[0.1, 0.2, 0.3, 1.0], [0.2, 0.1, 0.4, 0.7], [0.3, 0.4, 0.1, 0.5], [0.6, 0.5, 0.4, 1.0]];
+        let combined = super::request_layer_data_with_native_curves(&graph, source, 0, 2, 2, 4, &pixels, std::slice::from_ref(&file)).unwrap();
+        let returned_pixels = combined.raster(RASTER_CHANNEL).unwrap().pixels.iter().map(|pixel| pixel.rgba).collect::<Vec<_>>();
+        assert_eq!(returned_pixels.as_slice(), pixels.as_slice());
+        assert!(matches!(combined.channel(NATIVE_CURVES_CHANNEL), Some(Channel::NativeCurves(curves)) if curves.as_slice() == &[file.clone()]));
+        let raster = super::request_layer_data_with_native_curves(&graph, source, 1, 2, 2, 4, &pixels, std::slice::from_ref(&file)).unwrap();
+        assert_eq!(raster.raster(RASTER_CHANNEL).unwrap().pixels.len(), 4);
+        assert!(raster.channel(NATIVE_CURVES_CHANNEL).is_none());
+        let curves = super::request_layer_data_with_native_curves(&graph, source, 2, 2, 2, 4, &pixels, std::slice::from_ref(&file)).unwrap();
+        assert!(curves.channel(RASTER_CHANNEL).is_none());
+        assert!(matches!(curves.channel(NATIVE_CURVES_CHANNEL), Some(Channel::NativeCurves(curves)) if curves.as_slice() == &[file]));
+    }
+
     #[test]
     fn embedded_context_api_preserves_legacy_pass_through_and_script() {
         let script = super::template(2, 2).unwrap();
@@ -295,6 +382,8 @@ mod tests {
     fn template_has_locked_single_source_and_sink() {
         let data = template(16, 12).unwrap();
         let (prepared, boundaries) = validate_script(&data).unwrap();
+        assert!(matches!(prepared.graph.node(boundaries.reader).unwrap().op, NodeOp::ExternalSource));
+        assert_eq!(prepared.graph.node(boundaries.reader).unwrap().outputs.len(), 3);
         assert_ne!(boundaries.reader, boundaries.writer);
         assert_eq!(prepared.graph.nodes().len(), 3);
         assert_eq!(prepared.render.output, boundaries.writer);

@@ -121,6 +121,8 @@ pub enum NodeOp {
     SdfMeta { inputs: usize, weights: Vec<f64>, radius: f64, threshold: f64, detail: u16, #[serde(flatten)] options: GeneratorOptions },
     Pan { #[serde(default)] zoom_origin: [f32; 2], #[serde(default)] zoom: f32, #[serde(default)] zoom_neutral: f32, #[serde(default, rename = "move")] move_by: [f32; 2] },
     ImageInput,
+    /// Named application-host source with independent combined/raster/curve outputs.
+    ExternalSource,
     Read { filename: String, first_frame: i32, last_frame: i32, before: BoundaryMode, after: BoundaryMode },
     Exposure { stops: f32 },
     AnimCurve { time: f64, splines: Vec<AnimSpline> },
@@ -250,7 +252,7 @@ impl NodeOp {
 
     pub fn input_count(&self) -> usize {
         match self {
-            Self::Solid { .. } | Self::ImageInput | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
+            Self::Solid { .. } | Self::ImageInput | Self::ExternalSource | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
             Self::Background { .. } | Self::Checkerboard { .. } => 1,
             Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } => 2,
             Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } | Self::SdfMeta { inputs, .. } => *inputs,
@@ -375,6 +377,14 @@ pub struct ReferenceOrigin {
 }
 
 fn ensure_drawing_output(op: &NodeOp, outputs: &mut Vec<OutputPort>) {
+    if matches!(op, NodeOp::ExternalSource) {
+        *outputs = vec![
+            OutputPort { name: "Raster + Curves".into(), kind: OutputKind::Image },
+            OutputPort { name: "Raster".into(), kind: OutputKind::RgbaImage },
+            OutputPort { name: "Curves".into(), kind: OutputKind::Curve },
+        ];
+        return;
+    }
     if matches!(op, NodeOp::PolyCurve { .. } | NodeOp::Ramp { .. } | NodeOp::CurveRegion { .. } | NodeOp::SdfMeta { .. }) {
         *outputs = vec![OutputPort { name: "raster".into(), kind: OutputKind::RgbaImage }];
         if matches!(op, NodeOp::PolyCurve { .. }) { outputs.push(OutputPort { name: "curve".into(), kind: OutputKind::Curve }); }
@@ -619,6 +629,9 @@ impl Graph {
                 node.animation.remove("weights");
             } else { return Err(Error::Invalid("new operation has a different input count".into())); }
         }
+        if matches!(node.op, NodeOp::ExternalSource) && !matches!(op, NodeOp::ExternalSource) {
+            node.outputs = default_output_ports();
+        }
         if matches!(&op, NodeOp::Viewer | NodeOp::AnimCurve { .. }) {
             node.outputs.clear();
         } else if node.outputs.is_empty() {
@@ -724,6 +737,7 @@ impl Graph {
         replacement.inputs.resize(new_count, None);
         replacement.input_outputs.resize(new_count, 0);
         if matches!(&replacement.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) && !matches!(&op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. } | NodeOp::Container { .. }) { replacement.outputs.truncate(1); }
+        if matches!(&replacement.op, NodeOp::ExternalSource) && !matches!(&op, NodeOp::ExternalSource) { replacement.outputs = default_output_ports(); }
         if matches!(&op, NodeOp::Viewer | NodeOp::AnimCurve { .. }) {
             replacement.outputs.clear();
         } else if replacement.outputs.is_empty() {
@@ -997,6 +1011,7 @@ impl Graph {
                 return Err(Error::Invalid("zero or duplicate node ID".into()));
             }
             node.op.validate()?;
+            if matches!(node.op, NodeOp::ExternalSource) && node.outputs != vec![OutputPort { name: "Raster + Curves".into(), kind: OutputKind::Image }, OutputPort { name: "Raster".into(), kind: OutputKind::RgbaImage }, OutputPort { name: "Curves".into(), kind: OutputKind::Curve }] { return Err(Error::Invalid("ExternalSource must have exactly three standard outputs".into())); }
             if matches!(node.op, NodeOp::AnimCurve { .. }) && !node.outputs.is_empty() { return Err(Error::Invalid("AnimCurve has no raster ports".into())); }
             if let NodeOp::Container { inputs, outputs, content } = &node.op {
                 let nested = Self::from_container_content(content)?;
@@ -1136,6 +1151,24 @@ impl std::error::Error for Error {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn external_source_round_trips_with_three_typed_outputs() {
+        use super::*;
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::ExternalSource, "From AniCraft").unwrap();
+        let node = graph.node(id).unwrap();
+        assert_eq!(node.inputs.len(), 0);
+        assert_eq!(node.outputs.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["Raster + Curves", "Raster", "Curves"]);
+        assert_eq!(node.outputs[2].kind, OutputKind::Curve);
+        let saved = serde_json::to_string(&graph).unwrap();
+        let loaded: Graph = serde_json::from_str(&saved).unwrap();
+        loaded.validate().unwrap();
+        assert!(matches!(loaded.node(id).unwrap().op, NodeOp::ExternalSource));
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect_output(id, 1, viewer, 0).unwrap();
+        assert_eq!(graph.node(viewer).unwrap().input_outputs[0], 1);
+    }
+
     #[test]
     fn legacy_single_socket_polycurve_is_migrated_without_reconnecting_source() {
         let mut graph = Graph::new();

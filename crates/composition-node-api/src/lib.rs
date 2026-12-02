@@ -9,6 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const RASTER_CHANNEL: &str = "raster";
 pub const CURVE_CHANNEL: &str = "curve";
 pub const CURVES_CHANNEL: &str = "curves";
+/// Authored native CN.007 documents, not flattened evaluated contours.
+pub const NATIVE_CURVES_CHANNEL: &str = "native.curves";
 pub const RAMP_CHANNEL: &str = "ramp";
 pub const DIRTY_CHANNEL: &str = "dirty";
 pub const SIZE_CHANNEL: &str = "size";
@@ -38,6 +40,7 @@ pub enum ChannelContract {
     RasterInfo,
     Curve,
     Curves,
+    NativeCurves,
     Spline,
     Ramp,
     Static,
@@ -51,7 +54,7 @@ impl ChannelContract {
     pub fn data_family(&self) -> Option<&'static str> {
         match self {
             Self::Raster(_) | Self::RasterInfo => Some("raster"),
-            Self::Curve | Self::Curves => Some("curve"),
+            Self::Curve | Self::Curves | Self::NativeCurves => Some("curve"),
             Self::Spline => Some("spline"),
             Self::Ramp => Some("ramp"),
             Self::Static => Some("static"),
@@ -149,6 +152,9 @@ pub enum Channel {
     RasterInfo(RasterInfo),
     Curve(Arc<composition_core::PolyData>),
     Curves(Arc<Vec<composition_core::PolyData>>),
+    /// Full authored CurveFile bundles, evaluated by the host at a particular frame.
+    /// RGB at zero alpha is never destroyed by a premultiplication step here.
+    NativeCurves(Arc<Vec<craft_nurbs::CurveFile>>),
     Spline(Arc<composition_core::SplineData>),
     Ramp(Arc<composition_core::RampOutput>),
     Static(Value),
@@ -226,6 +232,7 @@ impl Packet {
             let content = match channel {
                 Channel::Raster(raster) => raster.pixels.len().saturating_mul(std::mem::size_of::<Pixel>()),
                 Channel::RasterInfo(info) => info.format.components.iter().map(String::len).sum::<usize>() + 128,
+                Channel::NativeCurves(values) => values.iter().map(|file| file.curves.len().saturating_mul(1024).saturating_add(file.debris.len().saturating_mul(512))).sum(),
                 Channel::Curves(values) => values.iter().map(|value| value.vertices.len().saturating_mul(std::mem::size_of::<composition_core::PolyVertex>() * 4) + value.name.len() + 128).sum(),
                 Channel::Curve(value) => value.vertices.len().saturating_mul(std::mem::size_of::<composition_core::PolyVertex>() * 4) + value.name.len() + 128,
                 Channel::Spline(value) => value.profile.points.len().saturating_mul(std::mem::size_of::<[f64; 2]>()) + 32,
@@ -294,6 +301,15 @@ pub trait UpstreamRequests {
     fn input(&self, slot: usize, request: RenderRequest) -> Result<Arc<Packet>, String>;
     fn input_curve_data(&self, slot: usize, request: RenderRequest) -> Result<Arc<Packet>, String> { self.input(slot, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request }) }
     fn external(&self, node: NodeId, request: RenderRequest) -> Result<Option<Arc<Packet>>, String>;
+    /// Metadata-only path, avoiding raster ROI/blocking when Curves output is requested.
+    fn external_curves(&self, node: NodeId, request: RenderRequest) -> Result<Option<Arc<Vec<craft_nurbs::CurveFile>>>, String> {
+        let packet = self.external(node, request)?;
+        Ok(match packet.as_ref().and_then(|p| p.channel(NATIVE_CURVES_CHANNEL)) {
+            Some(Channel::NativeCurves(values)) => Some(Arc::clone(values)),
+            _ => None,
+        })
+    }
+
     fn input_output_description(&self, slot: usize) -> Result<Option<OutputDescription>, String>;
     fn context_node(&self, _request: RenderRequest) -> Result<ContextNode, String> { Err("Context is unavailable in this upstream adapter".into()) }
     fn generation(&self) -> u64 { 0 }
@@ -316,8 +332,14 @@ pub trait ExternalSource: Send + Sync {
     fn supports_parallel_roi(&self) -> bool { false }
 
     fn read(&self, node: NodeId, request: RenderRequest) -> Result<Option<Packet>, String>;
+    /// Read independently of raster; useful for a curves-only external source.
+    fn read_curves(&self, _node: NodeId, _frame: i32) -> Result<Option<Arc<Vec<craft_nurbs::CurveFile>>>, String> { Ok(None) }
+
 
     fn for_graph(&self, _graph: Arc<Graph>) -> Option<Arc<dyn ExternalSource>> { None }
+
+    /// Whether the named reader can provide full authored native curve bundles.
+    fn describe_native_curves(&self, _node: NodeId) -> Result<bool, String> { Ok(false) }
 
     fn describe_raster(&self, _node: NodeId) -> Result<Option<RasterFormat>, String> {
         Ok(None)
@@ -336,6 +358,14 @@ impl ExternalSource for EmptySource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_geometry_channel_is_distinct_from_legacy_polygons() {
+        let mut packet = Packet::new();
+        packet.insert(NATIVE_CURVES_CHANNEL, Channel::NativeCurves(Arc::new(Vec::new()))).unwrap();
+        assert!(matches!(packet.channel(NATIVE_CURVES_CHANNEL), Some(Channel::NativeCurves(items)) if items.is_empty()));
+        assert_eq!(ChannelContract::NativeCurves.data_family(), Some("curve"));
+    }
 
     #[test]
     fn named_channels_reject_duplicates_and_preserve_types() {

@@ -2,7 +2,7 @@
 
 use composition_core::NodeOp;
 use composition_node_api::NodeKernel;
-use composition_node_io::{ReadKernel, ViewerKernel, WriteKernel};
+use composition_node_io::{ReadKernel, ExternalSourceKernel, ViewerKernel, WriteKernel};
 use composition_node_basic::BasicKernel;
 use composition_node_pan::PanKernel;
 use composition_node_grade::GradeKernel;
@@ -35,6 +35,7 @@ impl NodeRegistry {
         for kind in ["background", "checkerboard", "solid", "fit", "crop", "shape", "ramp", "poly_curve", "curve_region", "sdf_meta", "placeholder", "container"] {
             registry.register(kind, Arc::clone(&basic));
         }
+        registry.register("external_source", Arc::new(ExternalSourceKernel));
         registry.register("pan", Arc::new(PanKernel));
         registry.register("viewer", Arc::new(ViewerKernel));
         registry.register("write", Arc::new(WriteKernel));
@@ -87,6 +88,7 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::CurveRegion { .. } => "curve_region",
         NodeOp::SdfMeta { .. } => "sdf_meta",
         NodeOp::ImageInput => "image_input",
+        NodeOp::ExternalSource => "external_source",
         NodeOp::Read { .. } => "read",
         NodeOp::Exposure { .. } => "exposure",
         NodeOp::AnimCurve { .. } => "anim_curve",

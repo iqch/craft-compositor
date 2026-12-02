@@ -65,6 +65,10 @@ pub trait RegionSource: Send + Sync {
 
     fn read_region(&self, node: NodeId, region: ImageRegion, canvas: (u32, u32)) -> Result<Option<Arc<Frame>>, String>;
 
+    /// Immutable native CN.007 snapshots for the requested render frame.
+    /// This side channel is independent of the raster ROI and may be empty.
+    fn read_native_curves(&self, _node: NodeId, _frame: i32) -> Result<Option<Arc<Vec<craft_nurbs::CurveFile>>>, String> { Ok(None) }
+
     fn describe_raster(&self, _node: NodeId) -> Result<Option<RasterFormat>, String> {
         Ok(None)
     }
@@ -202,7 +206,7 @@ fn collect_source_nodes(graph: &Graph, output: NodeId) -> Result<Vec<NodeId>, St
             return Ok(());
         }
         match &node.op {
-            NodeOp::ImageInput | NodeOp::Read { .. } => result.push(id),
+            NodeOp::ImageInput | NodeOp::ExternalSource | NodeOp::Read { .. } => result.push(id),
             NodeOp::Solid { .. } => {},
             NodeOp::Placeholder { .. } => {
                 if let Some(source) = node.inputs.first().and_then(|source| *source) {

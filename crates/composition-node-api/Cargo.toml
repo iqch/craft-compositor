@@ -7,4 +7,5 @@ description = "GUI-neutral pull evaluation contract for named multi-channel node
 
 [dependencies]
 composition-core.workspace = true
+craft-nurbs.workspace = true
 serde_json.workspace = true

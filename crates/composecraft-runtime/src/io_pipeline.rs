@@ -63,7 +63,7 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
             }
             NodeOp::Read { .. } => describe_reader(node_id),
             NodeOp::Container { .. } | NodeOp::ContainerInput { .. } => Ok(project),
-            NodeOp::Solid { .. } | NodeOp::ImageInput => Ok(project),
+            NodeOp::Solid { .. } | NodeOp::ImageInput | NodeOp::ExternalSource => Ok(project),
             NodeOp::Ofx { plugin_identifier, plugin_path, parameters, .. } => {
                 let mut sizes = Vec::new();
                 for (slot, input) in node.inputs.iter().enumerate() {

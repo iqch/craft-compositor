@@ -1,7 +1,7 @@
 use composition_core::{ContextNode, FitAlign, FitMode, Graph, MergeFormatSource, Node, NodeId, NodeOp, Pixel, PreparedGraph, RenderSettings};
 use composition_node_basic::BasicKernel;
 use composition_node_api::NodeKernel;
-use composition_node_api::{raster_output, Channel, ChannelContract, ChannelDescription, DirtyStamp, ExternalSink, ExternalSource, OutputDescription, Packet, Raster, RasterFormat, Region, RenderRequest, UpstreamRequests, ViewerSink, DIRTY_CHANNEL, RASTER_CHANNEL, RasterInfo};
+use composition_node_api::{raster_output, Channel, ChannelContract, ChannelDescription, DirtyStamp, ExternalSink, ExternalSource, OutputDescription, Packet, Raster, RasterFormat, Region, RenderRequest, UpstreamRequests, ViewerSink, DIRTY_CHANNEL, RASTER_CHANNEL, NATIVE_CURVES_CHANNEL, RasterInfo};
 use composition_node_registry::NodeRegistry;
 use craft_nurbs::color::cms;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -439,7 +439,7 @@ impl PacketExecutor {
         let instance = &evaluated;
         let kernel = self.registry.get(&instance.op).ok_or_else(|| format!("node {} has no registered kernel", instance.id))?;
         let mut descriptions = kernel.output_descriptions(instance);
-        if matches!(&instance.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ContainerInput { .. }) {
+        if matches!(&instance.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ExternalSource | NodeOp::ContainerInput { .. }) {
             if let Some(format) = self.source.describe_raster(node)? {
                 format.validate()?;
                 for description in &mut descriptions {
@@ -447,6 +447,13 @@ impl PacketExecutor {
                         if channel.name == RASTER_CHANNEL {
                             channel.contract = ChannelContract::Raster(format.clone());
                         }
+                    }
+                }
+            }
+            if !matches!(instance.op, NodeOp::ExternalSource) && self.source.describe_native_curves(node)? {
+                for description in &mut descriptions {
+                    if !description.channels.iter().any(|channel| channel.name == NATIVE_CURVES_CHANNEL) {
+                        description.channels.push(ChannelDescription { name: NATIVE_CURVES_CHANNEL.into(), contract: ChannelContract::NativeCurves });
                     }
                 }
             }
@@ -586,7 +593,7 @@ impl PacketExecutor {
 
     pub fn request_data_frame(&self, node: NodeId, output: usize, frame: i32) -> Result<Arc<Packet>, String> {
         let project = [self.prepared.render.width, self.prepared.render.height];
-        let direct_geometry = output == 1 && self.prepared.graph.node(node).is_some_and(|n| !n.disabled && matches!(&n.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }));
+        let direct_geometry = self.prepared.graph.node(node).is_some_and(|n| !n.disabled && (output == 1 && matches!(&n.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) || output == 2 && matches!(&n.op, NodeOp::ExternalSource)));
         let [width, height] = if direct_geometry { project } else { self.native_raster_size(node, output).unwrap_or(project) };
         self.evaluate(node, output, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, frame, canvas: (width, height) }, self.generation.load(Ordering::Acquire))
     }
@@ -975,6 +982,12 @@ impl UpstreamRequests for InputResolver<'_> {
         self.executor.source.read(node, request).map(|value| value.map(Arc::new))
     }
 
+    fn external_curves(&self, node: NodeId, request: RenderRequest) -> Result<Option<Arc<Vec<craft_nurbs::CurveFile>>>, String> {
+        if node != self.node { return Err("a node can request external curves only for itself".into()); }
+        self.executor.validate_external_request(request)?;
+        self.executor.source.read_curves(node, request.frame)
+    }
+
     fn context_node(&self, request: RenderRequest) -> Result<ContextNode, String> {
         self.executor.context_node_at(request.frame)
     }
@@ -1007,6 +1020,15 @@ impl ExternalSource for RegionSourceAdapter {
         self.source.describe_raster(node)
     }
 
+    fn read_curves(&self, node: NodeId, frame: i32) -> Result<Option<Arc<Vec<craft_nurbs::CurveFile>>>, String> {
+        self.source.read_native_curves(node, frame)
+    }
+
+
+    fn describe_native_curves(&self, node: NodeId) -> Result<bool, String> {
+        self.source.read_native_curves(node, 1).map(|curves| curves.is_some())
+    }
+
     fn read(&self, node: NodeId, request: RenderRequest) -> Result<Option<Packet>, String> {
         let roi = request.region;
         let region = ImageRegion { x: roi.x, y: roi.y, width: roi.width, height: roi.height };
@@ -1016,6 +1038,9 @@ impl ExternalSource for RegionSourceAdapter {
         }
         let mut packet = Packet::new();
         packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(roi, frame.pixels.clone())?))?;
+        if let Some(curves) = self.source.read_native_curves(node, request.frame)? {
+            packet.insert(NATIVE_CURVES_CHANNEL, Channel::NativeCurves(curves))?;
+        }
         Ok(Some(packet))
     }
 }

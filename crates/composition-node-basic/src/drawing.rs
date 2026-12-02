@@ -112,8 +112,17 @@ pub(crate) fn curve_data(node: &Node, request: RenderRequest, upstream: &dyn Ups
     let NodeOp::PolyCurve { curve, curve_source, fill_enabled, fill, .. } = &node.op else { return Err("expected PolyCurve".into()); };
     let mut curve = if *curve_source == CurveSource::Input {
         let packet = upstream.input_curve_data(0, request)?;
-        let Some(Channel::Curve(source)) = packet.channel(composition_node_api::CURVE_CHANNEL) else { return Err("PolyCurve Input mode requires an upstream curve channel".into()); };
-        source.as_ref().clone()
+        match packet.channel(composition_node_api::CURVE_CHANNEL) {
+            Some(Channel::Curve(source)) => source.as_ref().clone(),
+            _ if matches!(packet.channel(composition_node_api::NATIVE_CURVES_CHANNEL), Some(Channel::NativeCurves(_))) => {
+                let mut result = Packet::new();
+                if let Some(Channel::NativeCurves(files)) = packet.channel(composition_node_api::NATIVE_CURVES_CHANNEL) {
+                    result.insert(composition_node_api::NATIVE_CURVES_CHANNEL, Channel::NativeCurves(std::sync::Arc::clone(files)))?;
+                }
+                return Ok(result);
+            }
+            _ => return Err("PolyCurve Input mode requires an upstream curve channel".into()),
+        }
     } else { curve.clone() };
     curve.fill_rgba = fill_enabled.then_some(*fill);
     let mut packet = Packet::new();
@@ -135,9 +144,19 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
         if matches!(&node.op, NodeOp::PolyCurve { curve_source: CurveSource::Input, .. }) { Some(upstream.input_curve_data(0, request)?) } else { None }
     } else { Some(upstream.input(0, request)?) };
     let mut resolved_node = node.clone();
+    let native_input = if matches!(node.op, NodeOp::PolyCurve { curve_source: CurveSource::Input, .. }) {
+        match input.as_ref().and_then(|packet| packet.channel(composition_node_api::NATIVE_CURVES_CHANNEL)) {
+            Some(Channel::NativeCurves(files)) => Some(std::sync::Arc::clone(files)),
+            Some(_) => return Err("native curve channel has incorrect type".into()),
+            None => None,
+        }
+    } else { None };
     if let NodeOp::PolyCurve { curve, curve_source: CurveSource::Input, .. } = &mut resolved_node.op {
-        let Some(Channel::Curve(source)) = input.as_ref().and_then(|packet| packet.channel(composition_node_api::CURVE_CHANNEL)) else { return Err("PolyCurve Input mode requires an upstream curve channel".into()); };
-        *curve = source.as_ref().clone();
+        match input.as_ref().and_then(|packet| packet.channel(composition_node_api::CURVE_CHANNEL)) {
+            Some(Channel::Curve(source)) if native_input.is_none() => *curve = source.as_ref().clone(),
+            _ if native_input.is_some() => {},
+            _ => return Err("PolyCurve Input mode requires an upstream curve or native.curves channel".into()),
+        }
     }
     if let NodeOp::PolyCurve { curve, fill_enabled, fill, .. } = &mut resolved_node.op { curve.fill_rgba = fill_enabled.then_some(*fill); }
     // Raster texture belongs to the independent second PolyCurve socket; it never
@@ -167,7 +186,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
         NodeOp::Shape { .. } => clipped(shape_bounds, limit),
         NodeOp::Ramp { .. } => Some(limit),
         NodeOp::PolyCurve { curve, extra_curves, primary_enabled, primary_file, fill_enabled, fill, stroke_enabled, stroke, stroke_width, join, cap, .. } => {
-            let mut extent = if !*primary_enabled { None } else if primary_file.is_some() { Some(limit) } else {
+            let mut extent = if !*primary_enabled { None } else if primary_file.is_some() || native_input.is_some() { Some(limit) } else {
                 polycurve_block_bounds(curve, *fill_enabled, *fill, *stroke_enabled, *stroke, *stroke_width, *join, *cap, limit)
             };
             for block in extra_curves.iter().filter(|block| block.enabled) {
@@ -190,7 +209,10 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
             let bottom = b[3].min(request.region.y + request.region.height);
             if left < right && top < bottom {
                 let region = Region { x: left, y: top, width: right - left, height: bottom - top };
-                native_pixels = Some((region, curve_stack::render_stack(&node.op, region, texture.as_ref())?));
+                native_pixels = Some((region, match &native_input {
+                    Some(files) => curve_stack::render_native_bundles(files, region)?,
+                    None => curve_stack::render_stack(&node.op, region, texture.as_ref())?,
+                }));
             }
         }
     }
@@ -250,7 +272,11 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
     packet.set_raster_info(info)?;
     match &node.op {
         NodeOp::PolyCurve { curve, .. } => {
-            packet.insert(composition_node_api::CURVE_CHANNEL, Channel::Curve(std::sync::Arc::new(curve.clone())))?;
+            if let Some(files) = native_input {
+                if packet.channel(composition_node_api::NATIVE_CURVES_CHANNEL).is_none() {
+                    packet.insert(composition_node_api::NATIVE_CURVES_CHANNEL, Channel::NativeCurves(files))?;
+                }
+            } else { packet.insert(composition_node_api::CURVE_CHANNEL, Channel::Curve(std::sync::Arc::new(curve.clone())))?; }
             for (name, spline) in curve.spline_channels() { packet.insert(name, Channel::Spline(std::sync::Arc::new(spline)))?; }
         }
         NodeOp::Ramp { mode, gradient, .. } => packet.insert(composition_node_api::RAMP_CHANNEL, Channel::Ramp(std::sync::Arc::new(composition_core::RampOutput { mode: *mode, gradient: gradient.clone() })))?,
