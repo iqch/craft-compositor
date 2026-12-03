@@ -25,7 +25,7 @@ mod color_ops;
 mod drawing;
 pub use craft_nurbs::CurveFile;
 pub use drawing::{PolyCurveLayer, parse_polycurve_bundle_json, encode_polycurve_bundle_json, GeneratorOptions, ShapeMode, RampMode, RampVertex, RampData, PolyData, PolyVertex, CurveMode, CurveSource, SplineData, SplineDomain, ColorStroke, ColorMode, Domain, Profile, StrokeJoin, StrokeCap, gradient_color, gradient_stops, RampOutput, CurveInsertion, curve_insertion, conical_position, ramp_stops, ramp_color, seed_conical_vertices};
-pub use color_ops::{color_correct_pixel, grade_pixel, merge_pixel};
+pub use color_ops::{color_correct_pixel, color_correct_pixel_masked, grade_pixel, grade_pixel_masked, mask_value, merge_pixel};
 pub use raster::{AlphaMode, RasterFormat, RasterInfo, SampleFormat};
 pub use onscreen::{ofx_hidden_parameters, parse_ofx_controls, OnscreenControl, OnscreenControlKind, OnscreenGizmo, OnscreenGizmoLayer, OnscreenGizmoShape};
 
@@ -37,6 +37,19 @@ pub enum BoundaryMode {
     Bounce,
     Black,
     Error,
+}
+
+/// Which straight-alpha raster component drives a Grade / ColorCorrect mask.
+/// Luma uses linear-light Rec.709 coefficients; RGB samples are unpremultiplied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskChannel {
+    #[default]
+    Luma,
+    Red,
+    Green,
+    Blue,
+    Alpha,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +113,9 @@ pub enum InterpolationMode {
     Bicubic,
 }
 
+fn default_color_pivot() -> f32 { 0.18 }
+fn default_color_zone_gain() -> [f32; 3] { [1.0; 3] }
+fn default_color_saturation() -> f32 { 1.0 }
 fn default_enabled() -> bool { true }
 fn default_polycurve_blend() -> MergeOperation { MergeOperation::Over }
 
@@ -131,8 +147,20 @@ pub enum NodeOp {
         black_point: [f32; 3], white_point: [f32; 3], lift: [f32; 3], gain: [f32; 3],
         multiply: [f32; 3], offset: [f32; 3], gamma: [f32; 3],
         clamp_black: bool, clamp_white: bool, mix: f32,
+        #[serde(default)] mask_channel: MaskChannel, #[serde(default)] mask_invert: bool,
     },
-    ColorCorrect { saturation: f32, contrast: f32, gamma: f32, gain: f32, offset: f32, mix: f32 },
+    ColorCorrect {
+        saturation: f32, contrast: f32, gamma: f32, gain: f32, offset: f32, mix: f32,
+        #[serde(default = "default_color_pivot")] pivot: f32,
+        #[serde(default)] temperature: f32, #[serde(default)] tint: f32,
+        #[serde(default = "default_color_zone_gain")] shadows: [f32; 3],
+        #[serde(default = "default_color_zone_gain")] midtones: [f32; 3],
+        #[serde(default = "default_color_zone_gain")] highlights: [f32; 3],
+        #[serde(default = "default_color_saturation")] shadows_saturation: f32,
+        #[serde(default = "default_color_saturation")] midtones_saturation: f32,
+        #[serde(default = "default_color_saturation")] highlights_saturation: f32,
+        #[serde(default)] mask_channel: MaskChannel, #[serde(default)] mask_invert: bool,
+    },
     Over,
     Merge { operation: MergeOperation, mix: f32, #[serde(default)] format_source: MergeFormatSource, #[serde(default)] swap: bool },
     Viewer,
@@ -177,6 +205,7 @@ impl NodeOp {
                 if let Some(name) = graph.nodes().iter().find(|node| matches!(node.op, Self::ContainerInput { index: slot } if slot == index)).map(|node| node.name.as_str()) { return name.to_owned(); }
             }
         }
+        if matches!(self, Self::Grade { .. } | Self::ColorCorrect { .. }) { return match index { 0 => "Source".into(), 1 => "Mask".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::PolyCurve { .. }) { return match index { 0 => "Source".into(), 1 => "Raster".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::CurveRegion { .. }) { return match index { 0 => "Outer".into(), 1 => "Inner".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::SdfMeta { .. }) { return format!("Curve {}", index + 1); }
@@ -192,6 +221,7 @@ impl NodeOp {
             black_point: [0.0; 3], white_point: [1.0; 3], lift: [0.0; 3], gain: [1.0; 3],
             multiply: [1.0; 3], offset: [0.0; 3], gamma: [1.0; 3],
             clamp_black: true, clamp_white: false, mix: 1.0,
+            mask_channel: MaskChannel::Luma, mask_invert: false,
         }
     }
 
@@ -200,7 +230,11 @@ impl NodeOp {
     }
 
     pub fn color_correct_default() -> Self {
-        Self::ColorCorrect { saturation: 1.0, contrast: 1.0, gamma: 1.0, gain: 1.0, offset: 0.0, mix: 1.0 }
+        Self::ColorCorrect { saturation: 1.0, contrast: 1.0, gamma: 1.0, gain: 1.0, offset: 0.0, mix: 1.0,
+            pivot: default_color_pivot(), temperature: 0.0, tint: 0.0,
+            shadows: [1.0; 3], midtones: [1.0; 3], highlights: [1.0; 3],
+            shadows_saturation: 1.0, midtones_saturation: 1.0, highlights_saturation: 1.0,
+            mask_channel: MaskChannel::Luma, mask_invert: false }
     }
 
     pub fn fit_default() -> Self {
@@ -254,7 +288,7 @@ impl NodeOp {
         match self {
             Self::Solid { .. } | Self::ImageInput | Self::ExternalSource | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
             Self::Background { .. } | Self::Checkerboard { .. } => 1,
-            Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } => 2,
+            Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
             Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } | Self::SdfMeta { inputs, .. } => *inputs,
             _ => 1,
         }
@@ -338,9 +372,14 @@ impl NodeOp {
             Self::Ofx { plugin_identifier, plugin_path, inputs, .. } if plugin_identifier.is_empty() || plugin_path.is_empty() || *inputs > 64 => {
                 return Err(Error::Invalid("invalid OFX plugin description".into()));
             }
-            Self::ColorCorrect { saturation, contrast, gamma, gain, offset, mix } => {
-                if [saturation, contrast, gamma, gain, offset, mix].iter().any(|v| !v.is_finite()) || *gamma <= 0.0 || *contrast <= 0.0 || !(0.0..=1.0).contains(mix) {
-                    return Err(Error::Invalid("ColorCorrect requires finite parameters, positive gamma/contrast, mix in [0, 1]".into()));
+            Self::ColorCorrect { saturation, contrast, gamma, gain, offset, mix, pivot, temperature, tint,
+                shadows, midtones, highlights, shadows_saturation, midtones_saturation, highlights_saturation, .. } => {
+                if [saturation, contrast, gamma, gain, offset, mix, pivot, temperature, tint,
+                    shadows_saturation, midtones_saturation, highlights_saturation].iter().any(|v| !v.is_finite())
+                    || [shadows, midtones, highlights].iter().any(|rgb| rgb.iter().any(|v| !v.is_finite()))
+                    || *gamma <= 0.0 || *contrast <= 0.0 || *pivot <= 0.0 || !(0.0..=1.0).contains(mix)
+                    || *shadows_saturation < 0.0 || *midtones_saturation < 0.0 || *highlights_saturation < 0.0 {
+                    return Err(Error::Invalid("ColorCorrect requires finite values, positive gamma/contrast/pivot, non-negative zonal saturation and mix in [0, 1]".into()));
                 }
             }
             _ => {}
@@ -598,7 +637,7 @@ impl From<GraphWire> for Graph {
     fn from(mut wire: GraphWire) -> Self {
         let drawing_nodes: HashSet<NodeId> = wire.nodes.iter().filter(|node| matches!(node.op, NodeOp::Ramp { .. })).map(|node| node.id).collect();
         for node in &mut wire.nodes {
-            if matches!(&node.op, NodeOp::PolyCurve { .. }) && node.inputs.len() == 1 {
+            if matches!(&node.op, NodeOp::PolyCurve { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. }) && node.inputs.len() == 1 {
                 node.inputs.push(None);
                 if !node.input_outputs.is_empty() { node.input_outputs.push(0); }
             }
@@ -1215,6 +1254,35 @@ impl std::error::Error for Error {}
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn grade_and_color_correct_get_source_and_optional_mask_sockets() {
+        let mut graph = Graph::new();
+        for operation in [NodeOp::grade_default(), NodeOp::color_correct_default()] {
+            assert_eq!(operation.input_count(), 2);
+            assert_eq!(operation.input_name(0), "Source");
+            assert_eq!(operation.input_name(1), "Mask");
+            let id = graph.add(operation, "Correction").unwrap();
+            assert_eq!(graph.node(id).unwrap().inputs, vec![None, None]);
+        }
+        graph.validate().unwrap();
+        let mut legacy = serde_json::to_value(&graph).unwrap();
+        for node in legacy["nodes"].as_array_mut().unwrap() {
+            node["inputs"] = serde_json::json!([null]);
+            node["input_outputs"] = serde_json::json!([0]);
+            node["op"].as_object_mut().unwrap().remove("mask_channel");
+            node["op"].as_object_mut().unwrap().remove("mask_invert");
+        }
+        let restored: Graph = serde_json::from_value(legacy).unwrap();
+        restored.validate().unwrap();
+        for node in restored.nodes() {
+            assert_eq!(node.inputs, vec![None, None]);
+            assert_eq!(node.input_outputs, vec![0, 0]);
+            assert_eq!(node.op.input_name(1), "Mask");
+        }
+    }
+
     #[test]
     fn external_source_round_trips_with_three_typed_outputs() {
         use super::*;
