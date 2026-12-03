@@ -7,5 +7,6 @@ description = "Portable composition graph, JSON adapter and pixel evaluator"
 
 [dependencies]
 craft-nurbs.workspace = true
+craft-patterns.workspace = true
 serde.workspace = true
 serde_json.workspace = true

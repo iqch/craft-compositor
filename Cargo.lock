@@ -179,6 +179,7 @@ name = "composition-core"
 version = "0.3.0"
 dependencies = [
  "craft-nurbs",
+ "craft-patterns",
  "serde",
  "serde_json",
 ]
@@ -221,6 +222,7 @@ dependencies = [
  "composition-core",
  "composition-node-api",
  "craft-nurbs",
+ "craft-patterns",
 ]
 
 [[package]]
@@ -461,6 +463,11 @@ dependencies = [
  "linesweeper",
  "thiserror",
 ]
+
+[[package]]
+name = "craft-patterns"
+version = "0.1.0"
+source = "git+https://github.com/iqch/craft-patterns.git?branch=main#a12e67a545ba5ad1102bfd42279d642000fb7e61"
 
 [[package]]
 name = "craft-platform"

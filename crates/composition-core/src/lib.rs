@@ -23,6 +23,8 @@ mod raster;
 mod onscreen;
 mod color_ops;
 mod drawing;
+mod patterns;
+pub use patterns::{PatternSettings, FieldVectorMode, available_pattern_presets, find_pattern};
 pub use craft_nurbs::CurveFile;
 pub use drawing::{PolyCurveLayer, parse_polycurve_bundle_json, encode_polycurve_bundle_json, GeneratorOptions, ShapeMode, RampMode, RampVertex, RampData, PolyData, PolyVertex, CurveMode, CurveSource, SplineData, SplineDomain, ColorStroke, ColorMode, Domain, Profile, StrokeJoin, StrokeCap, gradient_color, gradient_stops, RampOutput, CurveInsertion, curve_insertion, conical_position, ramp_stops, ramp_color, seed_conical_vertices};
 pub use color_ops::{color_correct_pixel, color_correct_pixel_masked, grade_pixel, grade_pixel_masked, mask_value, merge_pixel};
@@ -128,6 +130,9 @@ pub enum NodeOp {
     Solid { rgba: [f32; 4] },
     Background { rgba: [f32; 4], #[serde(default = "default_generator_width")] width: u32, #[serde(default = "default_generator_height")] height: u32 },
     Checkerboard { color_a: [f32; 4], color_b: [f32; 4], #[serde(default = "default_checkerboard_cell_size")] cell_size: f32, #[serde(default = "default_generator_width")] width: u32, #[serde(default = "default_generator_height")] height: u32 },
+    Pattern { #[serde(flatten)] settings: PatternSettings },
+    VectorField { #[serde(flatten)] settings: PatternSettings, #[serde(default)] mode: FieldVectorMode },
+    Displace { amount: [f32; 2], #[serde(default = "default_fit_border")] border: FitBorderMode, #[serde(default = "default_fit_interpolation")] interpolation: InterpolationMode },
     Fit { mode: FitMode, align: FitAlign, border: FitBorderMode, #[serde(default = "default_fit_background")] bgcolor: [f32; 4], #[serde(default = "default_fit_interpolation")] interpolation: InterpolationMode, #[serde(default = "default_generator_width")] width: u32, #[serde(default = "default_generator_height")] height: u32 },
     Crop { x: u32, y: u32, width: u32, height: u32 },
     Shape { mode: ShapeMode, rgba: [f32; 4], corner_one: [f32; 2], corner_two: [f32; 2], #[serde(flatten)] options: GeneratorOptions },
@@ -205,6 +210,7 @@ impl NodeOp {
                 if let Some(name) = graph.nodes().iter().find(|node| matches!(node.op, Self::ContainerInput { index: slot } if slot == index)).map(|node| node.name.as_str()) { return name.to_owned(); }
             }
         }
+        if matches!(self, Self::Displace { .. }) { return match index { 0 => "Source".into(), 1 => "Vector Field".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::Grade { .. } | Self::ColorCorrect { .. }) { return match index { 0 => "Source".into(), 1 => "Mask".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::PolyCurve { .. }) { return match index { 0 => "Source".into(), 1 => "Raster".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::CurveRegion { .. }) { return match index { 0 => "Outer".into(), 1 => "Inner".into(), _ => format!("Input {}", index + 1) }; }
@@ -260,6 +266,10 @@ impl NodeOp {
     pub fn curve_region_default() -> Self { Self::CurveRegion { rgba: [1.0; 4], feather: Profile { points: vec![[0.0, 1.0], [1.0, 0.0]] }, options: GeneratorOptions { use_crop: false, apply: true, ..GeneratorOptions::default() } } }
     pub fn sdf_meta_default() -> Self { Self::SdfMeta { inputs: 2, weights: vec![1.0; 2], radius: 50.0, threshold: 0.5, detail: 128, options: GeneratorOptions { use_crop: false, apply: false, ..GeneratorOptions::default() } } }
 
+    pub fn pattern_default() -> Self { Self::Pattern { settings: PatternSettings::default() } }
+    pub fn vector_field_default() -> Self { Self::VectorField { settings: PatternSettings::default(), mode: FieldVectorMode::Independent } }
+    pub fn displace_default() -> Self { Self::Displace { amount: [20.0, 20.0], border: FitBorderMode::Clamp, interpolation: InterpolationMode::Bilinear } }
+
     pub fn crop_default() -> Self {
         Self::Crop { x: 0, y: 0, width: 0, height: 0 }
     }
@@ -286,9 +296,9 @@ impl NodeOp {
 
     pub fn input_count(&self) -> usize {
         match self {
-            Self::Solid { .. } | Self::ImageInput | Self::ExternalSource | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
+            Self::Solid { .. } | Self::Pattern { .. } | Self::VectorField { .. } | Self::ImageInput | Self::ExternalSource | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
             Self::Background { .. } | Self::Checkerboard { .. } => 1,
-            Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
+            Self::Displace { .. } | Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
             Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } | Self::SdfMeta { inputs, .. } => *inputs,
             _ => 1,
         }
@@ -297,6 +307,12 @@ impl NodeOp {
     fn validate(&self) -> Result<(), Error> {
         if let Some(options) = self.generator_options() { options.validate().map_err(Error::Invalid)?; }
         match self {
+            Self::Pattern { settings } | Self::VectorField { settings, .. } => settings.validate().map_err(Error::Invalid)?,
+            Self::Displace { amount, .. } => {
+                if amount.iter().any(|value| !value.is_finite() || value.abs() > 512.0) {
+                    return Err(Error::Invalid("Displace amounts must be finite within +/-512 image pixels".into()));
+                }
+            }
             Self::AnimCurve { time, splines } => {
                 let mut names = HashSet::new();
                 if !time.is_finite() || splines.len() > 256 || splines.iter().any(|s| !s.valid() || !names.insert(&s.name)) { return Err(Error::Invalid("invalid AnimCurve splines".into())); }
@@ -641,6 +657,9 @@ impl From<GraphWire> for Graph {
                 node.inputs.push(None);
                 if !node.input_outputs.is_empty() { node.input_outputs.push(0); }
             }
+            if matches!(node.op, NodeOp::Pattern { .. } | NodeOp::VectorField { .. }) {
+                node.bindings.entry("time".into()).or_insert_with(|| "$time".into());
+            }
             ensure_drawing_output(&node.op, &mut node.outputs);
             for (slot, input) in node.inputs.iter().enumerate() {
                 if input.is_some_and(|id| drawing_nodes.contains(&id)) {
@@ -703,7 +722,7 @@ impl Graph {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).ok_or_else(|| Error::Invalid("node ID overflow".into()))?;
         let mut outputs = default_output_ports();
-        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. }) {
+        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. }) {
             outputs[0].name = "raster".into();
         }
         // Viewer is a terminal consumer, not a source of output ports.
@@ -717,7 +736,7 @@ impl Graph {
             outputs = Self::container_output_ports(content, *count);
         }
         ensure_drawing_output(&op, &mut outputs);
-        let bindings = if matches!(&op, NodeOp::AnimCurve { .. }) { std::collections::BTreeMap::from([("time".into(), "$time".into())]) } else { Default::default() };
+        let bindings = if matches!(&op, NodeOp::AnimCurve { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. }) { std::collections::BTreeMap::from([("time".into(), "$time".into())]) } else { Default::default() };
         self.nodes.push(Node { id, name, description: String::new(), color: None, disabled: false, inputs: vec![None; op.input_count()], input_outputs: vec![0; op.input_count()], outputs, reference: None, animation: Default::default(), bindings, op });
         Ok(id)
     }
@@ -743,11 +762,11 @@ impl Graph {
         if let NodeOp::Container { outputs, content, .. } = &op {
             node.outputs = Self::container_output_ports(content, *outputs);
         }
-        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. }) {
+        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. }) {
             node.outputs[0].name = "raster".into();
         }
         ensure_drawing_output(&op, &mut node.outputs);
-        if matches!(&op, NodeOp::AnimCurve { .. }) && !matches!(&node.op, NodeOp::AnimCurve { .. }) { node.bindings.insert("time".into(), "$time".into()); }
+        if matches!(&op, NodeOp::AnimCurve { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. }) && !matches!(&node.op, NodeOp::AnimCurve { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. }) { node.bindings.insert("time".into(), "$time".into()); }
         node.op = op;
         Ok(())
     }
@@ -846,14 +865,14 @@ impl Graph {
         } else if replacement.outputs.is_empty() {
             replacement.outputs = default_output_ports();
         }
-        if !replacement.outputs.is_empty() && matches!(&op, NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. }) {
+        if !replacement.outputs.is_empty() && matches!(&op, NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. }) {
             replacement.outputs[0].name = "raster".into();
         }
         if let NodeOp::Container { outputs, content, .. } = &op {
             replacement.outputs = Self::container_output_ports(content, *outputs);
         }
         ensure_drawing_output(&op, &mut replacement.outputs);
-        if matches!(&op, NodeOp::AnimCurve { .. }) && !matches!(&replacement.op, NodeOp::AnimCurve { .. }) { replacement.bindings.insert("time".into(), "$time".into()); }
+        if matches!(&op, NodeOp::AnimCurve { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. }) && !matches!(&replacement.op, NodeOp::AnimCurve { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. }) { replacement.bindings.insert("time".into(), "$time".into()); }
         replacement.op = op;
         let index = self.nodes.iter().position(|node| node.id == id).ok_or(Error::MissingNode(id))?;
         let previous = std::mem::replace(&mut self.nodes[index], replacement);
@@ -1940,5 +1959,45 @@ mod preset_animation_tests {
         assert_eq!(edited.animation["stops"][&10], serde_json::json!(10.0));
         let unknown = std::collections::BTreeMap::from([("missing".into(), serde_json::json!(4))]);
         assert_eq!(edited.with_preset_values(&unknown, 5).unwrap().animation, edited.animation);
+    }
+}
+
+#[cfg(test)]
+mod craft_patterns_graph_tests {
+    use super::*;
+
+    #[test]
+    fn pattern_and_vector_nodes_follow_fractional_context_time() {
+        let mut graph = Graph::new();
+        let scalar = graph.add(NodeOp::pattern_default(), "Pattern").unwrap();
+        let vector = graph.add(NodeOp::vector_field_default(), "Vector").unwrap();
+        let context = ContextNode::new(17, 17.25, Default::default()).unwrap();
+        for id in [scalar, vector] {
+            assert_eq!(graph.node(id).unwrap().bindings.get("time").map(String::as_str), Some("$time"));
+            let resolved = graph.resolved_operation(id, 17, &context).unwrap();
+            let time = match resolved {
+                NodeOp::Pattern { settings } | NodeOp::VectorField { settings, .. } => settings.time,
+                _ => unreachable!(),
+            };
+            assert_eq!(time, 17.25);
+        }
+    }
+
+    #[test]
+    fn pattern_field_connects_to_color_mask_and_vector_field_to_displace() {
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::Background { rgba: [1.0, 1.0, 1.0, 1.0], width: 64, height: 64 }, "Source").unwrap();
+        let mask = graph.add(NodeOp::pattern_default(), "Mask").unwrap();
+        let vector = graph.add(NodeOp::vector_field_default(), "Vector XY").unwrap();
+        let grade = graph.add(NodeOp::grade_default(), "Grade").unwrap();
+        let displace = graph.add(NodeOp::displace_default(), "Displace").unwrap();
+        graph.connect(source, grade, 0).unwrap();
+        graph.connect(mask, grade, 1).unwrap();
+        graph.connect(grade, displace, 0).unwrap();
+        graph.connect(vector, displace, 1).unwrap();
+        graph.validate().unwrap();
+        assert_eq!(graph.node(mask).unwrap().inputs.len(), 0);
+        assert_eq!(graph.node(vector).unwrap().inputs.len(), 0);
+        assert_eq!(graph.node(displace).unwrap().op.input_name(1), "Vector Field");
     }
 }

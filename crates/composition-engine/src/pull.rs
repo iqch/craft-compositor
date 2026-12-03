@@ -546,7 +546,7 @@ impl PacketExecutor {
             descriptions = instance.outputs.iter().map(|port| raster_output(&port.name, format.clone())).collect();
         } else if matches!(&instance.op, NodeOp::Container { .. }) {
             descriptions = instance.outputs.iter().map(|port| raster_output(&port.name, RasterFormat::rgba32f(Some([self.prepared.render.width, self.prepared.render.height])))).collect();
-        } else if matches!(&instance.op, NodeOp::Write { .. } | NodeOp::Output | NodeOp::ContainerOutput { .. } | NodeOp::Placeholder { .. } | NodeOp::Exposure { .. } | NodeOp::Invert | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. }) {
+        } else if matches!(&instance.op, NodeOp::Write { .. } | NodeOp::Output | NodeOp::ContainerOutput { .. } | NodeOp::Placeholder { .. } | NodeOp::Displace { .. } | NodeOp::Exposure { .. } | NodeOp::Invert | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. }) {
             let mut upstream_raster = None;
             if let Some(source) = instance.inputs.first().and_then(|value| *value) {
                 let upstream_output = instance.input_outputs.first().copied().unwrap_or(0);

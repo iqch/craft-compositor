@@ -32,7 +32,7 @@ impl NodeRegistry {
         for kind in ["read", "image_input", "container_input"] {
             registry.register(kind, Arc::clone(&read));
         }
-        for kind in ["background", "checkerboard", "solid", "fit", "crop", "shape", "ramp", "poly_curve", "curve_region", "sdf_meta", "placeholder", "container"] {
+        for kind in ["background", "checkerboard", "pattern", "vector_field", "displace", "solid", "fit", "crop", "shape", "ramp", "poly_curve", "curve_region", "sdf_meta", "placeholder", "container"] {
             registry.register(kind, Arc::clone(&basic));
         }
         registry.register("external_source", Arc::new(ExternalSourceKernel));
@@ -79,6 +79,9 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::Solid { .. } => "solid",
         NodeOp::Background { .. } => "background",
         NodeOp::Checkerboard { .. } => "checkerboard",
+        NodeOp::Pattern { .. } => "pattern",
+        NodeOp::VectorField { .. } => "vector_field",
+        NodeOp::Displace { .. } => "displace",
         NodeOp::Fit { .. } => "fit",
         NodeOp::Pan { .. } => "pan",
         NodeOp::Crop { .. } => "crop",

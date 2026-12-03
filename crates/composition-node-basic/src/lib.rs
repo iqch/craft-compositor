@@ -9,6 +9,7 @@ use composition_node_api::{
 mod drawing;
 mod curve_fields;
 mod nurbs_raster;
+mod patterns;
 
 pub struct BasicKernel;
 
@@ -281,6 +282,7 @@ impl NodeKernel for BasicKernel {
     fn output_descriptions(&self, node: &Node) -> Vec<OutputDescription> {
         let format = match &node.op {
             NodeOp::Background { width, height, .. } | NodeOp::Checkerboard { width, height, .. } | NodeOp::Fit { width, height, .. } => RasterFormat::rgba32f(Some([*width, *height])),
+            NodeOp::Pattern { settings } | NodeOp::VectorField { settings, .. } => RasterFormat::rgba32f(Some([settings.width, settings.height])),
             _ => node.op.generator_options().map(|options| RasterFormat::rgba32f(Some([options.width, options.height]))).unwrap_or_else(|| RasterFormat::rgba32f(None)),
         };
         node.outputs.iter().enumerate().map(|(index, port)| {
@@ -308,6 +310,8 @@ impl NodeKernel for BasicKernel {
         let count = (request.region.width as usize).checked_mul(request.region.height as usize).ok_or("raster pixel count overflow")?;
         match &node.op {
             NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } => drawing::evaluate(node, request, upstream),
+            NodeOp::Pattern { .. } | NodeOp::VectorField { .. } => patterns::render(node, request),
+            NodeOp::Displace { .. } => patterns::displace(node, request, upstream),
             NodeOp::Crop { x, y, width, height } => {
                 let source = upstream.input(0, request)?;
                 let mut packet = (*source).clone();
