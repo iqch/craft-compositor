@@ -14,6 +14,7 @@ pub fn find_pattern(name: &str) -> Option<craft_patterns::Pattern> {
 
 fn default_pattern_name() -> String { "Perlin".into() }
 fn default_frequency() -> f32 { 0.02 }
+fn default_zoom() -> f32 { 1.0 }
 fn default_octaves() -> u8 { 4 }
 fn default_lacunarity() -> f32 { 2.0 }
 fn default_gain() -> f32 { 0.5 }
@@ -36,6 +37,10 @@ pub struct PatternSettings {
     pub pattern: String,
     pub seed: u32,
     pub frequency: f32,
+    /// Spatial zoom of the pattern (larger values make features larger).
+    /// Added in Craft Patterns 0.2.0; serde(default) keeps existing graphs unchanged.
+    #[serde(default = "default_zoom")]
+    pub zoom: f32,
     pub octaves: u8,
     pub lacunarity: f32,
     pub gain: f32,
@@ -48,7 +53,7 @@ pub struct PatternSettings {
 
 impl Default for PatternSettings {
     fn default() -> Self {
-        Self { pattern: default_pattern_name(), seed: 0, frequency: default_frequency(),
+        Self { pattern: default_pattern_name(), seed: 0, frequency: default_frequency(), zoom: default_zoom(),
             octaves: default_octaves(), lacunarity: default_lacunarity(), gain: default_gain(),
             pixel_scale: default_pixel_scale(), period: None, time: 0.0,
             width: default_field_width(), height: default_field_height() }
@@ -64,12 +69,13 @@ impl PatternSettings {
             return Err("field output dimensions must be 1..32768".into());
         }
         if !self.frequency.is_finite() || !(0.000001..=1000.0).contains(&self.frequency)
+            || !self.zoom.is_finite() || !(0.001..=1000.0).contains(&self.zoom)
             || !(1..=12).contains(&self.octaves)
             || !self.lacunarity.is_finite() || !(1.0..=8.0).contains(&self.lacunarity)
             || !self.gain.is_finite() || !(0.0..=1.0).contains(&self.gain)
             || !self.pixel_scale.is_finite() || !(0.000001..=1024.0).contains(&self.pixel_scale)
             || !self.time.is_finite() {
-            return Err("invalid Craft Patterns frequency, octaves, lacunarity, gain, pixel scale or time".into());
+            return Err("invalid Craft Patterns frequency, zoom, octaves, lacunarity, gain, pixel scale or time".into());
         }
         if let Some(period) = self.period {
             if period.iter().any(|value| !value.is_finite() || !(0.000001..=1000000.0).contains(value)) {
@@ -95,4 +101,21 @@ mod tests {
         assert!(find_pattern("Cellular F2").is_some());
         assert!(PatternSettings { period: Some([0.0, 32.0]), ..settings }.validate().is_err());
     }
+
+    #[test]
+    fn pattern_zoom_defaults_for_legacy_graphs_and_serializes_explicitly() {
+        let legacy = serde_json::json!({"pattern":"Fbm","frequency":0.02,"seed":9,"time":17.25});
+        let original: PatternSettings = serde_json::from_value(legacy).expect("old settings without zoom");
+        assert_eq!(original.zoom, 1.0);
+        assert_eq!(PatternSettings::default().zoom, 1.0);
+        assert!(original.validate().is_ok());
+        let edited = PatternSettings { zoom: 2.25, ..original };
+        let serialized = serde_json::to_value(&edited).expect("serialize zoom");
+        assert_eq!(serialized["zoom"], serde_json::json!(2.25));
+        assert_eq!(serde_json::from_value::<PatternSettings>(serialized).expect("restore zoom"), edited);
+        assert!(PatternSettings { zoom: 0.0, ..edited.clone() }.validate().is_err());
+        assert!(PatternSettings { zoom: f32::INFINITY, ..edited.clone() }.validate().is_err());
+        assert!(PatternSettings { zoom: 1001.0, ..edited }.validate().is_err());
+    }
 }
+

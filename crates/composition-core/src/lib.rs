@@ -1335,9 +1335,6 @@ mod tests {
         assert_eq!(loaded.node(curve).unwrap().input_outputs, vec![0, 0]);
     }
 
-    use super::*;
-
-
     #[test]
     fn polycurve_raster_socket_and_legacy_graph_upgrade() {
         let mut graph = Graph::new();

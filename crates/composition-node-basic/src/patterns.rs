@@ -10,7 +10,7 @@ fn upstream_pattern(settings: &PatternSettings) -> Result<Pattern, String> {
 }
 
 fn sampler(settings: &PatternSettings) -> Sampler {
-    Sampler { seed: settings.seed, frequency: settings.frequency, octaves: settings.octaves,
+    Sampler { seed: settings.seed, frequency: settings.frequency, zoom: settings.zoom, octaves: settings.octaves,
         lacunarity: settings.lacunarity, gain: settings.gain, time: settings.time, period: settings.period }
 }
 
@@ -125,6 +125,62 @@ mod tests {
             for y in 0..crop.height as usize {
                 for x in 0..crop.width as usize {
                     assert_eq!(whole[(crop.y as usize + y) * full.width as usize + crop.x as usize + x], tile[y * crop.width as usize + x], "absolute ROI: {pattern} ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_changes_scalar_spatial_frequency_but_preserves_absolute_roi() {
+        let full = Region { x: 0, y: 0, width: 96, height: 80 };
+        let crop = Region { x: 17, y: 12, width: 24, height: 20 };
+        let mut settings = PatternSettings::default();
+        settings.pattern = named("perlin");
+        settings.seed = 73;
+        settings.time = 8.25;
+        settings.period = Some([8.0, 8.0]);
+        let mut originals = Vec::new();
+        for zoom in [0.5_f32, 1.0, 2.0, 2.25] {
+            settings.zoom = zoom;
+            let mut graph = Graph::new();
+            let id = graph.add(NodeOp::Pattern { settings: settings.clone() }, "Zoomed Pattern").unwrap();
+            let node = graph.node(id).unwrap();
+            let whole = render(node, request(full)).unwrap();
+            let portion = render(node, request(crop)).unwrap();
+            let all = &whole.raster(RASTER_CHANNEL).unwrap().pixels;
+            let tile = &portion.raster(RASTER_CHANNEL).unwrap().pixels;
+            for row in 0..crop.height as usize {
+                for col in 0..crop.width as usize {
+                    assert_eq!(all[(crop.y as usize + row) * full.width as usize + crop.x as usize + col],
+                        tile[row * crop.width as usize + col], "zoom={zoom} roi ({col},{row})");
+                }
+            }
+            originals.push(all.to_vec());
+        }
+        assert_ne!(originals[0], originals[2], "zoom must affect the pattern, not only output metadata");
+        assert_ne!(originals[1], originals[3], "non-default zoom must change the scalar field");
+    }
+
+    #[test]
+    fn zoom_affects_all_vector_modes_without_mixing_components_or_roi() {
+        let full = Region { x: 0, y: 0, width: 64, height: 48 };
+        let crop = Region { x: 19, y: 13, width: 21, height: 17 };
+        let mut settings = PatternSettings::default();
+        settings.pattern = "Fbm".into();
+        settings.zoom = 2.25;
+        settings.time = 17.25;
+        for mode in [FieldVectorMode::Independent, FieldVectorMode::Gradient, FieldVectorMode::Curl] {
+            let mut graph = Graph::new();
+            let id = graph.add(NodeOp::VectorField { settings: settings.clone(), mode }, "Zoomed Vector").unwrap();
+            let node = graph.node(id).unwrap();
+            let whole = render(node, request(full)).unwrap();
+            let portion = render(node, request(crop)).unwrap();
+            let all = &whole.raster(RASTER_CHANNEL).unwrap().pixels;
+            let tile = &portion.raster(RASTER_CHANNEL).unwrap().pixels;
+            for row in 0..crop.height as usize {
+                for col in 0..crop.width as usize {
+                    assert_eq!(all[(crop.y as usize + row) * full.width as usize + crop.x as usize + col],
+                        tile[row * crop.width as usize + col], "mode={mode:?} zoom=2.25 roi ({col},{row})");
                 }
             }
         }
