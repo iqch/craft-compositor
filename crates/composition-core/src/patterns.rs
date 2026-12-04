@@ -15,6 +15,8 @@ pub fn find_pattern(name: &str) -> Option<craft_patterns::Pattern> {
 fn default_pattern_name() -> String { "Perlin".into() }
 fn default_frequency() -> f32 { 0.02 }
 fn default_zoom() -> f32 { 1.0 }
+fn default_rotate() -> f32 { 0.0 }
+fn default_offset() -> [f32; 2] { [0.0, 0.0] }
 fn default_octaves() -> u8 { 4 }
 fn default_lacunarity() -> f32 { 2.0 }
 fn default_gain() -> f32 { 0.5 }
@@ -41,6 +43,12 @@ pub struct PatternSettings {
     /// Added in Craft Patterns 0.2.0; serde(default) keeps existing graphs unchanged.
     #[serde(default = "default_zoom")]
     pub zoom: f32,
+    /// Degrees about [0,0]; evaluated after zoom.
+    #[serde(default = "default_rotate")]
+    pub rotate: f32,
+    /// Field-space translation after zoom and rotation.
+    #[serde(default = "default_offset")]
+    pub offset: [f32; 2],
     pub octaves: u8,
     pub lacunarity: f32,
     pub gain: f32,
@@ -53,7 +61,7 @@ pub struct PatternSettings {
 
 impl Default for PatternSettings {
     fn default() -> Self {
-        Self { pattern: default_pattern_name(), seed: 0, frequency: default_frequency(), zoom: default_zoom(),
+        Self { pattern: default_pattern_name(), seed: 0, frequency: default_frequency(), zoom: default_zoom(), rotate: default_rotate(), offset: default_offset(),
             octaves: default_octaves(), lacunarity: default_lacunarity(), gain: default_gain(),
             pixel_scale: default_pixel_scale(), period: None, time: 0.0,
             width: default_field_width(), height: default_field_height() }
@@ -70,12 +78,14 @@ impl PatternSettings {
         }
         if !self.frequency.is_finite() || !(0.000001..=1000.0).contains(&self.frequency)
             || !self.zoom.is_finite() || !(0.001..=1000.0).contains(&self.zoom)
+            || !self.rotate.is_finite() || !(-36000.0..=36000.0).contains(&self.rotate)
+            || self.offset.iter().any(|v| !v.is_finite() || !(-1000000.0..=1000000.0).contains(v))
             || !(1..=12).contains(&self.octaves)
             || !self.lacunarity.is_finite() || !(1.0..=8.0).contains(&self.lacunarity)
             || !self.gain.is_finite() || !(0.0..=1.0).contains(&self.gain)
             || !self.pixel_scale.is_finite() || !(0.000001..=1024.0).contains(&self.pixel_scale)
             || !self.time.is_finite() {
-            return Err("invalid Craft Patterns frequency, zoom, octaves, lacunarity, gain, pixel scale or time".into());
+            return Err("invalid Craft Patterns frequency, zoom, rotate, offset, octaves, lacunarity, gain, pixel scale or time".into());
         }
         if let Some(period) = self.period {
             if period.iter().any(|value| !value.is_finite() || !(0.000001..=1000000.0).contains(value)) {
@@ -119,3 +129,30 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod pattern_transform_integration_tests {
+    use super::*;
+
+    #[test]
+    fn old_documents_default_rotate_and_offset_and_round_trip_new_fields() {
+        let old = serde_json::json!({"pattern":"Perlin", "zoom":2.25, "time":17.25});
+        let before: PatternSettings = serde_json::from_value(old).unwrap();
+        assert_eq!(before.rotate, 0.0);
+        assert_eq!(before.offset, [0.0, 0.0]);
+        let updated = PatternSettings { rotate: 42.0, offset: [-3.25, 7.5], ..before };
+        updated.validate().unwrap();
+        let json = serde_json::to_value(&updated).unwrap();
+        assert_eq!(json["rotate"], serde_json::json!(42.0));
+        assert_eq!(json["offset"], serde_json::json!([-3.25, 7.5]));
+        assert_eq!(serde_json::from_value::<PatternSettings>(json).unwrap(), updated);
+    }
+
+    #[test]
+    fn only_finite_and_bounded_host_transforms_are_accepted() {
+        let normal = PatternSettings::default();
+        assert!(PatternSettings { rotate: f32::NAN, ..normal.clone() }.validate().is_err());
+        assert!(PatternSettings { offset: [f32::INFINITY, 0.0], ..normal.clone() }.validate().is_err());
+        assert!(PatternSettings { rotate: 90.0, offset: [-1.0, 2.0], ..normal }.validate().is_ok());
+    }
+}

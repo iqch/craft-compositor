@@ -10,7 +10,7 @@ fn upstream_pattern(settings: &PatternSettings) -> Result<Pattern, String> {
 }
 
 fn sampler(settings: &PatternSettings) -> Sampler {
-    Sampler { seed: settings.seed, frequency: settings.frequency, zoom: settings.zoom, octaves: settings.octaves,
+    Sampler { seed: settings.seed, frequency: settings.frequency, zoom: settings.zoom, rotate: settings.rotate, offset: settings.offset, octaves: settings.octaves,
         lacunarity: settings.lacunarity, gain: settings.gain, time: settings.time, period: settings.period }
 }
 
@@ -296,5 +296,50 @@ mod tests {
         let packet = displace(graph.node(displaced).unwrap(), request(roi), &upstream).unwrap();
         let px = packet.raster(RASTER_CHANNEL).unwrap().pixels[0];
         assert_eq!(px, source_pixels[12 * 96 + 27], "+2 X and -7 Y from distinct vector channels");
+    }
+}
+
+#[cfg(test)]
+mod pattern_transform_roi_tests {
+    use super::*;
+    use composition_core::{Graph, NodeOp};
+    use composition_node_api::{Region, RenderRequest, RASTER_CHANNEL};
+
+    fn render_test(settings: PatternSettings, mode: Option<FieldVectorMode>, region: Region) -> Vec<Pixel> {
+        let mut graph = Graph::new();
+        let op = match mode { Some(mode) => NodeOp::VectorField { settings, mode },
+            None => NodeOp::Pattern { settings } };
+        let node = graph.add(op, "Pattern transform").unwrap();
+        let req = RenderRequest { region, frame: 12, canvas: (65, 48) };
+        super::render(graph.node(node).unwrap(), req).unwrap().raster(RASTER_CHANNEL).unwrap().pixels.to_vec()
+    }
+
+    #[test]
+    fn scalar_and_all_vector_modes_match_full_frame_after_zoom_rotate_offset() {
+        let whole = Region { x: 0, y: 0, width: 65, height: 48 };
+        let roi = Region { x: 11, y: 9, width: 16, height: 13 };
+        let settings = PatternSettings { zoom: 2.25, rotate: 38.0, offset: [-2.5, 4.0],
+            time: 17.25, period: Some([256.0, 128.0]), ..PatternSettings::default() };
+        for mode in [None, Some(FieldVectorMode::Independent),
+            Some(FieldVectorMode::Gradient), Some(FieldVectorMode::Curl)] {
+            let full = render_test(settings.clone(), mode, whole);
+            let partial = render_test(settings.clone(), mode, roi);
+            for y in 0..roi.height as usize {
+                for x in 0..roi.width as usize {
+                    assert_eq!(full[(roi.y as usize + y) * whole.width as usize + roi.x as usize + x],
+                        partial[y * roi.width as usize + x], "mode={mode:?} x={x} y={y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_and_offset_change_the_field_not_displace_amplitude() {
+        let roi = Region { x: 0, y: 0, width: 32, height: 24 };
+        let baseline = PatternSettings::default();
+        let changed = PatternSettings { rotate: 57.0, offset: [1.5, -2.0], ..baseline.clone() };
+        let a = render_test(baseline, None, roi);
+        let b = render_test(changed, None, roi);
+        assert_ne!(a, b);
     }
 }
