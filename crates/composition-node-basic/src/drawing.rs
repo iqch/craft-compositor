@@ -109,21 +109,19 @@ fn shape_contains(p: Point, b: [f32; 4], mode: ShapeMode) -> bool {
 }
 
 pub(crate) fn curve_data(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
-    let NodeOp::PolyCurve { curve, curve_source, fill_enabled, fill, .. } = &node.op else { return Err("expected PolyCurve".into()); };
+    let NodeOp::PolyCurve { curve, curve_source, primary_file, stroke, fill_enabled, fill, .. } = &node.op else { return Err("expected PolyCurve".into()); };
     let mut curve = if *curve_source == CurveSource::Input {
         let packet = upstream.input_curve_data(0, request)?;
+        if let Some(Channel::NativeCurves(files)) = packet.channel(composition_node_api::NATIVE_CURVES_CHANNEL) {
+            let mut result = Packet::new();
+            result.insert(composition_node_api::NATIVE_CURVES_CHANNEL, Channel::NativeCurves(std::sync::Arc::clone(files)))?;
+            return Ok(result);
+        }
         match packet.channel(composition_node_api::CURVE_CHANNEL) {
             Some(Channel::Curve(source)) => source.as_ref().clone(),
-            _ if matches!(packet.channel(composition_node_api::NATIVE_CURVES_CHANNEL), Some(Channel::NativeCurves(_))) => {
-                let mut result = Packet::new();
-                if let Some(Channel::NativeCurves(files)) = packet.channel(composition_node_api::NATIVE_CURVES_CHANNEL) {
-                    result.insert(composition_node_api::NATIVE_CURVES_CHANNEL, Channel::NativeCurves(std::sync::Arc::clone(files)))?;
-                }
-                return Ok(result);
-            }
             _ => return Err("PolyCurve Input mode requires an upstream curve channel".into()),
         }
-    } else { curve.clone() };
+    } else { composition_core::polycurve_canvas_proxy(curve, primary_file.as_ref(), *stroke)? };
     curve.fill_rgba = fill_enabled.then_some(*fill);
     let mut packet = Packet::new();
     for (name, spline) in curve.spline_channels() { packet.insert(name, Channel::Spline(std::sync::Arc::new(spline)))?; }
@@ -151,7 +149,8 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
             None => None,
         }
     } else { None };
-    if let NodeOp::PolyCurve { curve, curve_source: CurveSource::Input, .. } = &mut resolved_node.op {
+    if let NodeOp::PolyCurve { curve, curve_source: CurveSource::Input, primary_file, .. } = &mut resolved_node.op {
+        *primary_file = None;
         match input.as_ref().and_then(|packet| packet.channel(composition_node_api::CURVE_CHANNEL)) {
             Some(Channel::Curve(source)) if native_input.is_none() => *curve = source.as_ref().clone(),
             _ if native_input.is_some() => {},
@@ -271,13 +270,17 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
     info.crop_bounds = crop.filter(|bounds| *bounds != full);
     packet.set_raster_info(info)?;
     match &node.op {
-        NodeOp::PolyCurve { curve, .. } => {
+        NodeOp::PolyCurve { curve, primary_file, stroke, .. } => {
             if let Some(files) = native_input {
                 if packet.channel(composition_node_api::NATIVE_CURVES_CHANNEL).is_none() {
                     packet.insert(composition_node_api::NATIVE_CURVES_CHANNEL, Channel::NativeCurves(files))?;
                 }
-            } else { packet.insert(composition_node_api::CURVE_CHANNEL, Channel::Curve(std::sync::Arc::new(curve.clone())))?; }
-            for (name, spline) in curve.spline_channels() { packet.insert(name, Channel::Spline(std::sync::Arc::new(spline)))?; }
+                for (name, spline) in curve.spline_channels() { packet.insert(name, Channel::Spline(std::sync::Arc::new(spline)))?; }
+            } else {
+                let output_curve = composition_core::polycurve_canvas_proxy(curve, primary_file.as_ref(), *stroke)?;
+                for (name, spline) in output_curve.spline_channels() { packet.insert(name, Channel::Spline(std::sync::Arc::new(spline)))?; }
+                packet.insert(composition_node_api::CURVE_CHANNEL, Channel::Curve(std::sync::Arc::new(output_curve)))?;
+            }
         }
         NodeOp::Ramp { mode, gradient, .. } => packet.insert(composition_node_api::RAMP_CHANNEL, Channel::Ramp(std::sync::Arc::new(composition_core::RampOutput { mode: *mode, gradient: gradient.clone() })))?,
         _ => {}

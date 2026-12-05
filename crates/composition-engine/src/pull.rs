@@ -1592,6 +1592,66 @@ mod node_contract_tests {
     }
 
     #[test]
+    fn imported_polycurve_affine_matches_raster_geometry_and_input() {
+        use composition_core::{CurveSource, PolyData};
+        use craft_nurbs::{CurveFile, color::{Color, Paint}, geom::Affine, model::{Appearance, Curve, StrokeStyle}};
+        let local = PolyData::polygon([[0.0, 0.0], [10.0, 0.0], [10.0, 20.0], [0.0, 20.0]], true);
+        let xf = Affine::new([0.0, 2.0, -1.5, 0.0, 80.0, 20.0]);
+        let original = CurveFile::new(Curve { path: local.native_path([1.0; 4]).unwrap(), xf, appearance: Appearance { fill: Paint::solid(Color::WHITE), stroke: StrokeStyle::new(Paint::None, 0.0) }, colored: None, opacity: 1.0, visible: true });
+        let (proxy, file) = composition_core::parse_polycurve_bundle_json(&original.to_json().unwrap()).unwrap();
+        assert_eq!(proxy.vertices[0].point, [0.0, 0.0]);
+        assert_eq!(file, original);
+        let canvas_proxy = composition_core::polycurve_canvas_proxy(&proxy, Some(&file), [1.0; 4]).unwrap();
+        assert_eq!(canvas_proxy.control_points(), vec![[80.0, 20.0], [80.0, 40.0], [50.0, 40.0], [50.0, 20.0]]);
+        let canvas_path = canvas_proxy.native_path([1.0; 4]).unwrap();
+        let root = file.curve(file.root).unwrap();
+        for u in [0.0, 0.125, 0.37, 0.75, 1.0] {
+            let expected = xf * root.path.evaluate(u).unwrap();
+            let actual = canvas_path.evaluate(u).unwrap();
+            assert!((expected.x - actual.x).abs() < 1e-8 && (expected.y - actual.y).abs() < 1e-8);
+        }
+        let saved = composition_core::encode_polycurve_bundle_json(&proxy, Some(&file), [1.0; 4], 0.0).unwrap();
+        assert_eq!(CurveFile::from_json(&saved).unwrap(), original);
+
+        let mut graph = Graph::new();
+        let mut source_op = NodeOp::poly_curve_default();
+        let NodeOp::PolyCurve { curve, primary_file, fill, stroke_enabled, options, .. } = &mut source_op else { unreachable!() };
+        *curve = proxy.clone();
+        *primary_file = Some(file.clone());
+        *fill = [1.0; 4];
+        *stroke_enabled = false;
+        options.width = 128;
+        options.height = 96;
+        options.use_crop = false;
+        let source = graph.add(source_op, "Imported JSON").unwrap();
+        let mut input_op = NodeOp::poly_curve_default();
+        let NodeOp::PolyCurve { curve, curve_source, primary_file, stroke_enabled, options, .. } = &mut input_op else { unreachable!() };
+        *curve = proxy;
+        *curve_source = CurveSource::Input;
+        *primary_file = Some(file);
+        *stroke_enabled = false;
+        options.width = 128;
+        options.height = 96;
+        options.use_crop = false;
+        let input = graph.add(input_op, "Input rerasterize").unwrap();
+        graph.connect(source, input, 0).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(input, 128, 96)).unwrap());
+        let executor = PacketExecutor::new(prepared, Arc::new(RegionSourceAdapter { source: Arc::new(super::super::FrameSources::default()) })).unwrap();
+        let roi = Region { x: 0, y: 0, width: 128, height: 96 };
+        for node in [source, input] {
+            let geometry = executor.request_data_frame(node, 1, 1).unwrap();
+            assert!(matches!(geometry.channel("curve"), Some(Channel::Curve(data)) if data.control_points() == canvas_proxy.control_points()));
+            let raster = executor.request_native_frame(node, 0, 1, roi).unwrap();
+            assert!(matches!(raster.channel("curve"), Some(Channel::Curve(data)) if data.control_points() == canvas_proxy.control_points()));
+            let pixels = &raster.raster(RASTER_CHANNEL).unwrap().pixels;
+            assert!(pixels[30 * 128 + 65].rgba[3] > 0.95);
+            assert_eq!(pixels[10 * 128 + 5].rgba[3], 0.0);
+        }
+        let tile = executor.request_native_frame(source, 0, 1, Region { x: 60, y: 25, width: 8, height: 8 }).unwrap();
+        assert!(tile.raster(RASTER_CHANNEL).unwrap().pixels.iter().all(|p| p.rgba[3] > 0.95));
+    }
+
+    #[test]
     fn pan_and_input_polycurve_preserve_named_geometry_and_splines() {
         use composition_core::{ColorStroke, CurveSource, PolyData};
         let mut graph = Graph::new();

@@ -206,6 +206,26 @@ pub fn parse_polycurve_bundle_json(text: &str) -> Result<(PolyData, craft_nurbs:
     Ok((curve, file))
 }
 
+pub fn polycurve_canvas_proxy(curve: &PolyData, source: Option<&craft_nurbs::CurveFile>, stroke: [f32; 4]) -> Result<PolyData, String> {
+    let Some(file) = source else { return Ok(curve.clone()); };
+    let root = file.curve(file.root).ok_or("CurveFile root not found")?;
+    if root.xf == craft_nurbs::geom::Affine::IDENTITY { return Ok(curve.clone()); }
+    let local = if root.path.controls().len() == curve.vertices.len() { curve.native_path(stroke)? } else { root.path.clone() };
+    let path = local.transformed(root.xf).map_err(|e| format!("CurveFile root {} canvas transform: {e}", file.root))?;
+    let mut result = curve.clone();
+    result.vertices = path.controls().iter().enumerate().take(512).map(|(index, control)| PolyVertex {
+        point: [control.position.x as f32, control.position.y as f32],
+        weight: control.weight,
+        rgba: Some(native_color(control.color)),
+        corner: path.is_corner(index),
+    }).collect();
+    result.closed = path.is_periodic();
+    result.mode = CurveMode::Nurbs;
+    result.native = (path.controls().len() <= 512).then_some(path);
+    result.validate()?;
+    Ok(result)
+}
+
 pub fn encode_polycurve_bundle_json(curve: &PolyData, source: Option<&craft_nurbs::CurveFile>, stroke: [f32; 4], stroke_width: f32) -> Result<String, String> {
     use craft_nurbs::{color::{Color, Paint}, geom::Affine, model::{Appearance, Curve, StrokeStyle}};
     let mut bundle = if let Some(source) = source { source.clone() } else {
