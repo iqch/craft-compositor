@@ -509,6 +509,19 @@ impl PacketExecutor {
                     }
                 }
             }
+        } else if matches!(&instance.op, NodeOp::ChannelMath { .. }) {
+            let selected = if instance.inputs.first().copied().flatten().is_some() { 0 } else { 1 };
+            let source = instance.inputs.get(selected).copied().flatten().ok_or_else(|| format!("ChannelMath {} has neither A nor B input", instance.id))?;
+            let index = instance.input_outputs.get(selected).copied().unwrap_or(0);
+            let upstream = self.output_descriptions(source)?;
+            let inherited = upstream.get(index).ok_or_else(|| format!("ChannelMath {} source has no output {index}", instance.id))?;
+            let format = inherited.channels.iter().find_map(|channel| match &channel.contract {
+                ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.clone()),
+                _ => None,
+            }).ok_or_else(|| format!("ChannelMath {} source has no raster format", instance.id))?;
+            if format.dimensions.is_none() { return Err(format!("ChannelMath {} source has no raster dimensions", instance.id)); }
+            format.validate()?;
+            descriptions = vec![raster_output(instance.outputs.first().map_or("raster", |port| port.name.as_str()), format)];
         } else if matches!(&instance.op, NodeOp::Merge { .. } | NodeOp::Over) {
             let selected = match &instance.op { NodeOp::Merge { format_source, swap, .. } => format_source.input_index() ^ (*swap as usize), _ => MergeFormatSource::B.input_index() };
             let source = instance.inputs.get(selected).copied().flatten().ok_or_else(|| format!("Merge {} has no connected format source input {}", instance.id, selected + 1))?;

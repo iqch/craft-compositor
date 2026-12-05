@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
-use composition_core::{merge_pixel, MergeFormatSource, MergeOperation, Node, NodeOp, Pixel, RasterFormat, RasterInfo};
+use composition_core::{channel_math_pixel, mask_value, merge_pixel, MergeFormatSource, MergeOperation, Node, NodeOp, Pixel, RasterFormat, RasterInfo};
 use composition_node_api::{raster_output, Channel, ChannelContract, ChannelDescription, NodeKernel, OutputDescription, Packet, Raster, Region, RenderRequest, UpstreamRequests, CURVE_CHANNEL, CURVES_CHANNEL, NATIVE_CURVES_CHANNEL, DIRTY_CHANNEL, RASTER_CHANNEL, RASTER_INFO_CHANNEL};
 
 pub struct MergeKernel;
+
+pub struct ChannelMathKernel;
 
 fn input_format(upstream: &dyn UpstreamRequests, slot: usize) -> Result<Option<RasterFormat>, String> {
     let Some(description) = upstream.input_output_description(slot)? else { return Ok(None); };
@@ -42,6 +44,21 @@ fn merged_crop(bounds: [Option<[u32; 4]>; 2], sizes: [[u32; 2]; 2], output_size:
         combined = Some(if let Some([x0, y0, x1, y1]) = combined { [x0.min(left), y0.min(top), x1.max(right), y1.max(bottom)] } else { [left, top, right, bottom] });
     }
     combined
+}
+
+fn operation_crop(bounds: [Option<[u32; 4]>; 2], sizes: [[u32; 2]; 2], output_size: [u32; 2], mix: f32, operation: MergeOperation) -> Option<[u32; 4]> {
+    let union = merged_crop(bounds, sizes, output_size, mix);
+    if mix < 1.0 { return union; }
+    match operation {
+        MergeOperation::OnTop => merged_crop([bounds[0], None], [sizes[0], [0, 0]], output_size, 1.0),
+        MergeOperation::Multiply => {
+            let a = bounds[0].unwrap_or([0, 0, sizes[0][0], sizes[0][1]]);
+            let b = bounds[1].unwrap_or([0, 0, sizes[1][0], sizes[1][1]]);
+            let common = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]).min(output_size[0]), a[3].min(b[3]).min(output_size[1])];
+            if common[0] < common[2] && common[1] < common[3] { Some(common) } else { None }
+        }
+        _ => union,
+    }
 }
 
 impl NodeKernel for MergeKernel {
@@ -128,11 +145,66 @@ impl NodeKernel for MergeKernel {
         let mut info = RasterInfo::new(format, output_size)?;
         info.ndc_bounds = metadata[preferred].and_then(|value| value.ndc_bounds).or_else(|| metadata[1-preferred].and_then(|value| value.ndc_bounds));
         let crop_sizes = [sizes[0].unwrap_or([0,0]), sizes[1].unwrap_or([0,0])];
-        info.crop_bounds = merged_crop(crops, crop_sizes, output_size, mix);
+        info.crop_bounds = operation_crop(crops, crop_sizes, output_size, mix, operation);
         result.set_raster_info(info)?;
         Ok(result)
     }
 
+}
+
+impl NodeKernel for ChannelMathKernel {
+    fn output_descriptions(&self, node: &Node) -> Vec<OutputDescription> {
+        node.outputs.iter().map(|port| raster_output(&port.name, RasterFormat::rgba32f(None))).collect()
+    }
+
+    fn evaluate(&self, node: &Node, output: usize, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
+        let (modes, mask_channel, mask_invert) = match &node.op {
+            NodeOp::ChannelMath { modes, mask_channel, mask_invert } => (*modes, *mask_channel, *mask_invert),
+            _ => return Err(format!("node {} is not a ChannelMath node", node.id)),
+        };
+        if output != 0 { return Err(format!("ChannelMath node {} has no output {output}", node.id)); }
+        let formats = [input_format(upstream, 0)?, input_format(upstream, 1)?, input_format(upstream, 2)?];
+        let preferred = if formats[0].is_some() { 0 } else { 1 };
+        let output_format = formats[preferred].as_ref().ok_or_else(|| format!("ChannelMath {} requires a raster A or B", node.id))?.clone();
+        let size = output_format.dimensions.unwrap_or([request.canvas.0, request.canvas.1]);
+        request.region.validate((size[0], size[1]))?;
+        let mut packets = [None, None, None];
+        for slot in 0..3 {
+            if formats[slot].is_none() { continue; }
+            let bounds = formats[slot].as_ref().and_then(|format| format.dimensions).unwrap_or([request.canvas.0, request.canvas.1]);
+            if let Some(region) = requested_part(request, bounds) {
+                packets[slot] = Some(upstream.input(slot, RenderRequest { region, frame: request.frame, canvas: (bounds[0], bounds[1]) })?);
+            }
+        }
+        let rasters = packets.each_ref().map(|packet| packet.as_ref().and_then(|packet| packet.channel(RASTER_CHANNEL).or_else(|| packet.channel("RGBA"))).and_then(|channel| match channel { Channel::Raster(raster) => Some(raster), _ => None }));
+        let metadata = packets.each_ref().map(|packet| packet.as_ref().and_then(|packet| packet.raster_info()));
+        let crops = metadata.map(|info| info.and_then(|value| value.crop_bounds));
+        let count = (request.region.width as usize).checked_mul(request.region.height as usize).ok_or("ChannelMath ROI exceeds address space")?;
+        let mut pixels = Vec::with_capacity(count);
+        for y in request.region.y..request.region.y + request.region.height {
+            for x in request.region.x..request.region.x + request.region.width {
+                let first = sample(rasters[0], x, y, crops[0]);
+                let second = sample(rasters[1], x, y, crops[1]);
+                let mask = if formats[2].is_some() { mask_value(sample(rasters[2], x, y, crops[2]), mask_channel, mask_invert) } else { 1.0 };
+                pixels.push(channel_math_pixel(first, second, modes, mask));
+            }
+        }
+        let mut result = Packet::new();
+        result.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
+        if let Some(source) = packets[preferred].as_ref() {
+            for (name, channel) in source.channels() {
+                if !matches!(name.as_str(), RASTER_CHANNEL | "RGBA" | RASTER_INFO_CHANNEL | DIRTY_CHANNEL) {
+                    result.insert(name.clone(), channel.clone())?;
+                }
+            }
+        }
+        let mut info = RasterInfo::new(output_format, size)?;
+        info.ndc_bounds = metadata[preferred].and_then(|value| value.ndc_bounds);
+        let sizes = [formats[0].as_ref().map(|fmt| fmt.dimensions.unwrap_or([request.canvas.0, request.canvas.1])).unwrap_or([0, 0]), formats[1].as_ref().map(|fmt| fmt.dimensions.unwrap_or([request.canvas.0, request.canvas.1])).unwrap_or([0, 0])];
+        info.crop_bounds = merged_crop([crops[0], crops[1]], sizes, size, 1.0);
+        result.set_raster_info(info)?;
+        Ok(result)
+    }
 }
 
 #[cfg(test)]
@@ -246,5 +318,63 @@ mod tests {
         assert_eq!(merged_crop(bounds, [[8, 5], [8, 5]], [8, 5], 0.0), Some([4, 0, 6, 2]));
         assert_eq!(merged_crop([Some([5, 0, 8, 2]), None], [[8, 5], [3, 2]], [4, 4], 1.0), Some([0, 0, 3, 2]));
         assert_eq!(merged_crop([Some([5, 0, 8, 2]), Some([6, 0, 8, 2])], [[8, 5], [8, 5]], [4, 4], 1.0), None);
+    }
+}
+
+#[cfg(test)]
+mod channel_math_kernel_tests {
+    use super::*;
+    use composition_core::{ChannelMathMode, Graph, MaskChannel};
+    use std::sync::Arc;
+
+    struct Sources;
+
+    impl UpstreamRequests for Sources {
+        fn input(&self, slot: usize, request: RenderRequest) -> Result<Arc<Packet>, String> {
+            let pixels = match slot {
+                0 => [Pixel::from_straight([0.2, 0.4, 0.6, 0.5]); 2],
+                1 => [Pixel::from_straight([0.3, 0.8, 0.5, 0.25]); 2],
+                2 => [Pixel::from_straight([0.0, 0.0, 0.0, 1.0]), Pixel::from_straight([1.0, 1.0, 1.0, 1.0])],
+                _ => return Err("unknown slot".into()),
+            };
+            let mut packet = Packet::new();
+            packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels.into_iter().collect())?))?;
+            packet.set_raster_info(RasterInfo::new(RasterFormat::rgba32f(Some([2, 1])), [2, 1])?)?;
+            Ok(Arc::new(packet))
+        }
+
+        fn external(&self, _node: u64, _request: RenderRequest) -> Result<Option<Arc<Packet>>, String> { Ok(None) }
+        fn input_output_description(&self, _slot: usize) -> Result<Option<OutputDescription>, String> {
+            Ok(Some(raster_output("raster", RasterFormat::rgba32f(Some([2, 1])))))
+        }
+    }
+
+    #[test]
+    fn channel_math_renders_masked_rgba_over_roi() {
+        let mut graph = Graph::new();
+        let a = graph.add(NodeOp::ImageInput, "A").unwrap();
+        let b = graph.add(NodeOp::ImageInput, "B").unwrap();
+        let mask = graph.add(NodeOp::ImageInput, "Mask").unwrap();
+        let op = NodeOp::ChannelMath { modes: [ChannelMathMode::A, ChannelMathMode::B, ChannelMathMode::Add, ChannelMathMode::Multiply], mask_channel: MaskChannel::Luma, mask_invert: false };
+        let id = graph.add(op, "ChannelMath").unwrap();
+        graph.connect(a, id, 0).unwrap();
+        graph.connect(b, id, 1).unwrap();
+        graph.connect(mask, id, 2).unwrap();
+        let request = RenderRequest { region: Region { x: 0, y: 0, width: 2, height: 1 }, frame: 5, canvas: (2, 1) };
+        let result = ChannelMathKernel.evaluate(graph.node(id).unwrap(), 0, request, &Sources).unwrap();
+        let pixels = &result.raster(RASTER_CHANNEL).unwrap().pixels;
+        assert_eq!(pixels.len(), 2);
+        assert_eq!(pixels[0].rgba, Pixel::from_straight([0.2, 0.4, 0.6, 0.5]).rgba);
+        assert!((pixels[1].rgba[3] - 0.125).abs() < 0.00001);
+        assert!((pixels[1].straight()[1] - 0.8).abs() < 0.00001);
+        assert_eq!(result.raster_info().unwrap().format.dimensions, Some([2, 1]));
+    }
+
+    #[test]
+    fn on_top_and_multiply_crop_to_relevant_matte() {
+        let bounds = [Some([0, 0, 2, 2]), Some([1, 0, 4, 2])];
+        assert_eq!(operation_crop(bounds, [[4, 2], [4, 2]], [4, 2], 1.0, MergeOperation::OnTop), Some([0, 0, 2, 2]));
+        assert_eq!(operation_crop(bounds, [[4, 2], [4, 2]], [4, 2], 1.0, MergeOperation::Multiply), Some([1, 0, 2, 2]));
+        assert_eq!(operation_crop(bounds, [[4, 2], [4, 2]], [4, 2], 0.5, MergeOperation::OnTop), Some([0, 0, 4, 2]));
     }
 }

@@ -7,7 +7,7 @@ use composition_node_basic::BasicKernel;
 use composition_node_pan::PanKernel;
 use composition_node_grade::GradeKernel;
 use composition_node_color_correct::ColorCorrectKernel;
-use composition_node_merge::MergeKernel;
+use composition_node_merge::{ChannelMathKernel, MergeKernel};
 use composition_node_invert::InvertKernel;
 use composition_node_exposure::ExposureKernel;
 use composition_node_ofx::OfxKernel;
@@ -48,6 +48,7 @@ impl NodeRegistry {
         registry.register("color_correct", Arc::new(ColorCorrectKernel));
         let merge: Arc<dyn NodeKernel> = Arc::new(MergeKernel);
         registry.register("merge", Arc::clone(&merge));
+        registry.register("channel_math", Arc::new(ChannelMathKernel));
         registry.register("over", merge);
         registry.parallel_builtin = true;
         registry
@@ -100,6 +101,7 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::ColorCorrect { .. } => "color_correct",
         NodeOp::Over => "over",
         NodeOp::Merge { .. } => "merge",
+        NodeOp::ChannelMath { .. } => "channel_math",
         NodeOp::Viewer => "viewer",
         NodeOp::Output => "output",
         NodeOp::Write { .. } => "write",

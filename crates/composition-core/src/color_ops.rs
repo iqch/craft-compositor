@@ -1,4 +1,4 @@
-use crate::{MaskChannel, MergeOperation, NodeOp, Pixel};
+use crate::{ChannelMathMode, MaskChannel, MergeOperation, NodeOp, Pixel};
 
 fn signed_pow(value: f32, exponent: f32) -> f32 {
     value.signum() * value.abs().powf(exponent)
@@ -70,10 +70,29 @@ pub fn color_correct_pixel_masked(pixel: Pixel, operation: &NodeOp, mask: f32) -
     blend(pixel, Pixel::from_straight(straight), *mix * mask.clamp(0.0, 1.0))
 }
 
+pub fn channel_math_pixel(a: Pixel, b: Pixel, modes: [ChannelMathMode; 4], mask: f32) -> Pixel {
+    let first = a.straight();
+    let second = b.straight();
+    let mut rgba = std::array::from_fn(|index| match modes[index] {
+        ChannelMathMode::A => first[index],
+        ChannelMathMode::B => second[index],
+        ChannelMathMode::Add => first[index] + second[index],
+        ChannelMathMode::Multiply => first[index] * second[index],
+    });
+    rgba[3] = rgba[3].clamp(0.0, 1.0);
+    blend(a, Pixel::from_straight(rgba), mask.clamp(0.0, 1.0))
+}
+
 pub fn merge_pixel(foreground: Pixel, background: Pixel, operation: MergeOperation, mix: f32) -> Pixel {
     let a = foreground.rgba[3].clamp(0.0, 1.0);
     let b = background.rgba[3].clamp(0.0, 1.0);
-    let composite = if operation == MergeOperation::Plus {
+    let composite = if operation == MergeOperation::Multiply {
+        Pixel { rgba: std::array::from_fn(|channel| if channel == 3 { a * b } else { foreground.rgba[channel] * background.rgba[channel] }) }
+    } else if operation == MergeOperation::OnTop {
+        let over_alpha = a + b * (1.0 - a);
+        let scale = if over_alpha > 0.0 { a / over_alpha } else { 0.0 };
+        Pixel { rgba: std::array::from_fn(|channel| if channel == 3 { a } else { (foreground.rgba[channel] + background.rgba[channel] * (1.0 - a)) * scale }) }
+    } else if operation == MergeOperation::Plus {
         Pixel { rgba: std::array::from_fn(|channel| if channel == 3 { (a + b).min(1.0) } else { foreground.rgba[channel] + background.rgba[channel] }) }
     } else {
         let mut out = [0.0; 4];
@@ -82,7 +101,7 @@ pub fn merge_pixel(foreground: Pixel, background: Pixel, operation: MergeOperati
             let ca = if a > 0.0 { foreground.rgba[channel] / a } else { 0.0 };
             let cb = if b > 0.0 { background.rgba[channel] / b } else { 0.0 };
             let combined = match operation {
-                MergeOperation::Over | MergeOperation::Plus => ca,
+                MergeOperation::Over | MergeOperation::OnTop | MergeOperation::Plus => ca,
                 MergeOperation::Behind => cb,
                 MergeOperation::Multiply => ca * cb,
                 MergeOperation::Screen => ca + cb - ca * cb,
@@ -193,5 +212,50 @@ mod behind_tests {
         assert_eq!(merge_pixel(a, b, MergeOperation::Behind, 0.0).rgba, b.rgba);
         let legacy: NodeOp = serde_json::from_str(r#"{"kind":"merge","operation":"over","mix":1.0}"#).unwrap();
         assert!(matches!(legacy, NodeOp::Merge { swap: false, .. }));
+    }
+}
+
+#[cfg(test)]
+mod channel_math_and_merge_tests {
+    use super::*;
+
+    fn near(left: f32, right: f32) { assert!((left - right).abs() < 0.00001, "{left} != {right}"); }
+
+    #[test]
+    fn multiply_products_alpha_and_preserves_premultiplication() {
+        let a = Pixel::from_straight([0.8, 0.3, 0.6, 0.25]);
+        let b = Pixel::from_straight([0.4, 0.5, 0.2, 0.5]);
+        let out = merge_pixel(a, b, MergeOperation::Multiply, 1.0);
+        near(out.rgba[3], 0.125);
+        near(out.rgba[0], 0.04);
+        near(out.straight()[0], 0.32);
+        near(merge_pixel(a, b, MergeOperation::Multiply, 0.0).rgba[3], 0.5);
+    }
+
+    #[test]
+    fn on_top_is_over_limited_to_foreground_alpha() {
+        let a = Pixel::from_straight([1.0, 0.0, 0.0, 0.5]);
+        let b = Pixel::from_straight([0.0, 0.0, 1.0, 1.0]);
+        let out = merge_pixel(a, b, MergeOperation::OnTop, 1.0);
+        near(out.rgba[3], 0.5);
+        near(out.rgba[0], 0.25);
+        near(out.rgba[2], 0.25);
+        near(merge_pixel(Pixel::from_straight([0.0; 4]), b, MergeOperation::OnTop, 1.0).rgba[3], 0.0);
+        near(merge_pixel(a, b, MergeOperation::Over, 1.0).rgba[3], 1.0);
+    }
+
+    #[test]
+    fn channel_math_modes_apply_per_component_and_mask_blends_with_a() {
+        let a = Pixel::from_straight([0.2, 0.4, 0.6, 0.5]);
+        let b = Pixel::from_straight([0.3, 0.8, 0.5, 0.25]);
+        let modes = [ChannelMathMode::A, ChannelMathMode::B, ChannelMathMode::Add, ChannelMathMode::Multiply];
+        let calculated = channel_math_pixel(a, b, modes, 1.0);
+        near(calculated.rgba[3], 0.125);
+        near(calculated.straight()[0], 0.2);
+        near(calculated.straight()[1], 0.8);
+        near(calculated.straight()[2], 1.1);
+        assert_eq!(channel_math_pixel(a, b, modes, 0.0).rgba, a.rgba);
+        let midpoint = channel_math_pixel(a, b, modes, 0.5);
+        for i in 0..4 { near(midpoint.rgba[i], (a.rgba[i] + calculated.rgba[i]) * 0.5); }
     }
 }

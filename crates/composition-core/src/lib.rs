@@ -27,7 +27,7 @@ mod patterns;
 pub use patterns::{PatternSettings, FieldVectorMode, available_pattern_presets, find_pattern};
 pub use craft_nurbs::CurveFile;
 pub use drawing::{PolyCurveLayer, parse_polycurve_bundle_json, polycurve_canvas_proxy, encode_polycurve_bundle_json, GeneratorOptions, ShapeMode, RampMode, RampVertex, RampData, PolyData, PolyVertex, CurveMode, CurveSource, SplineData, SplineDomain, ColorStroke, ColorMode, Domain, Profile, StrokeJoin, StrokeCap, gradient_color, gradient_stops, RampOutput, CurveInsertion, curve_insertion, conical_position, ramp_stops, ramp_color, seed_conical_vertices};
-pub use color_ops::{color_correct_pixel, color_correct_pixel_masked, grade_pixel, grade_pixel_masked, mask_value, merge_pixel};
+pub use color_ops::{channel_math_pixel, color_correct_pixel, color_correct_pixel_masked, grade_pixel, grade_pixel_masked, mask_value, merge_pixel};
 pub use raster::{AlphaMode, RasterFormat, RasterInfo, SampleFormat};
 pub use onscreen::{ofx_hidden_parameters, parse_ofx_controls, OnscreenControl, OnscreenControlKind, OnscreenGizmo, OnscreenGizmoLayer, OnscreenGizmoShape};
 
@@ -58,11 +58,21 @@ pub enum MaskChannel {
 #[serde(rename_all = "snake_case")]
 pub enum MergeOperation {
     Over,
+    OnTop,
     Behind,
     Plus,
     Multiply,
     Screen,
     Difference,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelMathMode {
+    A,
+    B,
+    Add,
+    Multiply,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -168,6 +178,7 @@ pub enum NodeOp {
     },
     Over,
     Merge { operation: MergeOperation, mix: f32, #[serde(default)] format_source: MergeFormatSource, #[serde(default)] swap: bool },
+    ChannelMath { modes: [ChannelMathMode; 4], #[serde(default)] mask_channel: MaskChannel, #[serde(default)] mask_invert: bool },
     Viewer,
     Output,
     Write { filename: String, first_frame: i32, last_frame: i32, frame_increment: u32, #[serde(default)] format: Option<RasterFormat>, #[serde(default = "default_writer_force_resolution")] force_resolution: bool, #[serde(default = "default_writer_roi_rows")] roi_rows: u32, #[serde(default)] delay: u64, #[serde(default = "default_fit_border")] border: FitBorderMode, #[serde(default = "default_fit_interpolation")] interpolation: InterpolationMode },
@@ -211,6 +222,7 @@ impl NodeOp {
             }
         }
         if matches!(self, Self::Displace { .. }) { return match index { 0 => "Source".into(), 1 => "Vector Field".into(), _ => format!("Input {}", index + 1) }; }
+        if matches!(self, Self::ChannelMath { .. }) { return match index { 0 => "A".into(), 1 => "B".into(), 2 => "Mask".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::Grade { .. } | Self::ColorCorrect { .. }) { return match index { 0 => "Source".into(), 1 => "Mask".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::PolyCurve { .. }) { return match index { 0 => "Source".into(), 1 => "Raster".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::CurveRegion { .. }) { return match index { 0 => "Outer".into(), 1 => "Inner".into(), _ => format!("Input {}", index + 1) }; }
@@ -233,6 +245,10 @@ impl NodeOp {
 
     pub fn merge_default() -> Self {
         Self::Merge { operation: MergeOperation::Over, mix: 1.0, format_source: MergeFormatSource::B, swap: false }
+    }
+
+    pub fn channel_math_default() -> Self {
+        Self::ChannelMath { modes: [ChannelMathMode::A; 4], mask_channel: MaskChannel::Luma, mask_invert: false }
     }
 
     pub fn color_correct_default() -> Self {
@@ -298,6 +314,7 @@ impl NodeOp {
         match self {
             Self::Solid { .. } | Self::Pattern { .. } | Self::VectorField { .. } | Self::ImageInput | Self::ExternalSource | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
             Self::Background { .. } | Self::Checkerboard { .. } => 1,
+            Self::ChannelMath { .. } => 3,
             Self::Displace { .. } | Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
             Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } | Self::SdfMeta { inputs, .. } => *inputs,
             _ => 1,
@@ -722,7 +739,7 @@ impl Graph {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).ok_or_else(|| Error::Invalid("node ID overflow".into()))?;
         let mut outputs = default_output_ports();
-        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. }) {
+        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. }) {
             outputs[0].name = "raster".into();
         }
         // Viewer is a terminal consumer, not a source of output ports.
@@ -762,7 +779,7 @@ impl Graph {
         if let NodeOp::Container { outputs, content, .. } = &op {
             node.outputs = Self::container_output_ports(content, *outputs);
         }
-        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. }) {
+        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. }) {
             node.outputs[0].name = "raster".into();
         }
         ensure_drawing_output(&op, &mut node.outputs);
@@ -865,7 +882,7 @@ impl Graph {
         } else if replacement.outputs.is_empty() {
             replacement.outputs = default_output_ports();
         }
-        if !replacement.outputs.is_empty() && matches!(&op, NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. }) {
+        if !replacement.outputs.is_empty() && matches!(&op, NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. }) {
             replacement.outputs[0].name = "raster".into();
         }
         if let NodeOp::Container { outputs, content, .. } = &op {
@@ -1996,5 +2013,35 @@ mod craft_patterns_graph_tests {
         assert_eq!(graph.node(mask).unwrap().inputs.len(), 0);
         assert_eq!(graph.node(vector).unwrap().inputs.len(), 0);
         assert_eq!(graph.node(displace).unwrap().op.input_name(1), "Vector Field");
+    }
+}
+
+#[cfg(test)]
+mod channel_math_graph_contract_tests {
+    use super::*;
+
+    #[test]
+    fn channel_math_has_three_named_inputs_and_serializes() {
+        let op = NodeOp::channel_math_default();
+        assert_eq!(op.input_count(), 3);
+        assert_eq!(op.input_name(0), "A");
+        assert_eq!(op.input_name(1), "B");
+        assert_eq!(op.input_name(2), "Mask");
+        let json = serde_json::to_value(&op).unwrap();
+        assert_eq!(json["kind"], "channel_math");
+        assert_eq!(json["modes"], serde_json::json!(["a", "a", "a", "a"]));
+        let restored: NodeOp = serde_json::from_value(json).unwrap();
+        assert_eq!(restored, op);
+        let mut graph = Graph::new();
+        let id = graph.add(restored, "ChannelMath").unwrap();
+        assert_eq!(graph.node(id).unwrap().inputs.len(), 3);
+    }
+
+    #[test]
+    fn new_merge_operation_deserializes_without_changing_legacy_over() {
+        let old = serde_json::json!({"kind":"merge", "operation":"over", "mix":1.0});
+        assert!(matches!(serde_json::from_value::<NodeOp>(old).unwrap(), NodeOp::Merge { operation: MergeOperation::Over, .. }));
+        let new = serde_json::json!({"kind":"merge", "operation":"on_top", "mix":1.0});
+        assert!(matches!(serde_json::from_value::<NodeOp>(new).unwrap(), NodeOp::Merge { operation: MergeOperation::OnTop, .. }));
     }
 }

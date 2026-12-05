@@ -1,3 +1,7 @@
+# CORE-R26 — Merge alpha, On Top и ChannelMath (candidate)
+
+См. [контракт ChannelMath и Merge](docs/channel-math-and-merge-r26.md). Новая нода 3-input ChannelMath и операции Multiply/On Top требуют Cargo-проверки, публикации общей библиотеки и обновления потребителей.
+
 # Craft Compositor
 
 ## CORE-R24 — textured colored curves and component bindings (candidate)
