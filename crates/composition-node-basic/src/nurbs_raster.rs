@@ -3,7 +3,7 @@ use composition_node_api::{Raster, Region};
 mod texture_mapping { include!("texture_mapping.rs"); }
 use std::{collections::VecDeque, sync::{Arc, Mutex}};
 use craft_nurbs::SamplingOptions;
-use craft_nurbs::{LineJoin, LineCap, color::{Color, Paint}, geom::Affine, model::{Appearance, Curve, StrokeStyle}, prepare::PreparedCurve, raster::Request};
+use craft_nurbs::{LineJoin, LineCap, color::{Color, Paint}, geom::{Affine, Shape}, model::{Appearance, Curve, StrokeStyle}, prepare::{PreparedCurve, PreparedStroke}, raster::{self, Request}};
 
 const TILE: u32 = 512;
 const TOLERANCE: f64 = 0.025;
@@ -18,6 +18,21 @@ pub(crate) fn linear_pixel(bytes: &[u8]) -> Pixel {
     let alpha = bytes[3] as f32 / 255.0;
     if alpha == 0.0 { return Pixel { rgba: [0.0; 4] }; }
     Pixel { rgba: [decode_srgb(bytes[0] as f32 / 255.0 / alpha) * alpha, decode_srgb(bytes[1] as f32 / 255.0 / alpha) * alpha, decode_srgb(bytes[2] as f32 / 255.0 / alpha) * alpha, alpha] }
+}
+
+pub(super) fn rasterize_prepared(prepared: &PreparedCurve, request: Request, even_odd_fill: bool) -> Result<raster::Raster, String> {
+    if !even_odd_fill { return prepared.rasterize(request); }
+    if !prepared.visible { return raster::transparent(request); }
+    let mut target = raster::rasterize_fill_parallel(&prepared.outline, request, true, raster::paint_sampler(&prepared.fill, prepared.outline.bounding_box())?)?;
+    if let Some(stroke) = &prepared.stroke {
+        let layer = match stroke {
+            PreparedStroke::Plain { outline, paint } => raster::rasterize_fill_parallel(outline, request, false, raster::paint_sampler(paint, outline.bounding_box())?)?,
+            PreparedStroke::Colored(strip) => raster::rasterize_quads(&strip.outline, &strip.quads, request, 1.0, true, false)?,
+        };
+        raster::over(&mut target, &layer)?;
+    }
+    for value in &mut target.pixels { *value = (f32::from(*value) * prepared.opacity).round() as u8; }
+    Ok(target)
 }
 
 fn mask_pixel(color: [f32; 4], alpha: u8) -> Pixel {
@@ -39,6 +54,7 @@ struct PreparationKey {
 }
 
 struct PreparedPair {
+    even_odd_fill: bool,
     fill: Option<PreparedCurve>,
     stroke: Option<PreparedCurve>,
     texture_map: Mutex<Option<Arc<texture_mapping::CurveTextureMap>>>,
@@ -55,6 +71,7 @@ fn prepare(key: &PreparationKey) -> Result<PreparedPair, String> {
     let draw_fill = curve.closed && curve.vertices.len() > 2 && fill[3] > 0.0;
     let draw_stroke = stroke_width > 0.0 && (stroke[3] > 0.0 || colored && curve.vertices.iter().any(|vertex| vertex.rgba.is_some_and(|rgba| rgba[3] > 0.0)));
     let path = curve.native_path(stroke)?;
+    let even_odd_fill = path.has_closed_pastes();
     let mut stroke_style = StrokeStyle::new(Paint::solid(Color::WHITE), stroke_width as _);
     stroke_style.join = match join { StrokeJoin::Miter => LineJoin::Miter, StrokeJoin::Round => LineJoin::Round, StrokeJoin::Bevel => LineJoin::Bevel };
     stroke_style.cap = match cap { StrokeCap::Butt => LineCap::Butt, StrokeCap::Round => LineCap::Round, StrokeCap::Square => LineCap::Square };
@@ -68,7 +85,7 @@ fn prepare(key: &PreparationKey) -> Result<PreparedPair, String> {
             _ => PreparedCurve::new(&stroke_curve, TOLERANCE, STEPS)?,
         })
     } else { None };
-    Ok(PreparedPair { fill: fill_prepared, stroke: stroke_prepared, texture_map: Mutex::new(None) })
+    Ok(PreparedPair { even_odd_fill, fill: fill_prepared, stroke: stroke_prepared, texture_map: Mutex::new(None) })
 }
 
 fn cached_prepare(storage: &PreparedCache, key: PreparationKey) -> Result<Arc<PreparedPair>, String> {
@@ -105,7 +122,7 @@ pub(crate) fn render(curve: &PolyData, fill: [f32; 4], stroke: [f32; 4], stroke_
             let width = TILE.min(region.width - ox);
             let height = TILE.min(region.height - oy);
             let request = || Request { view: Affine::IDENTITY, x: (region.x + ox) as i32, y: (region.y + oy) as i32, width, height, threads: 1 };
-            let fill_image = fill_prepared.as_ref().map(|prepared| prepared.rasterize(request())).transpose().map_err(|error| error.to_string())?;
+            let fill_image = fill_prepared.as_ref().map(|fill| rasterize_prepared(fill, request(), prepared.even_odd_fill)).transpose().map_err(|error| error.to_string())?;
             let stroke_image = stroke_prepared.as_ref().map(|prepared| prepared.rasterize(request())).transpose().map_err(|error| error.to_string())?;
             let expected = width as usize * height as usize * 4;
             if fill_image.as_ref().is_some_and(|image| image.pixels.len() != expected) || stroke_image.as_ref().is_some_and(|image| image.pixels.len() != expected) { return Err("Craft NURBS returned an invalid raster size".into()); }
