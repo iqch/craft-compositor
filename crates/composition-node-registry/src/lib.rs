@@ -2,12 +2,12 @@
 
 use composition_core::NodeOp;
 use composition_node_api::NodeKernel;
-use composition_node_io::{ReadKernel, ExternalSourceKernel, ViewerKernel, WriteKernel};
+use composition_node_io::{ReadKernel, ExternalSourceKernel, CurveSelectKernel, ViewerKernel, WriteKernel};
 use composition_node_basic::BasicKernel;
 use composition_node_pan::PanKernel;
 use composition_node_grade::GradeKernel;
 use composition_node_color_correct::ColorCorrectKernel;
-use composition_node_merge::{ChannelMathKernel, MergeKernel};
+use composition_node_merge::{ChannelMathKernel, MergeKernel, RasterMixKernel};
 use composition_node_invert::InvertKernel;
 use composition_node_exposure::ExposureKernel;
 use composition_node_ofx::OfxKernel;
@@ -36,6 +36,7 @@ impl NodeRegistry {
             registry.register(kind, Arc::clone(&basic));
         }
         registry.register("external_source", Arc::new(ExternalSourceKernel));
+        registry.register("curve_select", Arc::new(CurveSelectKernel));
         registry.register("pan", Arc::new(PanKernel));
         registry.register("viewer", Arc::new(ViewerKernel));
         registry.register("write", Arc::new(WriteKernel));
@@ -49,6 +50,7 @@ impl NodeRegistry {
         let merge: Arc<dyn NodeKernel> = Arc::new(MergeKernel);
         registry.register("merge", Arc::clone(&merge));
         registry.register("channel_math", Arc::new(ChannelMathKernel));
+        registry.register("raster_mix", Arc::new(RasterMixKernel));
         registry.register("over", merge);
         registry.parallel_builtin = true;
         registry
@@ -92,7 +94,8 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::CurveRegion { .. } => "curve_region",
         NodeOp::SdfMeta { .. } => "sdf_meta",
         NodeOp::ImageInput => "image_input",
-        NodeOp::ExternalSource => "external_source",
+        NodeOp::ExternalSource { .. } => "external_source",
+        NodeOp::CurveSelect { .. } => "curve_select",
         NodeOp::Read { .. } => "read",
         NodeOp::Exposure { .. } => "exposure",
         NodeOp::AnimCurve { .. } => "anim_curve",
@@ -102,6 +105,7 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::Over => "over",
         NodeOp::Merge { .. } => "merge",
         NodeOp::ChannelMath { .. } => "channel_math",
+        NodeOp::RasterMix { .. } => "raster_mix",
         NodeOp::Viewer => "viewer",
         NodeOp::Output => "output",
         NodeOp::Write { .. } => "write",

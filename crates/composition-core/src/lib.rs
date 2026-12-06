@@ -26,8 +26,18 @@ mod drawing;
 mod patterns;
 pub use patterns::{PatternSettings, FieldVectorMode, available_pattern_presets, find_pattern};
 pub use craft_nurbs::CurveFile;
+/// The stable, human-readable selector for an authored native CurveFile.
+/// Geometry records referenced only by Debris are not separate selectable objects.
+pub fn native_curve_name(file: &CurveFile) -> &str {
+    file.curves.iter().find(|record| record.id == file.root).map(|record| record.name.as_str()).unwrap_or("")
+}
+
+pub fn select_native_curves(files: &[CurveFile], excluded: &[String]) -> Vec<CurveFile> {
+    files.iter().filter(|file| !excluded.iter().any(|name| name == native_curve_name(file))).cloned().collect()
+}
+
 pub use drawing::{PolyCurveLayer, parse_polycurve_bundle_json, polycurve_canvas_proxy, encode_polycurve_bundle_json, GeneratorOptions, ShapeMode, RampMode, RampVertex, RampData, PolyData, PolyVertex, CurveMode, CurveSource, SplineData, SplineDomain, ColorStroke, ColorMode, Domain, Profile, StrokeJoin, StrokeCap, gradient_color, gradient_stops, RampOutput, CurveInsertion, curve_insertion, conical_position, ramp_stops, ramp_color, seed_conical_vertices};
-pub use color_ops::{channel_math_pixel, color_correct_pixel, color_correct_pixel_masked, grade_pixel, grade_pixel_masked, mask_value, merge_pixel};
+pub use color_ops::{raster_mix_pixel, channel_math_pixel, color_correct_pixel, color_correct_pixel_masked, grade_pixel, grade_pixel_masked, mask_value, merge_pixel};
 pub use raster::{AlphaMode, RasterFormat, RasterInfo, SampleFormat};
 pub use onscreen::{ofx_hidden_parameters, parse_ofx_controls, OnscreenControl, OnscreenControlKind, OnscreenGizmo, OnscreenGizmoLayer, OnscreenGizmoShape};
 
@@ -153,7 +163,9 @@ pub enum NodeOp {
     Pan { #[serde(default)] zoom_origin: [f32; 2], #[serde(default)] zoom: f32, #[serde(default)] zoom_neutral: f32, #[serde(default, rename = "move")] move_by: [f32; 2] },
     ImageInput,
     /// Named application-host source with independent combined/raster/curve outputs.
-    ExternalSource,
+    ExternalSource { #[serde(default, skip_serializing_if = "Vec::is_empty")] excluded: Vec<String> },
+    /// Select named native CurveFile bundles from an upstream curves channel.
+    CurveSelect { #[serde(default, skip_serializing_if = "Vec::is_empty")] excluded: Vec<String> },
     Read { filename: String, first_frame: i32, last_frame: i32, before: BoundaryMode, after: BoundaryMode },
     Exposure { stops: f32 },
     AnimCurve { time: f64, splines: Vec<AnimSpline> },
@@ -179,6 +191,7 @@ pub enum NodeOp {
     Over,
     Merge { operation: MergeOperation, mix: f32, #[serde(default)] format_source: MergeFormatSource, #[serde(default)] swap: bool },
     ChannelMath { modes: [ChannelMathMode; 4], #[serde(default)] mask_channel: MaskChannel, #[serde(default)] mask_invert: bool },
+    RasterMix { mix: f32, #[serde(default)] mask_channel: MaskChannel, #[serde(default)] mask_invert: bool },
     Viewer,
     Output,
     Write { filename: String, first_frame: i32, last_frame: i32, frame_increment: u32, #[serde(default)] format: Option<RasterFormat>, #[serde(default = "default_writer_force_resolution")] force_resolution: bool, #[serde(default = "default_writer_roi_rows")] roi_rows: u32, #[serde(default)] delay: u64, #[serde(default = "default_fit_border")] border: FitBorderMode, #[serde(default = "default_fit_interpolation")] interpolation: InterpolationMode },
@@ -222,7 +235,7 @@ impl NodeOp {
             }
         }
         if matches!(self, Self::Displace { .. }) { return match index { 0 => "Source".into(), 1 => "Vector Field".into(), _ => format!("Input {}", index + 1) }; }
-        if matches!(self, Self::ChannelMath { .. }) { return match index { 0 => "A".into(), 1 => "B".into(), 2 => "Mask".into(), _ => format!("Input {}", index + 1) }; }
+        if matches!(self, Self::ChannelMath { .. } | Self::RasterMix { .. }) { return match index { 0 => "A".into(), 1 => "B".into(), 2 => "Mask".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::Grade { .. } | Self::ColorCorrect { .. }) { return match index { 0 => "Source".into(), 1 => "Mask".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::PolyCurve { .. }) { return match index { 0 => "Source".into(), 1 => "Raster".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::CurveRegion { .. }) { return match index { 0 => "Outer".into(), 1 => "Inner".into(), _ => format!("Input {}", index + 1) }; }
@@ -246,6 +259,10 @@ impl NodeOp {
     pub fn merge_default() -> Self {
         Self::Merge { operation: MergeOperation::Over, mix: 1.0, format_source: MergeFormatSource::B, swap: false }
     }
+
+    pub fn curve_select_default() -> Self { Self::CurveSelect { excluded: Vec::new() } }
+
+    pub fn raster_mix_default() -> Self { Self::RasterMix { mix: 0.5, mask_channel: MaskChannel::Luma, mask_invert: false } }
 
     pub fn channel_math_default() -> Self {
         Self::ChannelMath { modes: [ChannelMathMode::A; 4], mask_channel: MaskChannel::Luma, mask_invert: false }
@@ -312,9 +329,9 @@ impl NodeOp {
 
     pub fn input_count(&self) -> usize {
         match self {
-            Self::Solid { .. } | Self::Pattern { .. } | Self::VectorField { .. } | Self::ImageInput | Self::ExternalSource | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
+            Self::Solid { .. } | Self::Pattern { .. } | Self::VectorField { .. } | Self::ImageInput | Self::ExternalSource { .. } | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
             Self::Background { .. } | Self::Checkerboard { .. } => 1,
-            Self::ChannelMath { .. } => 3,
+            Self::ChannelMath { .. } | Self::RasterMix { .. } => 3,
             Self::Displace { .. } | Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
             Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } | Self::SdfMeta { inputs, .. } => *inputs,
             _ => 1,
@@ -324,6 +341,11 @@ impl NodeOp {
     fn validate(&self) -> Result<(), Error> {
         if let Some(options) = self.generator_options() { options.validate().map_err(Error::Invalid)?; }
         match self {
+            Self::ExternalSource { excluded } | Self::CurveSelect { excluded } => {
+                if excluded.len() > 1024 || excluded.iter().any(|name| name.is_empty() || name.len() > 4096 || name.chars().any(char::is_control)) {
+                    return Err(Error::Invalid("native curve selection exceeds limits or has invalid names".into()));
+                }
+            }
             Self::Pattern { settings } | Self::VectorField { settings, .. } => settings.validate().map_err(Error::Invalid)?,
             Self::Displace { amount, .. } => {
                 if amount.iter().any(|value| !value.is_finite() || value.abs() > 512.0) {
@@ -384,6 +406,9 @@ impl NodeOp {
             }
             Self::Exposure { stops } if !stops.is_finite() || !(-32.0..=32.0).contains(stops) => {
                 return Err(Error::Invalid("exposure must be finite and in [-32, 32]".into()));
+            }
+            Self::RasterMix { mix, .. } if !mix.is_finite() || !(0.0..=1.0).contains(mix) => {
+                return Err(Error::Invalid("RasterMix mix must be in [0, 1]".into()));
             }
             Self::Merge { mix, .. } if !mix.is_finite() || !(0.0..=1.0).contains(mix) => {
                 return Err(Error::Invalid("Merge mix must be in [0, 1]".into()));
@@ -449,7 +474,11 @@ pub struct ReferenceOrigin {
 }
 
 fn ensure_drawing_output(op: &NodeOp, outputs: &mut Vec<OutputPort>) {
-    if matches!(op, NodeOp::ExternalSource) {
+    if matches!(op, NodeOp::CurveSelect { .. }) {
+        *outputs = vec![OutputPort { name: "Curves".into(), kind: OutputKind::Curve }];
+        return;
+    }
+    if matches!(op, NodeOp::ExternalSource { .. }) {
         *outputs = vec![
             OutputPort { name: "Raster + Curves".into(), kind: OutputKind::Image },
             OutputPort { name: "Raster".into(), kind: OutputKind::RgbaImage },
@@ -736,7 +765,7 @@ impl Graph {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).ok_or_else(|| Error::Invalid("node ID overflow".into()))?;
         let mut outputs = default_output_ports();
-        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. }) {
+        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. }) {
             outputs[0].name = "raster".into();
         }
         // Viewer is a terminal consumer, not a source of output ports.
@@ -765,7 +794,7 @@ impl Graph {
                 node.animation.remove("weights");
             } else { return Err(Error::Invalid("new operation has a different input count".into())); }
         }
-        if matches!(node.op, NodeOp::ExternalSource) && !matches!(op, NodeOp::ExternalSource) {
+        if matches!(node.op, NodeOp::ExternalSource { .. }) && !matches!(op, NodeOp::ExternalSource { .. }) {
             node.outputs = default_output_ports();
         }
         if matches!(&op, NodeOp::Viewer | NodeOp::AnimCurve { .. }) {
@@ -776,7 +805,7 @@ impl Graph {
         if let NodeOp::Container { outputs, content, .. } = &op {
             node.outputs = Self::container_output_ports(content, *outputs);
         }
-        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. }) {
+        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. }) {
             node.outputs[0].name = "raster".into();
         }
         ensure_drawing_output(&op, &mut node.outputs);
@@ -873,13 +902,13 @@ impl Graph {
         replacement.inputs.resize(new_count, None);
         replacement.input_outputs.resize(new_count, 0);
         if matches!(&replacement.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) && !matches!(&op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. } | NodeOp::Container { .. }) { replacement.outputs.truncate(1); }
-        if matches!(&replacement.op, NodeOp::ExternalSource) && !matches!(&op, NodeOp::ExternalSource) { replacement.outputs = default_output_ports(); }
+        if matches!(&replacement.op, NodeOp::ExternalSource { .. }) && !matches!(&op, NodeOp::ExternalSource { .. }) { replacement.outputs = default_output_ports(); }
         if matches!(&op, NodeOp::Viewer | NodeOp::AnimCurve { .. }) {
             replacement.outputs.clear();
         } else if replacement.outputs.is_empty() {
             replacement.outputs = default_output_ports();
         }
-        if !replacement.outputs.is_empty() && matches!(&op, NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. }) {
+        if !replacement.outputs.is_empty() && matches!(&op, NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. }) {
             replacement.outputs[0].name = "raster".into();
         }
         if let NodeOp::Container { outputs, content, .. } = &op {
@@ -1147,7 +1176,8 @@ impl Graph {
                 return Err(Error::Invalid("zero or duplicate node ID".into()));
             }
             node.op.validate()?;
-            if matches!(node.op, NodeOp::ExternalSource) && node.outputs != vec![OutputPort { name: "Raster + Curves".into(), kind: OutputKind::Image }, OutputPort { name: "Raster".into(), kind: OutputKind::RgbaImage }, OutputPort { name: "Curves".into(), kind: OutputKind::Curve }] { return Err(Error::Invalid("ExternalSource must have exactly three standard outputs".into())); }
+            if matches!(node.op, NodeOp::CurveSelect { .. }) && node.outputs != vec![OutputPort { name: "Curves".into(), kind: OutputKind::Curve }] { return Err(Error::Invalid("CurveSelect must have one typed curves output".into())); }
+            if matches!(node.op, NodeOp::ExternalSource { .. }) && node.outputs != vec![OutputPort { name: "Raster + Curves".into(), kind: OutputKind::Image }, OutputPort { name: "Raster".into(), kind: OutputKind::RgbaImage }, OutputPort { name: "Curves".into(), kind: OutputKind::Curve }] { return Err(Error::Invalid("ExternalSource must have exactly three standard outputs".into())); }
             if matches!(node.op, NodeOp::AnimCurve { .. }) && !node.outputs.is_empty() { return Err(Error::Invalid("AnimCurve has no raster ports".into())); }
             if let NodeOp::Container { inputs, outputs, content } = &node.op {
                 let nested = Self::from_container_content(content)?;
@@ -1317,10 +1347,25 @@ mod tests {
     }
 
     #[test]
+    fn raster_mix_node_is_serializable_and_uses_three_raster_inputs() {
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::raster_mix_default(), "RasterMix").unwrap();
+        let node = graph.node(id).unwrap();
+        assert_eq!(node.inputs.len(), 3);
+        assert_eq!((0..3).map(|slot| node.op.input_name(slot)).collect::<Vec<_>>(), vec!["A", "B", "Mask"]);
+        let saved = serde_json::to_string(&graph).unwrap();
+        let restored: Graph = serde_json::from_str(&saved).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.node(id).unwrap().op, NodeOp::raster_mix_default());
+        assert_eq!(restored.node(id).unwrap().outputs[0].name, "raster");
+        assert!(graph.set_op(id, NodeOp::RasterMix { mix: 1.5, mask_channel: MaskChannel::Luma, mask_invert: false }).is_err());
+    }
+
+    #[test]
     fn external_source_round_trips_with_three_typed_outputs() {
         use super::*;
         let mut graph = Graph::new();
-        let id = graph.add(NodeOp::ExternalSource, "From AniCraft").unwrap();
+        let id = graph.add(NodeOp::ExternalSource { excluded: Vec::new() }, "From AniCraft").unwrap();
         let node = graph.node(id).unwrap();
         assert_eq!(node.inputs.len(), 0);
         assert_eq!(node.outputs.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["Raster + Curves", "Raster", "Curves"]);
@@ -1328,7 +1373,7 @@ mod tests {
         let saved = serde_json::to_string(&graph).unwrap();
         let loaded: Graph = serde_json::from_str(&saved).unwrap();
         loaded.validate().unwrap();
-        assert!(matches!(loaded.node(id).unwrap().op, NodeOp::ExternalSource));
+        assert!(matches!(loaded.node(id).unwrap().op, NodeOp::ExternalSource { .. }));
         let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
         graph.connect_output(id, 1, viewer, 0).unwrap();
         assert_eq!(graph.node(viewer).unwrap().input_outputs[0], 1);
@@ -2068,5 +2113,41 @@ mod channel_math_graph_contract_tests {
         assert!(matches!(serde_json::from_value::<NodeOp>(old).unwrap(), NodeOp::Merge { operation: MergeOperation::Over, .. }));
         let new = serde_json::json!({"kind":"merge", "operation":"on_top", "mix":1.0});
         assert!(matches!(serde_json::from_value::<NodeOp>(new).unwrap(), NodeOp::Merge { operation: MergeOperation::OnTop, .. }));
+    }
+}
+
+#[cfg(test)]
+mod curve_select_regressions {
+    use super::*;
+
+    #[test]
+    fn selectors_preserve_named_curve_bundles_without_mutation() {
+        use craft_nurbs::{color::Paint, geom::Affine, model::{Appearance, Curve, StrokeStyle}};
+        let path = PolyData::default().native_path([1.0; 4]).unwrap();
+        let curve = Curve { path, xf: Affine::IDENTITY, appearance: Appearance { fill: Paint::None, stroke: StrokeStyle::new(Paint::None, 0.0) }, colored: None, opacity: 1.0, visible: true };
+        let mut a = CurveFile::new(curve.clone());
+        let mut b = CurveFile::new(curve);
+        a.curves[0].name = "Body".into();
+        b.curves[0].name = "Eyes".into();
+        let files = vec![a.clone(), b.clone()];
+        assert_eq!(native_curve_name(&files[0]), "Body");
+        assert_eq!(select_native_curves(&files, &["Eyes".into()]), vec![a]);
+        assert!(select_native_curves(&files, &["Body".into(), "Eyes".into()]).is_empty());
+        assert_eq!(select_native_curves(&files, &[]), files);
+    }
+
+    #[test]
+    fn external_source_and_filter_round_trip_name_selections() {
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::ExternalSource { excluded: vec!["eye".into()] }, "layer").unwrap();
+        let filter = graph.add(NodeOp::CurveSelect { excluded: vec!["mouth".into()] }, "pick").unwrap();
+        graph.connect_output(source, 2, filter, 0).unwrap();
+        let restored: Graph = serde_json::from_value(serde_json::to_value(&graph).unwrap()).unwrap();
+        assert!(matches!(&restored.node(source).unwrap().op, NodeOp::ExternalSource { excluded } if excluded == &["eye"]));
+        assert!(matches!(&restored.node(filter).unwrap().op, NodeOp::CurveSelect { excluded } if excluded == &["mouth"]));
+        assert_eq!(restored.node(filter).unwrap().outputs[0].kind, OutputKind::Curve);
+        // Existing scripts whose ExternalSource is a unit object remain readable.
+        let old: NodeOp = serde_json::from_value(serde_json::json!({"kind":"external_source"})).unwrap();
+        assert!(matches!(old, NodeOp::ExternalSource { excluded } if excluded.is_empty()));
     }
 }

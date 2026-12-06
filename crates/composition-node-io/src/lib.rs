@@ -6,6 +6,8 @@ use composition_node_api::{raster_output, Channel, ChannelContract, ChannelDescr
 pub struct ReadKernel;
 /// Explicitly typed host boundary: combined, raster only, native curves only.
 pub struct ExternalSourceKernel;
+/// Passes on native CurveFile bundles without converting them into rasters.
+pub struct CurveSelectKernel;
 
 impl NodeKernel for ExternalSourceKernel {
     fn output_descriptions(&self, node: &Node) -> Vec<OutputDescription> {
@@ -18,11 +20,11 @@ impl NodeKernel for ExternalSourceKernel {
     }
 
     fn evaluate(&self, node: &Node, output: usize, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
-        if !matches!(node.op, NodeOp::ExternalSource) { return Err("ExternalSource kernel received another node kind".into()); }
+        let NodeOp::ExternalSource { excluded } = &node.op else { return Err("ExternalSource kernel received another node kind".into()); };
         if output == 2 {
             let files = upstream.external_curves(node.id, request)?.ok_or_else(|| format!("ExternalSource {} has no native curves for frame {}", node.id, request.frame))?;
             let mut packet = Packet::new();
-            packet.insert(NATIVE_CURVES_CHANNEL, Channel::NativeCurves(files))?;
+            packet.insert(NATIVE_CURVES_CHANNEL, Channel::NativeCurves(std::sync::Arc::new(composition_core::select_native_curves(&files, excluded))))?;
             return Ok(packet);
         }
         if output > 2 { return Err(format!("ExternalSource {} has no output {output}", node.id)); }
@@ -38,19 +40,42 @@ impl NodeKernel for ExternalSourceKernel {
         let mut packet = Packet::new();
         for (name, channel) in source.channels() {
             if name == "RGBA" { continue; }
-            packet.insert(name.clone(), channel.clone())?;
+            if name == NATIVE_CURVES_CHANNEL {
+                if let Channel::NativeCurves(files) = channel {
+                    packet.insert(name.clone(), Channel::NativeCurves(std::sync::Arc::new(composition_core::select_native_curves(files, excluded))))?;
+                } else { return Err("ExternalSource native curves channel is not typed".into()); }
+            } else { packet.insert(name.clone(), channel.clone())?; }
         }
         if packet.channel(RASTER_CHANNEL).is_none() {
             if let Some(Channel::Raster(image)) = raster { packet.insert(RASTER_CHANNEL, Channel::Raster(image.clone()))?; }
         }
         if packet.channel(NATIVE_CURVES_CHANNEL).is_none() {
             if let Some(curves) = upstream.external_curves(node.id, request)? {
-                packet.insert(NATIVE_CURVES_CHANNEL, Channel::NativeCurves(curves))?;
+                packet.insert(NATIVE_CURVES_CHANNEL, Channel::NativeCurves(std::sync::Arc::new(composition_core::select_native_curves(&curves, excluded))))?;
             }
         }
         if packet.channel(RASTER_CHANNEL).is_none() && packet.channel(NATIVE_CURVES_CHANNEL).is_none() {
             return Err(format!("ExternalSource {} provided neither raster nor curves", node.id));
         }
+        Ok(packet)
+    }
+}
+
+impl NodeKernel for CurveSelectKernel {
+    fn output_descriptions(&self, node: &Node) -> Vec<OutputDescription> {
+        vec![OutputDescription {
+            name: node.outputs[0].name.clone(),
+            channels: vec![ChannelDescription { name: NATIVE_CURVES_CHANNEL.into(), contract: ChannelContract::NativeCurves }],
+        }]
+    }
+
+    fn evaluate(&self, node: &Node, output: usize, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
+        if output != 0 { return Err(format!("CurveSelect {} has no output {output}", node.id)); }
+        let NodeOp::CurveSelect { excluded } = &node.op else { return Err("CurveSelect kernel received another node kind".into()); };
+        let source = upstream.input(0, request)?;
+        let Some(Channel::NativeCurves(files)) = source.channel(NATIVE_CURVES_CHANNEL) else { return Err("CurveSelect needs native.curves input".into()); };
+        let mut packet = Packet::new();
+        packet.insert(NATIVE_CURVES_CHANNEL, Channel::NativeCurves(std::sync::Arc::new(composition_core::select_native_curves(files, excluded))))?;
         Ok(packet)
     }
 }
@@ -173,7 +198,7 @@ mod tests {
             fn input_output_description(&self, _slot: usize) -> Result<Option<OutputDescription>, String> { Ok(None) }
         }
         let mut graph = Graph::new();
-        let source = graph.add(NodeOp::ExternalSource, "Source").unwrap();
+        let source = graph.add(NodeOp::ExternalSource { excluded: Vec::new() }, "Source").unwrap();
         let node = graph.node(source).unwrap();
         let request = RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, frame: 7, canvas: (1, 1) };
         let kernel = ExternalSourceKernel;

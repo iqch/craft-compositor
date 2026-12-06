@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
-use composition_core::{channel_math_pixel, mask_value, merge_pixel, MergeFormatSource, MergeOperation, Node, NodeOp, Pixel, RasterFormat, RasterInfo};
+use composition_core::{channel_math_pixel, raster_mix_pixel, mask_value, merge_pixel, MergeFormatSource, MergeOperation, Node, NodeOp, Pixel, RasterFormat, RasterInfo};
 use composition_node_api::{raster_output, Channel, ChannelContract, ChannelDescription, NodeKernel, OutputDescription, Packet, Raster, Region, RenderRequest, UpstreamRequests, CURVE_CHANNEL, CURVES_CHANNEL, NATIVE_CURVES_CHANNEL, DIRTY_CHANNEL, RASTER_CHANNEL, RASTER_INFO_CHANNEL};
 
 pub struct MergeKernel;
 
 pub struct ChannelMathKernel;
+
+pub struct RasterMixKernel;
 
 fn input_format(upstream: &dyn UpstreamRequests, slot: usize) -> Result<Option<RasterFormat>, String> {
     let Some(description) = upstream.input_output_description(slot)? else { return Ok(None); };
@@ -206,9 +208,94 @@ impl NodeKernel for ChannelMathKernel {
     }
 }
 
+impl NodeKernel for RasterMixKernel {
+    fn output_descriptions(&self, node: &Node) -> Vec<OutputDescription> {
+        node.outputs.iter().map(|port| raster_output(&port.name, RasterFormat::rgba32f(None))).collect()
+    }
+
+    fn evaluate(&self, node: &Node, output: usize, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
+        let (mix, mask_channel, mask_invert) = match &node.op {
+            NodeOp::RasterMix { mix, mask_channel, mask_invert } => (*mix, *mask_channel, *mask_invert),
+            _ => return Err(format!("node {} is not a RasterMix node", node.id)),
+        };
+        if output != 0 { return Err(format!("RasterMix node {} has no output {output}", node.id)); }
+        let formats = [input_format(upstream, 0)?, input_format(upstream, 1)?, input_format(upstream, 2)?];
+        let preferred = if formats[0].is_some() { 0 } else { 1 };
+        let output_format = formats[preferred].as_ref().ok_or_else(|| format!("RasterMix {} requires raster A or B", node.id))?.clone();
+        let size = output_format.dimensions.unwrap_or([request.canvas.0, request.canvas.1]);
+        request.region.validate((size[0], size[1]))?;
+        let mut packets = [None, None, None];
+        for slot in 0..3 {
+            let Some(format) = &formats[slot] else { continue; };
+            let bounds = format.dimensions.unwrap_or([request.canvas.0, request.canvas.1]);
+            if let Some(region) = requested_part(request, bounds) {
+                packets[slot] = Some(upstream.input(slot, RenderRequest { region, frame: request.frame, canvas: (bounds[0], bounds[1]) })?);
+            }
+        }
+        let rasters = packets.each_ref().map(|packet| packet.as_ref().and_then(|value| value.channel(RASTER_CHANNEL).or_else(|| value.channel("RGBA"))).and_then(|channel| match channel { Channel::Raster(value) => Some(value), _ => None }));
+        let metadata = packets.each_ref().map(|packet| packet.as_ref().and_then(|value| value.raster_info()));
+        let crops = metadata.map(|info| info.and_then(|value| value.crop_bounds));
+        let count = (request.region.width as usize).checked_mul(request.region.height as usize).ok_or("RasterMix ROI exceeds address space")?;
+        let mut pixels = Vec::with_capacity(count);
+        for y in request.region.y..request.region.y + request.region.height {
+            for x in request.region.x..request.region.x + request.region.width {
+                let mask = if formats[2].is_some() { mask_value(sample(rasters[2], x, y, crops[2]), mask_channel, mask_invert) } else { 1.0 };
+                pixels.push(raster_mix_pixel(sample(rasters[0], x, y, crops[0]), sample(rasters[1], x, y, crops[1]), mix, mask));
+            }
+        }
+        let mut result = Packet::new();
+        result.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
+        let mut info = RasterInfo::new(output_format, size)?;
+        info.ndc_bounds = metadata[preferred].and_then(|value| value.ndc_bounds);
+        let sizes = [formats[0].as_ref().map(|format| format.dimensions.unwrap_or([request.canvas.0, request.canvas.1])).unwrap_or([0, 0]), formats[1].as_ref().map(|format| format.dimensions.unwrap_or([request.canvas.0, request.canvas.1])).unwrap_or([0, 0])];
+        info.crop_bounds = if mix == 0.0 || formats[1].is_none() { merged_crop([None, crops[0]], [[0, 0], sizes[0]], size, 1.0) }
+            else if mix == 1.0 && formats[2].is_none() { merged_crop([None, crops[1]], [[0, 0], sizes[1]], size, 1.0) }
+            else { merged_crop([crops[1], crops[0]], [sizes[1], sizes[0]], size, 1.0) };
+        result.set_raster_info(info)?;
+        Ok(result)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct RasterMixInputs;
+
+    impl UpstreamRequests for RasterMixInputs {
+        fn input(&self, slot: usize, request: RenderRequest) -> Result<std::sync::Arc<Packet>, String> {
+            let mut packet = Packet::new();
+            let rgba = match slot {
+                0 => [1.0, 0.0, 0.0, 0.25],
+                1 => [0.0, 0.0, 1.0, 0.75],
+                _ => [0.5, 0.5, 0.5, 1.0],
+            };
+            let pixel = Pixel::from_straight(rgba);
+            packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, vec![pixel; request.region.width as usize * request.region.height as usize])?))?;
+            packet.set_raster_info(RasterInfo::new(RasterFormat::rgba32f(Some([2, 2])), [2, 2])?)?;
+            Ok(std::sync::Arc::new(packet))
+        }
+
+        fn external(&self, _node: u64, _request: RenderRequest) -> Result<Option<std::sync::Arc<Packet>>, String> { Ok(None) }
+
+        fn input_output_description(&self, _slot: usize) -> Result<Option<OutputDescription>, String> { Ok(Some(raster_output("raster", RasterFormat::rgba32f(Some([2, 2]))))) }
+    }
+
+    #[test]
+    fn raster_mix_kernel_interpolates_alpha_and_respects_mask_and_mix() {
+        let mut graph = composition_core::Graph::new();
+        let id = graph.add(NodeOp::RasterMix { mix: 1.0, mask_channel: composition_core::MaskChannel::Luma, mask_invert: false }, "Mix").unwrap();
+        let request = RenderRequest { region: Region { x: 0, y: 0, width: 2, height: 2 }, frame: 1, canvas: (2, 2) };
+        let result = RasterMixKernel.evaluate(graph.node(id).unwrap(), 0, request, &RasterMixInputs).unwrap();
+        let Some(Channel::Raster(raster)) = result.channel(RASTER_CHANNEL) else { panic!("raster output missing"); };
+        assert_eq!(raster.pixels.len(), 4);
+        for pixel in raster.pixels.iter() { assert_eq!(pixel.rgba, [0.125, 0.0, 0.375, 0.5]); }
+        assert_eq!(result.raster_info().unwrap().format.dimensions, Some([2, 2]));
+        graph.set_op(id, NodeOp::RasterMix { mix: 0.0, mask_channel: composition_core::MaskChannel::Luma, mask_invert: false }).unwrap();
+        let original = RasterMixKernel.evaluate(graph.node(id).unwrap(), 0, request, &RasterMixInputs).unwrap();
+        let Some(Channel::Raster(original)) = original.channel(RASTER_CHANNEL) else { panic!("original output missing"); };
+        assert_eq!(original.pixels[0].rgba, Pixel::from_straight([1.0, 0.0, 0.0, 0.25]).rgba);
+    }
 
     struct CroppedInputs;
 

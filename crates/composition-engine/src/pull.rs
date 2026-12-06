@@ -439,7 +439,7 @@ impl PacketExecutor {
         let instance = &evaluated;
         let kernel = self.registry.get(&instance.op).ok_or_else(|| format!("node {} has no registered kernel", instance.id))?;
         let mut descriptions = kernel.output_descriptions(instance);
-        if matches!(&instance.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ExternalSource | NodeOp::ContainerInput { .. }) {
+        if matches!(&instance.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ExternalSource { .. } | NodeOp::ContainerInput { .. }) {
             if let Some(format) = self.source.describe_raster(node)? {
                 format.validate()?;
                 for description in &mut descriptions {
@@ -450,7 +450,7 @@ impl PacketExecutor {
                     }
                 }
             }
-            if !matches!(instance.op, NodeOp::ExternalSource) && self.source.describe_native_curves(node)? {
+            if !matches!(instance.op, NodeOp::ExternalSource { .. }) && self.source.describe_native_curves(node)? {
                 for description in &mut descriptions {
                     if !description.channels.iter().any(|channel| channel.name == NATIVE_CURVES_CHANNEL) {
                         description.channels.push(ChannelDescription { name: NATIVE_CURVES_CHANNEL.into(), contract: ChannelContract::NativeCurves });
@@ -509,17 +509,17 @@ impl PacketExecutor {
                     }
                 }
             }
-        } else if matches!(&instance.op, NodeOp::ChannelMath { .. }) {
+        } else if matches!(&instance.op, NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. }) {
             let selected = if instance.inputs.first().copied().flatten().is_some() { 0 } else { 1 };
-            let source = instance.inputs.get(selected).copied().flatten().ok_or_else(|| format!("ChannelMath {} has neither A nor B input", instance.id))?;
+            let source = instance.inputs.get(selected).copied().flatten().ok_or_else(|| format!("RasterMix/ChannelMath {} has neither A nor B input", instance.id))?;
             let index = instance.input_outputs.get(selected).copied().unwrap_or(0);
             let upstream = self.output_descriptions(source)?;
-            let inherited = upstream.get(index).ok_or_else(|| format!("ChannelMath {} source has no output {index}", instance.id))?;
+            let inherited = upstream.get(index).ok_or_else(|| format!("RasterMix/ChannelMath {} source has no output {index}", instance.id))?;
             let format = inherited.channels.iter().find_map(|channel| match &channel.contract {
                 ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.clone()),
                 _ => None,
-            }).ok_or_else(|| format!("ChannelMath {} source has no raster format", instance.id))?;
-            if format.dimensions.is_none() { return Err(format!("ChannelMath {} source has no raster dimensions", instance.id)); }
+            }).ok_or_else(|| format!("RasterMix/ChannelMath {} source has no raster format", instance.id))?;
+            if format.dimensions.is_none() { return Err(format!("RasterMix/ChannelMath {} source has no raster dimensions", instance.id)); }
             format.validate()?;
             descriptions = vec![raster_output(instance.outputs.first().map_or("raster", |port| port.name.as_str()), format)];
         } else if matches!(&instance.op, NodeOp::Merge { .. } | NodeOp::Over) {
@@ -606,7 +606,7 @@ impl PacketExecutor {
 
     pub fn request_data_frame(&self, node: NodeId, output: usize, frame: i32) -> Result<Arc<Packet>, String> {
         let project = [self.prepared.render.width, self.prepared.render.height];
-        let direct_geometry = self.prepared.graph.node(node).is_some_and(|n| !n.disabled && (output == 1 && matches!(&n.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) || output == 2 && matches!(&n.op, NodeOp::ExternalSource)));
+        let direct_geometry = self.prepared.graph.node(node).is_some_and(|n| !n.disabled && (output == 1 && matches!(&n.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) || (output == 2 && matches!(&n.op, NodeOp::ExternalSource { .. })) || matches!(&n.op, NodeOp::CurveSelect { .. })));
         let [width, height] = if direct_geometry { project } else { self.native_raster_size(node, output).unwrap_or(project) };
         self.evaluate(node, output, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, frame, canvas: (width, height) }, self.generation.load(Ordering::Acquire))
     }

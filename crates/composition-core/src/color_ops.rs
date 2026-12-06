@@ -70,6 +70,10 @@ pub fn color_correct_pixel_masked(pixel: Pixel, operation: &NodeOp, mask: f32) -
     blend(pixel, Pixel::from_straight(straight), *mix * mask.clamp(0.0, 1.0))
 }
 
+pub fn raster_mix_pixel(a: Pixel, b: Pixel, mix: f32, mask: f32) -> Pixel {
+    blend(a, b, (mix * mask).clamp(0.0, 1.0))
+}
+
 pub fn channel_math_pixel(a: Pixel, b: Pixel, modes: [ChannelMathMode; 4], mask: f32) -> Pixel {
     let first = a.straight();
     let second = b.straight();
@@ -153,6 +157,17 @@ mod tests {
         // The mask is applied to the complete correction, including zonal controls.
         let input = Pixel::from_straight([0.25, 0.35, 0.4, 0.6]);
         assert_eq!(color_correct_pixel_masked(input, &op, 0.0).rgba, input.rgba);
+    }
+
+    #[test]
+    fn raster_mix_interpolates_premultiplied_rgb_and_alpha() {
+        let a = Pixel::from_straight([1.0, 0.0, 0.0, 0.25]);
+        let b = Pixel::from_straight([0.0, 0.0, 1.0, 0.75]);
+        assert_eq!(raster_mix_pixel(a, b, 0.0, 1.0).rgba, a.rgba);
+        assert_eq!(raster_mix_pixel(a, b, 1.0, 1.0).rgba, b.rgba);
+        assert_eq!(raster_mix_pixel(a, b, 1.0, 0.0).rgba, a.rgba);
+        assert_eq!(raster_mix_pixel(a, b, 1.0, 0.5).rgba, [0.125, 0.0, 0.375, 0.5]);
+        assert_eq!(raster_mix_pixel(a, b, 0.5, 0.5).rgba, [0.1875, 0.0, 0.1875, 0.375]);
     }
 
     #[test]

@@ -206,7 +206,7 @@ fn collect_source_nodes(graph: &Graph, output: NodeId) -> Result<Vec<NodeId>, St
             return Ok(());
         }
         match &node.op {
-            NodeOp::ImageInput | NodeOp::ExternalSource | NodeOp::Read { .. } => result.push(id),
+            NodeOp::ImageInput | NodeOp::ExternalSource { .. } | NodeOp::Read { .. } => result.push(id),
             NodeOp::Solid { .. } => {},
             NodeOp::Placeholder { .. } => {
                 if let Some(source) = node.inputs.first().and_then(|source| *source) {

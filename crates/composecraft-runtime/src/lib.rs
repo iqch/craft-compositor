@@ -49,7 +49,7 @@ pub struct Boundaries {
 
 pub fn template(width: u32, height: u32) -> Result<Value, String> {
     let mut graph = Graph::new();
-    let reader = graph.add(NodeOp::ExternalSource, INPUT_NAME).map_err(|error| error.to_string())?;
+    let reader = graph.add(NodeOp::ExternalSource { excluded: Vec::new() }, INPUT_NAME).map_err(|error| error.to_string())?;
     let writer = graph.add(NodeOp::Write { filename: String::new(), first_frame: -99999, last_frame: 99999, frame_increment: 1, format: None, force_resolution: true, roi_rows: 16, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear }, OUTPUT_NAME).map_err(|error| error.to_string())?;
     graph.connect(reader, writer, 0).map_err(|error| error.to_string())?;
     let viewer = graph.add(NodeOp::Viewer, "Viewer").map_err(|error| error.to_string())?;
@@ -69,12 +69,12 @@ pub fn template(width: u32, height: u32) -> Result<Value, String> {
 
 pub fn validate_script(data: &Value) -> Result<(PreparedGraph, Boundaries), String> {
     let script = JsonGraphAdapter.prepare_value(data.clone())?;
-    let readers: Vec<_> = script.graph.nodes().iter().filter(|node| node.name == INPUT_NAME && matches!(&node.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ExternalSource)).collect();
+    let readers: Vec<_> = script.graph.nodes().iter().filter(|node| node.name == INPUT_NAME && matches!(&node.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ExternalSource { .. })).collect();
     let writers: Vec<_> = script.graph.nodes().iter().filter(|node| matches!(&node.op, NodeOp::Write { .. } | NodeOp::Output)).collect();
     if readers.len() != 1 || writers.len() != 1 { return Err("embedded effects require one AC_LAYER input and one AC_RESULT output".into()); }
     let (reader, writer) = (readers[0], writers[0]);
     if writer.name != OUTPUT_NAME { return Err("embedded effect output must be AC_RESULT".into()); }
-    if script.graph.nodes().iter().any(|node| node.id != reader.id && (node.name == INPUT_NAME || matches!(&node.op, NodeOp::ImageInput | NodeOp::ExternalSource))) {
+    if script.graph.nodes().iter().any(|node| node.id != reader.id && (node.name == INPUT_NAME || matches!(&node.op, NodeOp::ImageInput | NodeOp::ExternalSource { .. }))) {
         return Err("only AC_LAYER may be an external image input; additional file Readers are supported".into());
     }
     if script.render.output != writer.id { return Err("embedded effect output must be AC_RESULT".into()); }
@@ -212,7 +212,7 @@ fn layer_executor_with_native_curves(graph: &Graph, node: NodeId, width: u32, he
     let count = (width as usize).checked_mul(height as usize).ok_or("image allocation overflow")?;
     if count != premultiplied_rgba.len() || width == 0 || height == 0 || count > 67_108_864 { return Err("input surface dimensions do not match pixel buffer".into()); }
     if premultiplied_rgba.iter().flatten().any(|channel| !channel.is_finite()) { return Err("input surface has non-finite pixels".into()); }
-    let reader = graph.nodes().iter().find(|node| node.name == INPUT_NAME && matches!(node.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ExternalSource)).ok_or("AC_LAYER is missing")?.id;
+    let reader = graph.nodes().iter().find(|node| node.name == INPUT_NAME && matches!(node.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ExternalSource { .. })).ok_or("AC_LAYER is missing")?.id;
     let mut settings = RenderSettings::for_output(node, width, height);
     settings.frame = frame;
     settings.first_frame = frame;
@@ -332,7 +332,7 @@ mod tests {
         use craft_nurbs::{CurveFile, color::{Color, Paint}, geom::Affine, model::{Appearance, Curve, StrokeStyle}};
         use composition_node_api::{Channel, NATIVE_CURVES_CHANNEL, RASTER_CHANNEL};
         let mut graph = composition_core::Graph::new();
-        let source = graph.add(composition_core::NodeOp::ExternalSource, super::INPUT_NAME).unwrap();
+        let source = graph.add(composition_core::NodeOp::ExternalSource { excluded: Vec::new() }, super::INPUT_NAME).unwrap();
         let path = composition_core::PolyData::default().native_path([1.0; 4]).unwrap();
         let curve = Curve { path, xf: Affine::IDENTITY, appearance: Appearance { fill: Paint::None, stroke: StrokeStyle::new(Paint::solid(Color::WHITE), 2.0) }, colored: None, opacity: 1.0, visible: true };
         let file = CurveFile::new(curve);
@@ -382,7 +382,7 @@ mod tests {
     fn template_has_locked_single_source_and_sink() {
         let data = template(16, 12).unwrap();
         let (prepared, boundaries) = validate_script(&data).unwrap();
-        assert!(matches!(prepared.graph.node(boundaries.reader).unwrap().op, NodeOp::ExternalSource));
+        assert!(matches!(prepared.graph.node(boundaries.reader).unwrap().op, NodeOp::ExternalSource { .. }));
         assert_eq!(prepared.graph.node(boundaries.reader).unwrap().outputs.len(), 3);
         assert_ne!(boundaries.reader, boundaries.writer);
         assert_eq!(prepared.graph.nodes().len(), 3);
