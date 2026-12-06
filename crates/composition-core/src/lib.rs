@@ -674,9 +674,6 @@ impl From<GraphWire> for Graph {
                 node.inputs.push(None);
                 if !node.input_outputs.is_empty() { node.input_outputs.push(0); }
             }
-            if matches!(node.op, NodeOp::Pattern { .. } | NodeOp::VectorField { .. }) {
-                node.bindings.entry("time".into()).or_insert_with(|| "$time".into());
-            }
             ensure_drawing_output(&node.op, &mut node.outputs);
             for (slot, input) in node.inputs.iter().enumerate() {
                 if input.is_some_and(|id| drawing_nodes.contains(&id)) {
@@ -1995,6 +1992,34 @@ mod craft_patterns_graph_tests {
             };
             assert_eq!(time, 17.25);
         }
+    }
+
+    #[test]
+    fn cleared_context_time_binding_survives_graph_and_script_reload() {
+        for op in [NodeOp::pattern_default(), NodeOp::vector_field_default()] {
+            let mut graph = Graph::new();
+            let id = graph.add(op, "Field").unwrap();
+            assert_eq!(graph.node(id).unwrap().bindings.get("time").map(String::as_str), Some("$time"));
+            graph.set_binding(id, "time", "").unwrap();
+            assert!(!graph.node(id).unwrap().bindings.contains_key("time"));
+            let saved = serde_json::to_value(&graph).unwrap();
+            assert!(saved["nodes"][0].get("bindings").is_none());
+            let loaded: Graph = serde_json::from_value(saved).unwrap();
+            assert!(!loaded.node(id).unwrap().bindings.contains_key("time"));
+            let render = RenderSettings::for_output(id, 32, 32);
+            let script = PreparedGraph::new(loaded, render).unwrap();
+            let restored = JsonGraphAdapter.prepare_value(serde_json::to_value(&script).unwrap()).unwrap();
+            assert!(!restored.graph.node(id).unwrap().bindings.contains_key("time"));
+        }
+    }
+
+    #[test]
+    fn saved_explicit_binding_still_survives_graph_reload() {
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::vector_field_default(), "Vector").unwrap();
+        graph.set_binding(id, "time", "$time").unwrap();
+        let restored: Graph = serde_json::from_value(serde_json::to_value(&graph).unwrap()).unwrap();
+        assert_eq!(restored.node(id).unwrap().bindings.get("time").map(String::as_str), Some("$time"));
     }
 
     #[test]
