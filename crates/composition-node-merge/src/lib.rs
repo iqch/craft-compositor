@@ -48,10 +48,9 @@ fn merged_crop(bounds: [Option<[u32; 4]>; 2], sizes: [[u32; 2]; 2], output_size:
 
 fn operation_crop(bounds: [Option<[u32; 4]>; 2], sizes: [[u32; 2]; 2], output_size: [u32; 2], mix: f32, operation: MergeOperation) -> Option<[u32; 4]> {
     let union = merged_crop(bounds, sizes, output_size, mix);
-    if mix < 1.0 { return union; }
     match operation {
         MergeOperation::OnTop => merged_crop([bounds[0], None], [sizes[0], [0, 0]], output_size, 1.0),
-        MergeOperation::Multiply => {
+        MergeOperation::Multiply if mix >= 1.0 => {
             let a = bounds[0].unwrap_or([0, 0, sizes[0][0], sizes[0][1]]);
             let b = bounds[1].unwrap_or([0, 0, sizes[1][0], sizes[1][1]]);
             let common = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]).min(output_size[0]), a[3].min(b[3]).min(output_size[1])];
@@ -109,9 +108,9 @@ impl NodeKernel for MergeKernel {
         let mut result = Packet::new();
         let mut curves = Vec::new();
         let mut native_curves = Vec::new();
-        let order = if matches!(operation, MergeOperation::Behind) { [0,1] } else { [1,0] };
+        let order = if matches!(operation, MergeOperation::Behind | MergeOperation::OnTop) { [0,1] } else { [1,0] };
         for index in order {
-            if index == 0 && mix <= 0.0 { continue; }
+            if mix <= 0.0 && (if operation == MergeOperation::OnTop { index == 1 } else { index == 0 }) { continue; }
             let Some(source) = inputs[index].as_ref() else { continue; };
             if let Some(Channel::Curve(curve)) = source.channel(CURVE_CHANNEL) { curves.push((**curve).clone()); }
             if let Some(Channel::Curves(values)) = source.channel(CURVES_CHANNEL) { curves.extend(values.iter().cloned()); }
@@ -288,6 +287,24 @@ mod tests {
     }
 
     #[test]
+    fn on_top_orders_b_above_a_and_mix_zero_keeps_a() {
+        let mut graph = composition_core::Graph::new();
+        let merge = graph.add(NodeOp::Merge { operation: MergeOperation::OnTop, mix: 1.0, format_source: MergeFormatSource::A, swap: false }, "Merge").unwrap();
+        let request = RenderRequest { region: Region { x: 0, y: 0, width: 2, height: 2 }, frame: 1, canvas: (2, 2) };
+        let full = MergeKernel.evaluate(graph.node(merge).unwrap(), 0, request, &MixedRasterAndCurveInputs).unwrap();
+        assert_eq!(full.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.0, 0.0, 0.5, 1.0]);
+        let Some(Channel::Curves(curves)) = full.channel(CURVES_CHANNEL) else { panic!("on-top curves missing"); };
+        assert_eq!(curves[0].name, "mixed_0");
+        assert_eq!(curves[1].name, "mixed_1");
+        graph.replace(merge, NodeOp::Merge { operation: MergeOperation::OnTop, mix: 0.0, format_source: MergeFormatSource::A, swap: false }).unwrap();
+        let zero = MergeKernel.evaluate(graph.node(merge).unwrap(), 0, request, &MixedRasterAndCurveInputs).unwrap();
+        assert_eq!(zero.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.5, 0.0, 0.0, 1.0]);
+        let Some(Channel::Curves(curves)) = zero.channel(CURVES_CHANNEL) else { panic!("on-top matte curves missing"); };
+        assert_eq!(curves.len(), 1);
+        assert_eq!(curves[0].name, "mixed_0");
+    }
+
+    #[test]
     fn merge_kernel_uses_crops_of_both_inputs() {
         let mut graph = composition_core::Graph::new();
         let source_a = graph.add(NodeOp::ImageInput, "A").unwrap();
@@ -375,6 +392,7 @@ mod channel_math_kernel_tests {
         let bounds = [Some([0, 0, 2, 2]), Some([1, 0, 4, 2])];
         assert_eq!(operation_crop(bounds, [[4, 2], [4, 2]], [4, 2], 1.0, MergeOperation::OnTop), Some([0, 0, 2, 2]));
         assert_eq!(operation_crop(bounds, [[4, 2], [4, 2]], [4, 2], 1.0, MergeOperation::Multiply), Some([1, 0, 2, 2]));
-        assert_eq!(operation_crop(bounds, [[4, 2], [4, 2]], [4, 2], 0.5, MergeOperation::OnTop), Some([0, 0, 4, 2]));
+        assert_eq!(operation_crop(bounds, [[4, 2], [4, 2]], [4, 2], 0.5, MergeOperation::OnTop), Some([0, 0, 2, 2]));
+        assert_eq!(operation_crop(bounds, [[4, 2], [4, 2]], [4, 2], 0.0, MergeOperation::OnTop), Some([0, 0, 2, 2]));
     }
 }

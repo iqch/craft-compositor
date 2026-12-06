@@ -89,9 +89,9 @@ pub fn merge_pixel(foreground: Pixel, background: Pixel, operation: MergeOperati
     let composite = if operation == MergeOperation::Multiply {
         Pixel { rgba: std::array::from_fn(|channel| if channel == 3 { a * b } else { foreground.rgba[channel] * background.rgba[channel] }) }
     } else if operation == MergeOperation::OnTop {
-        let over_alpha = a + b * (1.0 - a);
+        let over_alpha = b + a * (1.0 - b);
         let scale = if over_alpha > 0.0 { a / over_alpha } else { 0.0 };
-        Pixel { rgba: std::array::from_fn(|channel| if channel == 3 { a } else { (foreground.rgba[channel] + background.rgba[channel] * (1.0 - a)) * scale }) }
+        Pixel { rgba: std::array::from_fn(|channel| if channel == 3 { a } else { (background.rgba[channel] + foreground.rgba[channel] * (1.0 - b)) * scale }) }
     } else if operation == MergeOperation::Plus {
         Pixel { rgba: std::array::from_fn(|channel| if channel == 3 { (a + b).min(1.0) } else { foreground.rgba[channel] + background.rgba[channel] }) }
     } else {
@@ -111,7 +111,7 @@ pub fn merge_pixel(foreground: Pixel, background: Pixel, operation: MergeOperati
         }
         Pixel { rgba: out }
     };
-    blend(background, composite, mix)
+    blend(if operation == MergeOperation::OnTop { foreground } else { background }, composite, mix)
 }
 
 #[cfg(test)]
@@ -233,15 +233,41 @@ mod channel_math_and_merge_tests {
     }
 
     #[test]
-    fn on_top_is_over_limited_to_foreground_alpha() {
+    fn on_top_places_b_above_a_but_keeps_a_alpha() {
         let a = Pixel::from_straight([1.0, 0.0, 0.0, 0.5]);
         let b = Pixel::from_straight([0.0, 0.0, 1.0, 1.0]);
         let out = merge_pixel(a, b, MergeOperation::OnTop, 1.0);
         near(out.rgba[3], 0.5);
-        near(out.rgba[0], 0.25);
-        near(out.rgba[2], 0.25);
+        near(out.rgba[0], 0.0);
+        near(out.rgba[2], 0.5);
         near(merge_pixel(Pixel::from_straight([0.0; 4]), b, MergeOperation::OnTop, 1.0).rgba[3], 0.0);
         near(merge_pixel(a, b, MergeOperation::Over, 1.0).rgba[3], 1.0);
+    }
+
+    #[test]
+    fn on_top_uses_a_as_matte_and_mix_base() {
+        let a = Pixel::from_straight([1.0, 0.0, 0.0, 0.5]);
+        let b = Pixel::from_straight([0.0, 0.0, 1.0, 0.25]);
+        let out = merge_pixel(a, b, MergeOperation::OnTop, 1.0);
+        near(out.rgba[3], 0.5);
+        near(out.rgba[0], 0.3);
+        near(out.rgba[2], 0.2);
+        assert_eq!(merge_pixel(a, b, MergeOperation::OnTop, 0.0).rgba, a.rgba);
+        let mid = merge_pixel(a, b, MergeOperation::OnTop, 0.5);
+        near(mid.rgba[3], a.rgba[3]);
+        near(mid.rgba[0], 0.4);
+        near(mid.rgba[2], 0.1);
+        assert_eq!(merge_pixel(a, Pixel::from_straight([0.0; 4]), MergeOperation::OnTop, 1.0).rgba, a.rgba);
+        assert_eq!(merge_pixel(Pixel::from_straight([0.0; 4]), b, MergeOperation::OnTop, 0.5).rgba, [0.0; 4]);
+    }
+
+    #[test]
+    fn on_top_opaque_b_replaces_color_inside_a_mask() {
+        let a = Pixel::from_straight([0.8, 0.1, 0.2, 0.65]);
+        let b = Pixel::from_straight([0.1, 0.9, 0.6, 1.0]);
+        let out = merge_pixel(a, b, MergeOperation::OnTop, 1.0);
+        near(out.rgba[3], 0.65);
+        for channel in 0..3 { near(out.straight()[channel], b.straight()[channel]); }
     }
 
     #[test]
