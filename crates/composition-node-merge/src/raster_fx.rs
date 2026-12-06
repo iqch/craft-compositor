@@ -95,11 +95,11 @@ fn symmetry_point(position: [f32; 2], dimensions: [u32; 2], center: [f32; 2], ax
     let r = [position[0]-cx, position[1]-cy];
     if mode == SymmetryMode::Mirror {
         let cross = direction[0]*r[1]-direction[1]*r[0];
-        if (cross >= 0.0) == source_left { return position; }
+        if (cross <= 0.0) == source_left { return position; }
         let projection = direction[0]*r[0] + direction[1]*r[1];
         return [cx + 2.0*projection*direction[0] - r[0], cy + 2.0*projection*direction[1] - r[1]];
     }
-    let sign = if source_left { 1.0 } else { -1.0 };
+    let sign = if source_left { -1.0 } else { 1.0 };
     let full = std::f32::consts::TAU;
     let wedge = full/sides as f32;
     let relative = sign*(r[1].atan2(r[0]) - direction[1].atan2(direction[0]));
@@ -395,8 +395,105 @@ mod tests {
 
     #[test]
     fn symmetry_mirror_side() {
-        let dimensions = [100,100];
-        let source = symmetry_point([75.0,60.0],dimensions,[0.5,0.5],[0.5,0.0],SymmetryMode::Mirror,6,false,false);
-        assert!((source[0]-25.0).abs()<1e-3 && (source[1]-60.0).abs()<1e-3);
+        let dimensions = [100, 100];
+        let center = [0.5, 0.5];
+        let axis = [0.5, 0.0];
+        let right_pixel = [75.0, 60.0];
+        let left_pixel = [25.0, 60.0];
+        let left_source = symmetry_point(right_pixel, dimensions, center, axis, SymmetryMode::Mirror, 6, false, true);
+        let left_unchanged = symmetry_point(left_pixel, dimensions, center, axis, SymmetryMode::Mirror, 6, false, true);
+        let right_source = symmetry_point(left_pixel, dimensions, center, axis, SymmetryMode::Mirror, 6, false, false);
+        let right_unchanged = symmetry_point(right_pixel, dimensions, center, axis, SymmetryMode::Mirror, 6, false, false);
+        assert!((left_source[0] - 25.0).abs() < 1e-3 && (left_source[1] - 60.0).abs() < 1e-3);
+        assert_eq!(left_unchanged, left_pixel);
+        assert!((right_source[0] - 75.0).abs() < 1e-3 && (right_source[1] - 60.0).abs() < 1e-3);
+        assert_eq!(right_unchanged, right_pixel);
+    }
+
+    #[test]
+    fn symmetry_central_sector_left_is_left_on_screen() {
+        let dimensions = [100, 100];
+        let center = [0.5, 0.5];
+        let axis = [0.5, 0.0];
+        let left_sample = [40.0, 30.0];
+        let right_sample = [60.0, 30.0];
+        let mapped_left = symmetry_point(left_sample, dimensions, center, axis, SymmetryMode::Central, 4, true, true);
+        let mapped_right = symmetry_point(right_sample, dimensions, center, axis, SymmetryMode::Central, 4, true, true);
+        assert!((mapped_left[0] - 40.0).abs() < 1e-3 && (mapped_left[1] - 30.0).abs() < 1e-3);
+        assert!((mapped_right[0] - 40.0).abs() < 1e-3 && (mapped_right[1] - 30.0).abs() < 1e-3);
+    }
+
+    struct PlainSpatialSource;
+
+    impl UpstreamRequests for PlainSpatialSource {
+        fn input(&self, slot: usize, request: RenderRequest) -> Result<std::sync::Arc<Packet>, String> {
+            assert_eq!(slot, 0);
+            let mut pixels = Vec::new();
+            for _y in request.region.y..request.region.y + request.region.height {
+                for x in request.region.x..request.region.x + request.region.width {
+                    pixels.push(Pixel::from_straight([x as f32 / 3.0, 0.0, 0.0, 1.0]));
+                }
+            }
+            let mut packet = Packet::new();
+            packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
+            packet.set_raster_info(RasterInfo::new(RasterFormat::rgba32f(Some([4, 4])), [4, 4])?)?;
+            Ok(std::sync::Arc::new(packet))
+        }
+        fn external(&self, _node: u64, _request: RenderRequest) -> Result<Option<std::sync::Arc<Packet>>, String> { Ok(None) }
+        fn input_output_description(&self, _slot: usize) -> Result<Option<OutputDescription>, String> { Ok(Some(raster_output("raster", RasterFormat::rgba32f(Some([4, 4]))))) }
+    }
+
+    fn eval_plain(op: NodeOp) -> Packet {
+        let mut graph = composition_core::Graph::new();
+        let id = graph.add(op, "Spatial").unwrap();
+        let request = RenderRequest { region: Region { x: 0, y: 0, width: 4, height: 4 }, frame: 1, canvas: (4, 4) };
+        RasterFxKernel.evaluate(graph.node(id).unwrap(), 0, request, &PlainSpatialSource).unwrap()
+    }
+
+    #[test]
+    fn four_points_uses_manual_coordinates_without_point_channels() {
+        let mut op = NodeOp::four_points_default();
+        if let NodeOp::FourPoints { corner_names, .. } = &mut op { corner_names[0] = "absent.top_left".into(); }
+        let result = eval_plain(op);
+        let raster = result.raster(RASTER_CHANNEL).unwrap();
+        for x in 0..4 { assert!((raster.pixels[x].rgba[0] - x as f32 / 3.0).abs() < 1e-5); }
+    }
+
+    #[test]
+    fn symmetry_uses_manual_coordinates_without_point_channels() {
+        let mut op = NodeOp::symmetry_default();
+        if let NodeOp::Symmetry { center_name, axis_name, .. } = &mut op {
+            *center_name = "absent.center".into();
+            *axis_name = "absent.axis".into();
+        }
+        let result = eval_plain(op);
+        let raster = result.raster(RASTER_CHANNEL).unwrap();
+        assert!((raster.pixels[3].rgba[0] - raster.pixels[0].rgba[0]).abs() < 1e-5);
+        assert!((raster.pixels[7].rgba[0] - raster.pixels[4].rgba[0]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn line_uses_manual_coordinates_without_point_channels() {
+        let mut op = NodeOp::line_default();
+        if let NodeOp::Line { first, second, first_name, second_name, width, .. } = &mut op {
+            *first = [0.5, 2.5];
+            *second = [3.5, 2.5];
+            *first_name = "absent.first".into();
+            *second_name = "absent.second".into();
+            *width = 2.0;
+        }
+        let result = eval_plain(op);
+        let raster = result.raster(RASTER_CHANNEL).unwrap();
+        assert!(raster.pixels[2 * 4 + 1].rgba[1] > 0.9);
+    }
+
+    #[test]
+    fn named_spatial_point_is_opt_in_and_falls_back_when_missing() {
+        let mut packet = Packet::new();
+        packet.insert("track", Channel::Point([2.0, 3.0])).unwrap();
+        let fallback = [0.2, 0.4];
+        assert_eq!(resolved_point(&packet, "", fallback, [0.25, 0.25], 64.0), fallback);
+        assert_eq!(resolved_point(&packet, "other", fallback, [0.25, 0.25], 64.0), fallback);
+        assert_eq!(resolved_point(&packet, "track", fallback, [0.25, 0.25], 64.0), [0.5, 0.75]);
     }
 }
