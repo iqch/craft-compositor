@@ -12,7 +12,9 @@ pub mod io_pipeline;
 
 pub use composition_core::{ContextFields, ContextNode};
 
-pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R26";
+// Keep a string literal here: the local publishing script parses this declaration before Cargo runs.
+// The root REVISION file is embedded separately by composition-core.
+pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R38";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectSettings {
@@ -308,6 +310,11 @@ pub fn decode_float_raster(bytes: &[u8]) -> Result<(u32,u32,i32,Vec<[f32;4]>), S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runtime_and_core_revision_match() {
+        assert_eq!(super::SOURCE_REVISION, composition_core::SOURCE_REVISION.trim());
+    }
+
     use composition_core::BoundaryMode;
 
     #[test]

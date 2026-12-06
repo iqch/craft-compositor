@@ -17,6 +17,8 @@ pub fn default_curve_deviation_px() -> f64 { 0.25 }
 pub fn default_checkerboard_cell_size() -> f32 { 64.0 }
 pub fn default_fit_background() -> [f32; 4] { [0.0, 0.0, 0.0, 0.0] }
 
+pub const SOURCE_REVISION: &str = include_str!("../../../REVISION");
+
 mod binding;
 pub use binding::{AnimSpline, CurveExtrapolation, bindable, context_value, coerce_parameter};
 mod raster;

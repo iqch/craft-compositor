@@ -404,6 +404,52 @@ mod tests {
     }
 
     #[test]
+    fn spatial_line_is_visible_over_opaque_red_background_through_raster_pipeline() {
+        let mut graph = Graph::new();
+        let background = graph.add(NodeOp::Background { rgba: [1.0, 0.0, 0.0, 1.0], width: 64, height: 48 }, "Background").unwrap();
+        let mut operation = NodeOp::line_default();
+        if let NodeOp::Line { first, second, first_name, second_name, width, .. } = &mut operation {
+            *first = [10.0, 30.0];
+            *second = [54.0, 18.0];
+            *width = 10.0;
+            first_name.clear();
+            second_name.clear();
+        }
+        let line = graph.add(operation, "Line").unwrap();
+        graph.connect(background, line, 0).unwrap();
+        let prepared = PreparedGraph::new(graph, RenderSettings::for_output(line, 64, 48)).unwrap();
+        let frame = render_prepared(&prepared, &FrameSources::default()).unwrap();
+        let center = frame.pixel(32, 24).unwrap().straight();
+        assert!(center[0] > 0.98 && center[1] > 0.98 && center[2] > 0.98 && center[3] > 0.98, "Line over red must produce an opaque white stroke: {center:?}");
+        let outside = frame.pixel(32, 5).unwrap().straight();
+        assert!(outside[0] > 0.98 && outside[1] < 0.02 && outside[2] < 0.02, "Outside the stroke the red background must remain intact: {outside:?}");
+    }
+
+    #[test]
+    fn spatial_four_points_identity_does_not_lose_raster_in_pull_pipeline() {
+        let mut graph = Graph::new();
+        let background = graph.add(NodeOp::Background { rgba: [0.2, 0.4, 0.8, 1.0], width: 32, height: 24 }, "Background").unwrap();
+        let points = graph.add(NodeOp::four_points_default(), "4Points").unwrap();
+        graph.connect(background, points, 0).unwrap();
+        let prepared = PreparedGraph::new(graph, RenderSettings::for_output(points, 32, 24)).unwrap();
+        let frame = render_prepared(&prepared, &FrameSources::default()).unwrap();
+        let center = frame.pixel(16, 12).unwrap().straight();
+        assert!((center[0] - 0.2).abs() < 0.01 && (center[1] - 0.4).abs() < 0.01 && (center[2] - 0.8).abs() < 0.01 && center[3] > 0.98, "Identity 4Points must preserve the raster: {center:?}");
+    }
+
+    #[test]
+    fn spatial_symmetry_mirror_keeps_solid_raster_in_pull_pipeline() {
+        let mut graph = Graph::new();
+        let background = graph.add(NodeOp::Background { rgba: [0.3, 0.2, 0.6, 1.0], width: 32, height: 24 }, "Background").unwrap();
+        let symmetry = graph.add(NodeOp::symmetry_default(), "Symmetry").unwrap();
+        graph.connect(background, symmetry, 0).unwrap();
+        let prepared = PreparedGraph::new(graph, RenderSettings::for_output(symmetry, 32, 24)).unwrap();
+        let frame = render_prepared(&prepared, &FrameSources::default()).unwrap();
+        let center = frame.pixel(16, 12).unwrap().straight();
+        assert!((center[0] - 0.3).abs() < 0.01 && (center[1] - 0.2).abs() < 0.01 && (center[2] - 0.6).abs() < 0.01 && center[3] > 0.98, "Mirror Symmetry must preserve an opaque uniform image: {center:?}");
+    }
+
+    #[test]
     fn missing_ofx_plugin_returns_error_from_registered_kernel() {
         let mut graph = Graph::new();
         let id = graph.add(NodeOp::Ofx { plugin_identifier: "missing".into(), plugin_path: "missing.ofx".into(), inputs: 0, input_names: Vec::new(), parameter_layout: Vec::new(), parameters: Default::default(), controls_description: String::new() }, "Ofx").unwrap();
