@@ -45,6 +45,8 @@ pub enum ChannelContract {
     Ramp,
     Static,
     Int2,
+    Point,
+    Matrix,
     Animated,
     Binary,
     Dirty,
@@ -59,6 +61,8 @@ impl ChannelContract {
             Self::Ramp => Some("ramp"),
             Self::Static => Some("static"),
             Self::Int2 => Some("int2"),
+            Self::Point => Some("point"),
+            Self::Matrix => Some("matrix"),
             Self::Animated => Some("animated"),
             Self::Binary => Some("binary"),
             Self::Dirty => None,
@@ -159,6 +163,8 @@ pub enum Channel {
     Ramp(Arc<composition_core::RampOutput>),
     Static(Value),
     Int2([i32; 2]),
+    Point([f32; 2]),
+    Matrix([[f32; 3]; 3]),
     Animated(Arc<AnimatedParameter>),
     Binary(Arc<[u8]>),
     Dirty(DirtyStamp),
@@ -182,6 +188,11 @@ impl Packet {
         if self.channels.contains_key(&name) {
             return Err(format!("duplicate packet channel {name}"));
         }
+        match &channel {
+            Channel::Point(value) if value.iter().any(|v| !v.is_finite()) => return Err(format!("point channel {name} must be finite")),
+            Channel::Matrix(value) if value.iter().flatten().any(|v| !v.is_finite()) => return Err(format!("matrix channel {name} must be finite")),
+            _ => {},
+        }
         self.channels.insert(name, channel);
         Ok(())
     }
@@ -192,6 +203,23 @@ impl Packet {
 
     pub fn channels(&self) -> &BTreeMap<String, Channel> {
         &self.channels
+    }
+
+    pub fn point(&self, name: &str) -> Option<[f32; 2]> {
+        match self.channel(name) { Some(Channel::Point(point)) => Some(*point), _ => None }
+    }
+
+    pub fn matrix(&self, name: &str) -> Option<[[f32; 3]; 3]> {
+        match self.channel(name) { Some(Channel::Matrix(matrix)) => Some(*matrix), _ => None }
+    }
+
+    pub fn inherit_spatial(&mut self, upstream: &Packet) -> Result<(), String> {
+        for (name, channel) in upstream.channels() {
+            if matches!(channel, Channel::Point(_) | Channel::Matrix(_)) && !self.channels.contains_key(name) {
+                self.insert(name.clone(), channel.clone())?;
+            }
+        }
+        Ok(())
     }
 
     pub fn raster_info(&self) -> Option<&RasterInfo> {
@@ -239,6 +267,8 @@ impl Packet {
                 Channel::Ramp(value) => value.gradient.vertices.len().saturating_add(2).saturating_mul(std::mem::size_of::<composition_core::RampVertex>()) + 32,
                 Channel::Static(value) => value.to_string().len(),
                 Channel::Int2(_) => std::mem::size_of::<[i32; 2]>(),
+                Channel::Point(_) => std::mem::size_of::<[f32; 2]>(),
+                Channel::Matrix(_) => std::mem::size_of::<[[f32; 3]; 3]>(),
                 Channel::Animated(value) => value.samples.iter().map(|(_, item)| item.to_string().len() + 4).sum(),
                 Channel::Binary(value) => value.len(),
                 Channel::Dirty(_) => std::mem::size_of::<DirtyStamp>(),
@@ -465,4 +495,25 @@ pub trait ExternalSink: Send + Sync {
 /// The host may upload each raster ROI to a GPU texture or update a CPU preview.
 pub trait ViewerSink: Send + Sync {
     fn present(&self, node: NodeId, request: RenderRequest, raster: &Raster) -> Result<(), String>;
+}
+
+#[cfg(test)]
+mod spatial_packet_contract_tests {
+    use super::*;
+
+    #[test]
+    fn named_points_matrices_and_passthrough_are_typed() {
+        let mut source = Packet::new();
+        source.insert("corner", Channel::Point([0.25, 0.75])).unwrap();
+        source.insert("pose", Channel::Matrix([[1.0, 0.0, 20.0], [0.0, 1.0, 30.0], [0.0, 0.0, 1.0]])).unwrap();
+        source.insert("opaque", Channel::Static(serde_json::json!([5.0, 6.0]))).unwrap();
+        let mut downstream = Packet::new();
+        downstream.inherit_spatial(&source).unwrap();
+        assert_eq!(downstream.point("corner"), Some([0.25, 0.75]));
+        assert_eq!(downstream.matrix("pose").unwrap()[1][2], 30.0);
+        assert!(downstream.point("opaque").is_none());
+        assert!(downstream.channel("opaque").is_none());
+        assert!(downstream.insert("invalid", Channel::Point([f32::NAN, 0.0])).is_err());
+        assert!(source.insert("invalid", Channel::Matrix([[f32::INFINITY; 3]; 3])).is_err());
+    }
 }

@@ -202,6 +202,7 @@ impl NodeKernel for ChannelMathKernel {
                 }
             }
         }
+        for source in packets[..2].iter().flatten() { result.inherit_spatial(source)?; }
         let mut info = RasterInfo::new(output_format, size)?;
         info.ndc_bounds = metadata[preferred].and_then(|value| value.ndc_bounds);
         let sizes = [formats[0].as_ref().map(|fmt| fmt.dimensions.unwrap_or([request.canvas.0, request.canvas.1])).unwrap_or([0, 0]), formats[1].as_ref().map(|fmt| fmt.dimensions.unwrap_or([request.canvas.0, request.canvas.1])).unwrap_or([0, 0])];
@@ -248,6 +249,7 @@ impl NodeKernel for RasterMixKernel {
         }
         let mut result = Packet::new();
         result.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
+        for source in packets[..2].iter().flatten() { result.inherit_spatial(source)?; }
         let mut info = RasterInfo::new(output_format, size)?;
         info.ndc_bounds = metadata[preferred].and_then(|value| value.ndc_bounds);
         let sizes = [formats[0].as_ref().map(|format| format.dimensions.unwrap_or([request.canvas.0, request.canvas.1])).unwrap_or([0, 0]), formats[1].as_ref().map(|format| format.dimensions.unwrap_or([request.canvas.0, request.canvas.1])).unwrap_or([0, 0])];

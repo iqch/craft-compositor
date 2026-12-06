@@ -109,6 +109,11 @@ pub enum SymmetryMode { #[default] Mirror, Central }
 
 fn default_shuffle() -> String { "RGBA".into() }
 fn default_four_points() -> [[f32; 2]; 4] { [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] }
+fn valid_point_selector(name: &str) -> bool {
+    name.len() <= 256 && name.trim() == name && !name.chars().any(char::is_control)
+}
+fn all_empty_point_names(names: &[String; 4]) -> bool { names.iter().all(String::is_empty) }
+
 fn default_symmetry_center() -> [f32; 2] { [0.5, 0.5] }
 fn default_symmetry_axis() -> [f32; 2] { [0.5, 0.0] }
 fn default_symmetry_sides() -> u32 { 6 }
@@ -215,9 +220,9 @@ pub enum NodeOp {
     ChannelShuffle { #[serde(default = "default_shuffle")] shuffle: String },
     AlphaMult { #[serde(default)] mode: AlphaMultiplyMode },
     Flip { #[serde(default)] horizontal: bool, #[serde(default)] vertical: bool },
-    FourPoints { #[serde(default = "default_four_points")] corners: [[f32; 2]; 4] },
-    Symmetry { #[serde(default)] mode: SymmetryMode, #[serde(default = "default_symmetry_center")] center: [f32; 2], #[serde(default = "default_symmetry_axis")] axis: [f32; 2], #[serde(default = "default_symmetry_sides")] sides: u32, #[serde(default)] sway: bool, #[serde(default)] source_left: bool },
-    Line { #[serde(default = "default_line_start")] first: [f32; 2], #[serde(default = "default_line_end")] second: [f32; 2], #[serde(default = "default_line_segments")] segments: [bool; 3], #[serde(default = "default_line_width")] width: f32, #[serde(default = "default_line_color")] rgba: [f32; 4], #[serde(default = "default_polycurve_blend")] operation: MergeOperation, #[serde(default = "default_line_opacity")] opacity: Profile },
+    FourPoints { #[serde(default = "default_four_points")] corners: [[f32; 2]; 4], #[serde(default, skip_serializing_if = "all_empty_point_names")] corner_names: [String; 4] },
+    Symmetry { #[serde(default)] mode: SymmetryMode, #[serde(default = "default_symmetry_center")] center: [f32; 2], #[serde(default, skip_serializing_if = "String::is_empty")] center_name: String, #[serde(default = "default_symmetry_axis")] axis: [f32; 2], #[serde(default, skip_serializing_if = "String::is_empty")] axis_name: String, #[serde(default = "default_symmetry_sides")] sides: u32, #[serde(default)] sway: bool, #[serde(default)] source_left: bool },
+    Line { #[serde(default = "default_line_start")] first: [f32; 2], #[serde(default, skip_serializing_if = "String::is_empty")] first_name: String, #[serde(default = "default_line_end")] second: [f32; 2], #[serde(default, skip_serializing_if = "String::is_empty")] second_name: String, #[serde(default = "default_line_segments")] segments: [bool; 3], #[serde(default = "default_line_width")] width: f32, #[serde(default = "default_line_color")] rgba: [f32; 4], #[serde(default = "default_polycurve_blend")] operation: MergeOperation, #[serde(default)] cap: StrokeCap, #[serde(default = "default_line_opacity")] opacity: Profile },
     Viewer,
     Output,
     Write { filename: String, first_frame: i32, last_frame: i32, frame_increment: u32, #[serde(default)] format: Option<RasterFormat>, #[serde(default = "default_writer_force_resolution")] force_resolution: bool, #[serde(default = "default_writer_roi_rows")] roi_rows: u32, #[serde(default)] delay: u64, #[serde(default = "default_fit_border")] border: FitBorderMode, #[serde(default = "default_fit_interpolation")] interpolation: InterpolationMode },
@@ -293,9 +298,9 @@ impl NodeOp {
     pub fn channel_shuffle_default() -> Self { Self::ChannelShuffle { shuffle: default_shuffle() } }
     pub fn alpha_mult_default() -> Self { Self::AlphaMult { mode: AlphaMultiplyMode::default() } }
     pub fn flip_default() -> Self { Self::Flip { horizontal: true, vertical: false } }
-    pub fn four_points_default() -> Self { Self::FourPoints { corners: default_four_points() } }
-    pub fn symmetry_default() -> Self { Self::Symmetry { mode: SymmetryMode::default(), center: default_symmetry_center(), axis: default_symmetry_axis(), sides: default_symmetry_sides(), sway: false, source_left: true } }
-    pub fn line_default() -> Self { Self::Line { first: default_line_start(), second: default_line_end(), segments: default_line_segments(), width: default_line_width(), rgba: default_line_color(), operation: MergeOperation::Over, opacity: default_line_opacity() } }
+    pub fn four_points_default() -> Self { Self::FourPoints { corners: default_four_points(), corner_names: Default::default() } }
+    pub fn symmetry_default() -> Self { Self::Symmetry { mode: SymmetryMode::default(), center: default_symmetry_center(), center_name: String::new(), axis: default_symmetry_axis(), axis_name: String::new(), sides: default_symmetry_sides(), sway: false, source_left: true } }
+    pub fn line_default() -> Self { Self::Line { first: default_line_start(), first_name: String::new(), second: default_line_end(), second_name: String::new(), segments: default_line_segments(), width: default_line_width(), rgba: default_line_color(), operation: MergeOperation::Over, cap: StrokeCap::Butt, opacity: default_line_opacity() } }
 
     pub fn channel_math_default() -> Self {
         Self::ChannelMath { modes: [ChannelMathMode::A; 4], mask_channel: MaskChannel::Luma, mask_invert: false }
@@ -350,6 +355,18 @@ impl NodeOp {
                 OnscreenControl { parameter: "corner_one".into(), label: String::new(), kind: OnscreenControlKind::Point, default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Crosshair, layer: OnscreenGizmoLayer::Above }) },
                 OnscreenControl { parameter: "corner_two".into(), label: String::new(), kind: OnscreenControlKind::Point, default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Crosshair, layer: OnscreenGizmoLayer::Above }) },
             ],
+            Self::FourPoints { .. } => ["Top left", "Top right", "Bottom right", "Bottom left"].iter().enumerate().map(|(index, label)| OnscreenControl {
+                parameter: format!("corner_{index}"), label: (*label).into(), kind: OnscreenControlKind::Point,
+                default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Circle, layer: OnscreenGizmoLayer::Above }),
+            }).collect(),
+            Self::Symmetry { .. } => ["Center", "Axis point"].iter().zip(["center", "axis"]).map(|(label, parameter)| OnscreenControl {
+                parameter: parameter.into(), label: (*label).into(), kind: OnscreenControlKind::Point,
+                default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Crosshair, layer: OnscreenGizmoLayer::Above }),
+            }).collect(),
+            Self::Line { .. } => ["First", "Second"].iter().zip(["first", "second"]).map(|(label, parameter)| OnscreenControl {
+                parameter: parameter.into(), label: (*label).into(), kind: OnscreenControlKind::Point,
+                default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Circle, layer: OnscreenGizmoLayer::Above }),
+            }).collect(),
             Self::Pan { .. } => vec![
                 OnscreenControl { parameter: "zoom_origin".into(), label: "Zoom Origin".into(), kind: OnscreenControlKind::Point, default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Crosshair, layer: OnscreenGizmoLayer::Above }) },
                 OnscreenControl { parameter: "move".into(), label: "Move".into(), kind: OnscreenControlKind::Point, default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Crosshair, layer: OnscreenGizmoLayer::Above }) },
@@ -382,13 +399,16 @@ impl NodeOp {
             Self::ChannelShuffle { shuffle } => {
                 if shuffle.is_empty() || shuffle.len() > 4 || !shuffle.bytes().all(|ch| matches!(ch, b'R' | b'G' | b'B' | b'A' | b'0' | b'1')) { return Err(Error::Invalid("ChannelShuffle requires 1-4 symbols from RGBA01".into())); }
             }
-            Self::FourPoints { corners } => {
+            Self::FourPoints { corners, corner_names } => {
+                if corner_names.iter().any(|name| !valid_point_selector(name)) { return Err(Error::Invalid("invalid 4Points point selector".into())); }
                 if corners.iter().flatten().any(|v| !v.is_finite() || v.abs() > 64.0) { return Err(Error::Invalid("4Points corners must have finite normalized coordinates".into())); }
             }
-            Self::Symmetry { center, axis, sides, .. } => {
+            Self::Symmetry { center, axis, center_name, axis_name, sides, .. } => {
+                if !valid_point_selector(center_name) || !valid_point_selector(axis_name) { return Err(Error::Invalid("invalid Symmetry point selector".into())); }
                 if center.iter().chain(axis.iter()).any(|v| !v.is_finite() || v.abs() > 64.0) || !(2..=128).contains(sides) || (center[0] - axis[0]).abs() + (center[1] - axis[1]).abs() < 1e-6 { return Err(Error::Invalid("invalid Symmetry center, axis or sides".into())); }
             }
-            Self::Line { first, second, width, rgba, opacity, .. } => {
+            Self::Line { first, second, first_name, second_name, width, rgba, opacity, .. } => {
+                if !valid_point_selector(first_name) || !valid_point_selector(second_name) { return Err(Error::Invalid("invalid Line point selector".into())); }
                 if first.iter().chain(second.iter()).any(|v| !v.is_finite() || v.abs() > 1e7) || !width.is_finite() || !(0.01..=32768.0).contains(width) || !rgba.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) || !opacity.valid(0.0, 1.0) { return Err(Error::Invalid("invalid Line points, width, color or opacity profile".into())); }
             }
             Self::Pattern { settings } | Self::VectorField { settings, .. } => settings.validate().map_err(Error::Invalid)?,
@@ -502,6 +522,8 @@ pub enum OutputKind {
     Metadata,
     Curve,
     Ramp,
+    Point,
+    Matrix,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1389,6 +1411,38 @@ mod tests {
             assert_eq!(node.input_outputs, vec![0, 0]);
             assert_eq!(node.op.input_name(1), "Mask");
         }
+    }
+
+    #[test]
+    fn named_point_selectors_keep_old_graphs_and_onscreen_handles() {
+        let old: NodeOp = serde_json::from_str(r#"{"kind":"four_points","corners":[[0,0],[1,0],[1,1],[0,1]]}"#).unwrap();
+        assert_eq!(old, NodeOp::four_points_default());
+        assert_eq!(old.onscreen_controls().len(), 4);
+        assert_eq!(NodeOp::symmetry_default().onscreen_controls().len(), 2);
+        assert_eq!(NodeOp::line_default().onscreen_controls().len(), 2);
+        let mut op = NodeOp::four_points_default();
+        if let NodeOp::FourPoints { corner_names, .. } = &mut op { corner_names[2] = "tracked.corner".into(); }
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(serde_json::from_str::<NodeOp>(&json).unwrap(), op);
+        let mut graph = Graph::new();
+        graph.add(op, "4Points").unwrap();
+        let mut bad = NodeOp::line_default();
+        if let NodeOp::Line { first_name, .. } = &mut bad { *first_name = "bad\nname".into(); }
+        assert!(graph.add(bad, "Invalid").is_err());
+    }
+
+    #[test]
+    fn line_cap_defaults_to_butt_for_legacy_json_and_roundtrips() {
+        let original = NodeOp::line_default();
+        let mut legacy = serde_json::to_value(&original).unwrap();
+        let map = legacy.as_object_mut().expect("internally tagged Line operation");
+        assert_eq!(map.remove("cap"), Some(serde_json::json!("butt")));
+        let restored: NodeOp = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored, original);
+        let mut round = restored;
+        if let NodeOp::Line { cap, .. } = &mut round { *cap = StrokeCap::Round; }
+        let json = serde_json::to_string(&round).unwrap();
+        assert_eq!(serde_json::from_str::<NodeOp>(&json).unwrap(), round);
     }
 
     #[test]

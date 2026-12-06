@@ -35,6 +35,7 @@ impl NodeKernel for ExternalSourceKernel {
             let Some(Channel::Raster(image)) = raster else { return Err(format!("ExternalSource {} has no raster for frame {}", node.id, request.frame)); };
             packet.insert(RASTER_CHANNEL, Channel::Raster(image.clone()))?;
             if let Some(Channel::RasterInfo(info)) = source.channel(RASTER_INFO_CHANNEL) { packet.insert(RASTER_INFO_CHANNEL, Channel::RasterInfo(info.clone()))?; }
+            packet.inherit_spatial(&source)?;
             return Ok(packet);
         }
         let mut packet = Packet::new();
@@ -192,6 +193,8 @@ mod tests {
             fn external(&self, _node: u64, request: RenderRequest) -> Result<Option<Arc<Packet>>, String> {
                 let mut packet = Packet::new();
                 packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, vec![Pixel::from_straight([0.7, 0.4, 0.2, 0.0])])?))?;
+                packet.insert("focus", Channel::Point([0.5, 0.25]))?;
+                packet.insert("pose", Channel::Matrix([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]))?;
                 Ok(Some(Arc::new(packet)))
             }
             fn external_curves(&self, _node: u64, _request: RenderRequest) -> Result<Option<Arc<Vec<craft_nurbs::CurveFile>>>, String> { Ok(Some(Arc::new(vec![]))) }
@@ -205,9 +208,12 @@ mod tests {
         let combined = kernel.evaluate(node, 0, request, &Mixed).unwrap();
         assert!(combined.raster(RASTER_CHANNEL).is_ok());
         assert!(matches!(combined.channel(NATIVE_CURVES_CHANNEL), Some(Channel::NativeCurves(_))));
+        assert_eq!(combined.point("focus"), Some([0.5, 0.25]));
         let raster = kernel.evaluate(node, 1, request, &Mixed).unwrap();
         assert!(raster.raster(RASTER_CHANNEL).is_ok());
         assert!(raster.channel(NATIVE_CURVES_CHANNEL).is_none());
+        assert_eq!(raster.point("focus"), Some([0.5, 0.25]));
+        assert!(raster.matrix("pose").is_some());
         let curves = kernel.evaluate(node, 2, request, &Mixed).unwrap();
         assert!(curves.channel(RASTER_CHANNEL).is_none());
         assert!(matches!(curves.channel(NATIVE_CURVES_CHANNEL), Some(Channel::NativeCurves(_))));

@@ -1,4 +1,4 @@
-use composition_core::{AlphaMode, AlphaMultiplyMode, MergeOperation, Node, NodeOp, Pixel, Profile, RasterFormat, RasterInfo, SymmetryMode, merge_pixel};
+use composition_core::{AlphaMode, AlphaMultiplyMode, MergeOperation, Node, NodeOp, Pixel, Profile, RasterFormat, RasterInfo, StrokeCap, SymmetryMode, merge_pixel};
 use composition_node_api::{raster_output, Channel, NodeKernel, OutputDescription, Packet, Raster, Region, RenderRequest, UpstreamRequests, RASTER_CHANNEL};
 use super::{input_format, requested_part, sample};
 
@@ -79,6 +79,12 @@ fn mapped_homography(h: [f64; 8], uv: [f32; 2], dimensions: [u32; 2]) -> Option<
     Some([(u as f32)*dimensions[0] as f32-0.5, (v as f32)*dimensions[1] as f32-0.5])
 }
 
+fn resolved_point(packet: &Packet, name: &str, fallback: [f32; 2], scale: [f32; 2], limit: f32) -> [f32; 2] {
+    if name.is_empty() { return fallback; }
+    packet.point(name).map(|value| [value[0] * scale[0], value[1] * scale[1]])
+        .filter(|value| value.iter().all(|coord| coord.is_finite() && coord.abs() <= limit)).unwrap_or(fallback)
+}
+
 fn symmetry_point(position: [f32; 2], dimensions: [u32; 2], center: [f32; 2], axis: [f32; 2], mode: SymmetryMode, sides: u32, sway: bool, source_left: bool) -> [f32; 2] {
     let cx = center[0]*dimensions[0] as f32;
     let cy = center[1]*dimensions[1] as f32;
@@ -107,30 +113,44 @@ fn symmetry_point(position: [f32; 2], dimensions: [u32; 2], center: [f32; 2], ax
 }
 
 fn profile_value(profile: &Profile, x: f64) -> f32 {
-    let points = &profile.points;
-    if points.is_empty() { return 1.0; }
-    if x <= points[0][0] { return points[0][1].clamp(0.0, 1.0) as f32; }
-    if x >= points[points.len()-1][0] { return points[points.len()-1][1].clamp(0.0, 1.0) as f32; }
-    for pair in points.windows(2) {
-        if x <= pair[1][0] {
-            let t = ((x-pair[0][0])/(pair[1][0]-pair[0][0])).clamp(0.0, 1.0);
-            let smooth = t*t*(3.0-2.0*t);
-            return (pair[0][1]*(1.0-smooth)+pair[1][1]*smooth).clamp(0.0, 1.0) as f32;
-        }
-    }
-    1.0
+    if profile.points.is_empty() { return 1.0; }
+    // Use the same monotonic spline evaluation shown by ComposeCraft's PolyCurve control.
+    profile.at(x.clamp(0.0, 1.0)).clamp(0.0, 1.0) as f32
 }
 
-fn line_pixel(base: Pixel, p: [f32; 2], first: [f32; 2], second: [f32; 2], segments: [bool; 3], width: f32, color: [f32; 4], operation: MergeOperation, opacity: &Profile) -> Pixel {
+fn line_coverage(axial: f32, transverse: f32, length: f32, segments: [bool; 3], width: f32, cap: StrokeCap) -> f32 {
+    let half = width * 0.5;
+    let bounds = [f32::NEG_INFINITY, 0.0, length, f32::INFINITY];
+    let mut coverage: f32 = 0.0;
+    let mut index = 0;
+    while index < segments.len() {
+        if !segments[index] { index += 1; continue; }
+        let start = bounds[index];
+        while index + 1 < segments.len() && segments[index + 1] { index += 1; }
+        let end = bounds[index + 1];
+        // Adjacent enabled sections form one continuous stroke, without internal caps.
+        let nearest = axial.clamp(start, end);
+        let axial_edge = (start - axial).max(axial - end);
+        let distance = match cap {
+            StrokeCap::Butt => (transverse.abs() - half).max(axial_edge),
+            StrokeCap::Square => (transverse.abs() - half).max(axial_edge - half),
+            StrokeCap::Round => ((axial - nearest).powi(2) + transverse.powi(2)).sqrt() - half,
+        };
+        coverage = coverage.max((0.5 - distance).clamp(0.0, 1.0));
+        index += 1;
+    }
+    coverage
+}
+
+fn line_pixel(base: Pixel, p: [f32; 2], first: [f32; 2], second: [f32; 2], segments: [bool; 3], width: f32, color: [f32; 4], operation: MergeOperation, opacity: &Profile, cap: StrokeCap) -> Pixel {
     let vector = [second[0]-first[0], second[1]-first[1]];
     let norm = vector[0]*vector[0]+vector[1]*vector[1];
     if norm < 1e-8 { return base; }
+    let length = norm.sqrt();
     let diff = [p[0]-first[0], p[1]-first[1]];
-    let t = (diff[0]*vector[0]+diff[1]*vector[1])/norm;
-    let section = if t < 0.0 { 0 } else if t <= 1.0 { 1 } else { 2 };
-    if !segments[section] { return base; }
-    let distance_signed = (vector[0]*diff[1]-vector[1]*diff[0])/norm.sqrt();
-    let coverage = (0.5*width+0.5-distance_signed.abs()).clamp(0.0, 1.0);
+    let axial = (diff[0]*vector[0]+diff[1]*vector[1])/length;
+    let distance_signed = (vector[0]*diff[1]-vector[1]*diff[0])/length;
+    let coverage = line_coverage(axial, distance_signed, length, segments, width, cap);
     let transverse = ((distance_signed/width)+0.5).clamp(0.0,1.0);
     let a = color[3]*coverage*profile_value(opacity, transverse as f64);
     if a <= 0.0 { return base; }
@@ -168,7 +188,16 @@ impl NodeKernel for RasterFxKernel {
         let raster = source.channel(RASTER_CHANNEL).or_else(|| source.channel("RGBA")).and_then(|v| if let Channel::Raster(r) = v { Some(r) } else { None }).ok_or("Raster FX input has no raster channel")?;
         let info = source.raster_info();
         let crop = info.and_then(|i| i.crop_bounds);
-        let homography = if let NodeOp::FourPoints { corners } = &node.op { Some(solve_homography(*corners).ok_or("4Points requires a non-degenerate quadrilateral")?) } else { None };
+        let mapped_corners = if let NodeOp::FourPoints { corners, corner_names } = &node.op {
+            Some(std::array::from_fn(|i| resolved_point(&source, &corner_names[i], corners[i], [1.0 / dimensions[0] as f32, 1.0 / dimensions[1] as f32], 64.0)))
+        } else { None };
+        let homography = mapped_corners.map(|corners| solve_homography(corners).ok_or("4Points requires a non-degenerate quadrilateral")).transpose()?;
+        let symmetry_points = if let NodeOp::Symmetry { center, center_name, axis, axis_name, .. } = &node.op {
+            Some((resolved_point(&source, center_name, *center, [1.0 / dimensions[0] as f32, 1.0 / dimensions[1] as f32], 64.0), resolved_point(&source, axis_name, *axis, [1.0 / dimensions[0] as f32, 1.0 / dimensions[1] as f32], 64.0)))
+        } else { None };
+        let line_points = if let NodeOp::Line { first, first_name, second, second_name, .. } = &node.op {
+            Some((resolved_point(&source, first_name, *first, [1.0, 1.0], 1e7), resolved_point(&source, second_name, *second, [1.0, 1.0], 1e7)))
+        } else { None };
         let count = (request.region.width as usize).checked_mul(request.region.height as usize).ok_or("Raster FX ROI exceeds address space")?;
         let mut pixels = Vec::with_capacity(count);
         for y in request.region.y..request.region.y+request.region.height {
@@ -182,13 +211,17 @@ impl NodeKernel for RasterFxKernel {
                         sample(Some(raster), sx, sy, crop)
                     }
                     NodeOp::FourPoints { .. } => mapped_homography(homography.expect("computed"), uv, dimensions).map(|p| bilinear(raster, p, crop)).unwrap_or(Pixel { rgba: [0.0; 4] }),
-                    NodeOp::Symmetry { mode, center, axis, sides, sway, source_left } => {
-                        let pt = symmetry_point(at, dimensions, *center, *axis, *mode, *sides, *sway, *source_left);
+                    NodeOp::Symmetry { mode, sides, sway, source_left, .. } => {
+                        let (center, axis) = symmetry_points.expect("resolved Symmetry points");
+                        let pt = symmetry_point(at, dimensions, center, axis, *mode, *sides, *sway, *source_left);
                         bilinear(raster, [pt[0]-0.5, pt[1]-0.5], crop)
                     }
                     NodeOp::ChannelShuffle { shuffle } => shuffle_pixel(sample(Some(raster), x, y, crop), shuffle),
                     NodeOp::AlphaMult { mode } => alpha_pixel(sample(Some(raster), x, y, crop), *mode),
-                    NodeOp::Line { first, second, segments, width, rgba, operation, opacity } => line_pixel(sample(Some(raster), x, y, crop), at, *first, *second, *segments, *width, *rgba, *operation, opacity),
+                    NodeOp::Line { segments, width, rgba, operation, cap, opacity, .. } => {
+                        let (first, second) = line_points.expect("resolved Line points");
+                        line_pixel(sample(Some(raster), x, y, crop), at, first, second, *segments, *width, *rgba, *operation, opacity, *cap)
+                    },
                     _ => return Err("unrecognized Raster FX operation".into()),
                 };
                 pixels.push(transformed);
@@ -207,6 +240,7 @@ impl NodeKernel for RasterFxKernel {
         output_info.ndc_bounds = info.and_then(|i| i.ndc_bounds);
         output_info.crop_bounds = if needs_full || matches!(node.op, NodeOp::Line { .. } | NodeOp::ChannelShuffle { .. }) { None } else { crop };
         result.set_raster_info(output_info)?;
+        result.inherit_spatial(&source)?;
         Ok(result)
     }
 }
@@ -276,10 +310,87 @@ mod tests {
     fn line_segment_and_profile() {
         let blank = Pixel { rgba: [0.0; 4] };
         let profile = Profile { points: vec![[0.0,1.0],[1.0,1.0]] };
-        let at = line_pixel(blank,[5.0,0.0],[0.0,0.0],[10.0,0.0],[false,true,false],2.0,[1.0;4],MergeOperation::Over,&profile);
+        let at = line_pixel(blank,[5.0,0.0],[0.0,0.0],[10.0,0.0],[false,true,false],2.0,[1.0;4],MergeOperation::Over,&profile, StrokeCap::Butt);
         assert_eq!(at.rgba, [1.0;4]);
-        let beyond = line_pixel(blank,[15.0,0.0],[0.0,0.0],[10.0,0.0],[false,true,false],2.0,[1.0;4],MergeOperation::Over,&profile);
+        let beyond = line_pixel(blank,[15.0,0.0],[0.0,0.0],[10.0,0.0],[false,true,false],2.0,[1.0;4],MergeOperation::Over,&profile, StrokeCap::Butt);
         assert_eq!(beyond.rgba, [0.0;4]);
+    }
+
+    #[test]
+    fn line_caps_apply_only_at_exposed_section_ends() {
+        let half = 3.0;
+        // At an open start: square includes its corner, round does not, butt clips it.
+        let (axis, transverse) = (-2.5, 2.5);
+        assert_eq!(line_coverage(axis, transverse, 10.0, [false, true, false], half * 2.0, StrokeCap::Butt), 0.0);
+        assert_eq!(line_coverage(axis, transverse, 10.0, [false, true, false], half * 2.0, StrokeCap::Round), 0.0);
+        assert_eq!(line_coverage(axis, transverse, 10.0, [false, true, false], half * 2.0, StrokeCap::Square), 1.0);
+        assert_eq!(line_coverage(-2.0, 0.0, 10.0, [false, true, false], half * 2.0, StrokeCap::Round), 1.0);
+        // No cap or seam where both adjacent sections are enabled.
+        assert_eq!(line_coverage(0.0, 0.0, 10.0, [true, true, false], half * 2.0, StrokeCap::Butt), 1.0);
+        // A selected ray has an end only at the nearest control point.
+        assert_eq!(line_coverage(-4.0, 0.0, 10.0, [true, false, false], half * 2.0, StrokeCap::Round), 1.0);
+        assert_eq!(line_coverage(2.0, 0.0, 10.0, [true, false, false], half * 2.0, StrokeCap::Round), 1.0);
+        assert_eq!(line_coverage(4.0, 0.0, 10.0, [true, false, false], half * 2.0, StrokeCap::Round), 0.0);
+    }
+
+    #[test]
+    fn line_opacity_uses_the_same_profile_spline_as_the_editor() {
+        let curve = Profile { points: vec![[0.0, 0.0], [0.3, 0.9], [1.0, 0.1]] };
+        for t in [0.0, 0.1, 0.29, 0.5, 0.9, 1.0] {
+            assert!((profile_value(&curve, t) as f64 - curve.at(t)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn named_spatial_channels_override_fallback_and_survive_raster_fx() {
+        let mut packet = Packet::new();
+        packet.insert("tracked.start", Channel::Point([1.0, 1.0])).unwrap();
+        packet.insert("tracked.end", Channel::Point([3.0, 1.0])).unwrap();
+        packet.insert("matrix", Channel::Matrix([[1.0, 0.0, 3.0], [0.0, 1.0, 4.0], [0.0, 0.0, 1.0]])).unwrap();
+        assert_eq!(resolved_point(&packet, "tracked.start", [9.0, 9.0], [1.0, 1.0], 1e7), [1.0, 1.0]);
+        assert_eq!(resolved_point(&packet, "missing", [9.0, 9.0], [1.0, 1.0], 1e7), [9.0, 9.0]);
+        let mut result = Packet::new();
+        result.inherit_spatial(&packet).unwrap();
+        assert_eq!(result.point("tracked.end"), Some([3.0, 1.0]));
+        assert!(result.matrix("matrix").is_some());
+        let white = [1.0; 4];
+        let result = line_pixel(Pixel { rgba: [0.0; 4] }, [2.0, 1.0], resolved_point(&packet, "tracked.start", [100.0, 100.0], [1.0, 1.0], 1e7), resolved_point(&packet, "tracked.end", [200.0, 100.0], [1.0, 1.0], 1e7), [false, true, false], 2.0, white, MergeOperation::Over, &Profile { points: vec![[0.0, 1.0], [1.0, 1.0]] }, StrokeCap::Butt);
+        assert_eq!(result.rgba, [1.0; 4]);
+    }
+
+    struct NamedRasterSource;
+    impl UpstreamRequests for NamedRasterSource {
+        fn input(&self, _slot: usize, request: RenderRequest) -> Result<std::sync::Arc<Packet>, String> {
+            let mut packet = Packet::new();
+            let count = request.region.width as usize * request.region.height as usize;
+            packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, vec![Pixel { rgba: [0.0; 4] }; count])?))?;
+            packet.set_raster_info(RasterInfo::new(RasterFormat::rgba32f(Some([4, 4])), [4, 4])?)?;
+            packet.insert("track.start", Channel::Point([1.0, 1.0]))?;
+            packet.insert("track.end", Channel::Point([3.0, 1.0]))?;
+            packet.insert("track.transform", Channel::Matrix([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]))?;
+            Ok(std::sync::Arc::new(packet))
+        }
+        fn external(&self, _node: u64, _request: RenderRequest) -> Result<Option<std::sync::Arc<Packet>>, String> { Ok(None) }
+        fn input_output_description(&self, _slot: usize) -> Result<Option<OutputDescription>, String> { Ok(Some(raster_output("raster", RasterFormat::rgba32f(Some([4, 4]))))) }
+    }
+
+    #[test]
+    fn line_renders_using_incoming_named_point_channels() {
+        let mut graph = composition_core::Graph::new();
+        let mut operation = NodeOp::line_default();
+        if let NodeOp::Line { first, second, first_name, second_name, .. } = &mut operation {
+            *first = [100.0, 100.0];
+            *second = [200.0, 100.0];
+            *first_name = "track.start".into();
+            *second_name = "track.end".into();
+        }
+        let id = graph.add(operation, "Line").unwrap();
+        let request = RenderRequest { region: Region { x: 0, y: 0, width: 4, height: 4 }, frame: 1, canvas: (4, 4) };
+        let output = RasterFxKernel.evaluate(graph.node(id).unwrap(), 0, request, &NamedRasterSource).unwrap();
+        let raster = output.raster(RASTER_CHANNEL).unwrap();
+        assert!(raster.pixels[1 * 4 + 2].rgba[3] > 0.99);
+        assert!(output.point("track.start").is_some());
+        assert!(output.matrix("track.transform").is_some());
     }
 
     #[test]

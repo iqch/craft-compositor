@@ -527,7 +527,9 @@ impl PacketExecutor {
             }
             if format.dimensions.is_none() { return Err(format!("Raster FX {} source has no raster dimensions", instance.id)); }
             format.validate()?;
-            descriptions = vec![raster_output(instance.outputs.first().map_or("raster", |port| port.name.as_str()), format)];
+            let mut description = raster_output(instance.outputs.first().map_or("raster", |port| port.name.as_str()), format);
+            description.channels.extend(inherited.channels.iter().filter(|item| matches!(item.contract, ChannelContract::Point | ChannelContract::Matrix)).cloned());
+            descriptions = vec![description];
         } else if matches!(&instance.op, NodeOp::Merge { .. } | NodeOp::Over) {
             let selected = match &instance.op { NodeOp::Merge { format_source, swap, .. } => format_source.input_index() ^ (*swap as usize), _ => MergeFormatSource::B.input_index() };
             let source = instance.inputs.get(selected).copied().flatten().ok_or_else(|| format!("Merge {} has no connected format source input {}", instance.id, selected + 1))?;
