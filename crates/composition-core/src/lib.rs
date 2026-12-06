@@ -71,6 +71,7 @@ pub enum MaskChannel {
 pub enum MergeOperation {
     Over,
     OnTop,
+    Transient,
     Behind,
     Plus,
     Multiply,
@@ -110,6 +111,8 @@ pub enum AlphaMultiplyMode { #[default] Premultiply, Unpremultiply }
 pub enum SymmetryMode { #[default] Mirror, Central }
 
 fn default_shuffle() -> String { "RGBA".into() }
+fn default_push_max_frames() -> usize { 8 }
+fn default_pull_offset() -> u32 { 1 }
 fn default_four_points() -> [[f32; 2]; 4] { [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] }
 fn valid_point_selector(name: &str) -> bool {
     name.len() <= 256 && name.trim() == name && !name.chars().any(char::is_control)
@@ -225,6 +228,10 @@ pub enum NodeOp {
     FourPoints { #[serde(default = "default_four_points")] corners: [[f32; 2]; 4], #[serde(default, skip_serializing_if = "all_empty_point_names")] corner_names: [String; 4] },
     Symmetry { #[serde(default)] mode: SymmetryMode, #[serde(default = "default_symmetry_center")] center: [f32; 2], #[serde(default, skip_serializing_if = "String::is_empty")] center_name: String, #[serde(default = "default_symmetry_axis")] axis: [f32; 2], #[serde(default, skip_serializing_if = "String::is_empty")] axis_name: String, #[serde(default = "default_symmetry_sides")] sides: u32, #[serde(default)] sway: bool, #[serde(default)] source_left: bool },
     Line { #[serde(default = "default_line_start")] first: [f32; 2], #[serde(default, skip_serializing_if = "String::is_empty")] first_name: String, #[serde(default = "default_line_end")] second: [f32; 2], #[serde(default, skip_serializing_if = "String::is_empty")] second_name: String, #[serde(default = "default_line_segments")] segments: [bool; 3], #[serde(default = "default_line_width")] width: f32, #[serde(default = "default_line_color")] rgba: [f32; 4], #[serde(default = "default_polycurve_blend")] operation: MergeOperation, #[serde(default)] cap: StrokeCap, #[serde(default = "default_line_opacity")] opacity: Profile },
+    /// Retains incoming packet channels for each evaluated frame, bounded in memory.
+    Push { #[serde(default = "default_push_max_frames")] max_frames: usize, #[serde(default)] fallback_frame: Option<i32> },
+    /// Reads a named Push at `frame - offset` without scheduling its source.
+    Pull { #[serde(default)] source: String, #[serde(default = "default_pull_offset")] offset: u32 },
     Viewer,
     Output,
     Write { filename: String, first_frame: i32, last_frame: i32, frame_increment: u32, #[serde(default)] format: Option<RasterFormat>, #[serde(default = "default_writer_force_resolution")] force_resolution: bool, #[serde(default = "default_writer_roi_rows")] roi_rows: u32, #[serde(default)] delay: u64, #[serde(default = "default_fit_border")] border: FitBorderMode, #[serde(default = "default_fit_interpolation")] interpolation: InterpolationMode },
@@ -267,6 +274,7 @@ impl NodeOp {
                 if let Some(name) = graph.nodes().iter().find(|node| matches!(node.op, Self::ContainerInput { index: slot } if slot == index)).map(|node| node.name.as_str()) { return name.to_owned(); }
             }
         }
+        if matches!(self, Self::Push { .. }) { return match index { 0 => "Source".into(), 1 => "Fallback".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::Displace { .. }) { return match index { 0 => "Source".into(), 1 => "Vector Field".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::ChannelMath { .. } | Self::RasterMix { .. }) { return match index { 0 => "A".into(), 1 => "B".into(), 2 => "Mask".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::Grade { .. } | Self::ColorCorrect { .. }) { return match index { 0 => "Source".into(), 1 => "Mask".into(), _ => format!("Input {}", index + 1) }; }
@@ -297,6 +305,8 @@ impl NodeOp {
 
     pub fn raster_mix_default() -> Self { Self::RasterMix { mix: 0.5, mask_channel: MaskChannel::Luma, mask_invert: false } }
 
+    pub fn push_default() -> Self { Self::Push { max_frames: default_push_max_frames(), fallback_frame: None } }
+    pub fn pull_default() -> Self { Self::Pull { source: String::new(), offset: default_pull_offset() } }
     pub fn channel_shuffle_default() -> Self { Self::ChannelShuffle { shuffle: default_shuffle() } }
     pub fn alpha_mult_default() -> Self { Self::AlphaMult { mode: AlphaMultiplyMode::default() } }
     pub fn flip_default() -> Self { Self::Flip { horizontal: true, vertical: false } }
@@ -381,10 +391,10 @@ impl NodeOp {
 
     pub fn input_count(&self) -> usize {
         match self {
-            Self::Solid { .. } | Self::Pattern { .. } | Self::VectorField { .. } | Self::ImageInput | Self::ExternalSource { .. } | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
+            Self::Pull { .. } | Self::Solid { .. } | Self::Pattern { .. } | Self::VectorField { .. } | Self::ImageInput | Self::ExternalSource { .. } | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
             Self::Background { .. } | Self::Checkerboard { .. } => 1,
             Self::ChannelMath { .. } | Self::RasterMix { .. } => 3,
-            Self::Displace { .. } | Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
+            Self::Push { .. } | Self::Displace { .. } | Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
             Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } | Self::SdfMeta { inputs, .. } => *inputs,
             _ => 1,
         }
@@ -397,6 +407,12 @@ impl NodeOp {
                 if excluded.len() > 1024 || excluded.iter().any(|name| name.is_empty() || name.len() > 4096 || name.chars().any(char::is_control)) {
                     return Err(Error::Invalid("native curve selection exceeds limits or has invalid names".into()));
                 }
+            }
+            Self::Push { max_frames, .. } if !(1..=512).contains(max_frames) => {
+                return Err(Error::Invalid("Push max_frames must be between 1 and 512".into()));
+            }
+            Self::Pull { source, offset } if source.len() > 256 || source.chars().any(char::is_control) || *offset > 1_000_000 => {
+                return Err(Error::Invalid("Pull requires a short node name and an offset between 0 and 1000000".into()));
             }
             Self::ChannelShuffle { shuffle } => {
                 if shuffle.is_empty() || shuffle.len() > 4 || !shuffle.bytes().all(|ch| matches!(ch, b'R' | b'G' | b'B' | b'A' | b'0' | b'1')) { return Err(Error::Invalid("ChannelShuffle requires 1-4 symbols from RGBA01".into())); }
@@ -826,15 +842,23 @@ impl Graph {
 
     pub fn add(&mut self, op: NodeOp, name: impl Into<String>) -> Result<NodeId, Error> {
         op.validate()?;
-        let name = name.into();
+        let mut name: String = name.into();
         if name.starts_with('$') { return Err(Error::Invalid("node names cannot start with $".into())); }
+        if matches!(&op, NodeOp::Push { .. }) && self.nodes.iter().any(|node| node.name == name && matches!(node.op, NodeOp::Push { .. })) {
+            let stem = name.clone();
+            let mut index = 2;
+            while self.nodes.iter().any(|node| node.name == name && matches!(node.op, NodeOp::Push { .. })) {
+                name = format!("{stem} {index}");
+                index += 1;
+            }
+        }
         if self.nodes.len() >= MAX_NODES {
             return Err(Error::Invalid(format!("graph limit: {MAX_NODES} nodes")));
         }
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).ok_or_else(|| Error::Invalid("node ID overflow".into()))?;
         let mut outputs = default_output_ports();
-        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. }) {
+        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } | NodeOp::Push { .. } | NodeOp::Pull { .. }) {
             outputs[0].name = "raster".into();
         }
         // Viewer is a terminal consumer, not a source of output ports.
@@ -848,6 +872,7 @@ impl Graph {
             outputs = Self::container_output_ports(content, *count);
         }
         ensure_drawing_output(&op, &mut outputs);
+        if matches!(&op, NodeOp::Push { .. } | NodeOp::Pull { .. }) { outputs[0].kind = OutputKind::Image; }
         let bindings = if matches!(&op, NodeOp::AnimCurve { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. }) { std::collections::BTreeMap::from([("time".into(), "$time".into())]) } else { Default::default() };
         self.nodes.push(Node { id, name, description: String::new(), color: None, disabled: false, inputs: vec![None; op.input_count()], input_outputs: vec![0; op.input_count()], outputs, reference: None, animation: Default::default(), bindings, op });
         Ok(id)
@@ -874,10 +899,11 @@ impl Graph {
         if let NodeOp::Container { outputs, content, .. } = &op {
             node.outputs = Self::container_output_ports(content, *outputs);
         }
-        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. }) {
+        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } | NodeOp::Push { .. } | NodeOp::Pull { .. }) {
             node.outputs[0].name = "raster".into();
         }
         ensure_drawing_output(&op, &mut node.outputs);
+        if matches!(&op, NodeOp::Push { .. } | NodeOp::Pull { .. }) { node.outputs[0].kind = OutputKind::Image; }
         if matches!(&op, NodeOp::AnimCurve { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. }) && !matches!(&node.op, NodeOp::AnimCurve { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. }) { node.bindings.insert("time".into(), "$time".into()); }
         node.op = op;
         Ok(())
@@ -2236,6 +2262,8 @@ mod channel_math_graph_contract_tests {
         assert!(matches!(serde_json::from_value::<NodeOp>(old).unwrap(), NodeOp::Merge { operation: MergeOperation::Over, .. }));
         let new = serde_json::json!({"kind":"merge", "operation":"on_top", "mix":1.0});
         assert!(matches!(serde_json::from_value::<NodeOp>(new).unwrap(), NodeOp::Merge { operation: MergeOperation::OnTop, .. }));
+        assert_eq!(serde_json::to_value(MergeOperation::Transient).unwrap(), "transient");
+        assert_eq!(serde_json::from_str::<MergeOperation>("\"transient\"").unwrap(), MergeOperation::Transient);
     }
 }
 

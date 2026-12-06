@@ -39,8 +39,15 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
                     node.inputs.first().copied().flatten().ok_or_else(|| format!("Writer {node_id} has no raster input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen))
                 }
             }
+            NodeOp::Push { .. } => node.inputs.iter().flatten().copied().next().map(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)).unwrap_or(Ok(project)),
+            NodeOp::Pull { source, .. } => {
+                let pushes: Vec<_> = graph.nodes().iter().filter(|candidate| candidate.name == *source && matches!(candidate.op, NodeOp::Push { .. }) && !candidate.disabled).collect();
+                if pushes.len() != 1 { Ok(project) }
+                else { node_output_size(graph, pushes[0].id, describe_reader, project, frame, context, seen).or(Ok(project)) }
+            },
             NodeOp::Invert | NodeOp::Exposure { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Displace { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } => node.inputs.first().copied().flatten().or_else(|| node.inputs.get(1).copied().flatten()).ok_or_else(|| format!("ChannelMath {node_id} has neither A nor B input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
+            NodeOp::Merge { operation: composition_core::MergeOperation::Transient, .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("Merge {node_id} Transient has no input A")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::Merge { format_source, swap, .. } => node.inputs.get(format_source.input_index() ^ (*swap as usize)).copied().flatten().ok_or_else(|| format!("Merge {node_id} has no selected format source input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::Over => node.inputs.get(1).copied().flatten().ok_or_else(|| format!("Over {node_id} has no background input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::Background { width, height, .. } | NodeOp::Checkerboard { width, height, .. } => {
@@ -501,6 +508,45 @@ mod tests {
         graph2.connect(checker2, viewer2, 0).unwrap();
         let source2: Arc<dyn ExternalSource> = Arc::new(FileSource::new(Arc::new(graph2.clone())));
         assert_eq!(output_size(&graph2, viewer2, source2.as_ref(), &ProjectSettings::default(), 1).unwrap(), [1920, 1080]);
+    }
+
+    #[test]
+    fn transient_b_runs_push_and_pull_can_read_the_cached_frame() {
+        let mut graph = Graph::new();
+        let a = graph.add(NodeOp::Background { rgba: [0.2, 0.4, 0.6, 1.0], width: 4, height: 3 }, "A").unwrap();
+        let b = graph.add(NodeOp::Background { rgba: [0.8, 0.1, 0.2, 1.0], width: 4, height: 3 }, "B").unwrap();
+        let push = graph.add(NodeOp::push_default(), "Temporal B").unwrap();
+        let merge = graph.add(NodeOp::Merge { operation: composition_core::MergeOperation::Transient, mix: 0.0, format_source: composition_core::MergeFormatSource::B, swap: false }, "Merge").unwrap();
+        let pull = graph.add(NodeOp::Pull { source: "Temporal B".into(), offset: 1 }, "Pull").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(b, push, 0).unwrap();
+        graph.connect(a, merge, 0).unwrap();
+        graph.connect(push, merge, 1).unwrap();
+        graph.connect(merge, viewer, 0).unwrap();
+        let (executor, _) = executor(&graph, &ProjectSettings::default(), viewer, 12, ExecutionContext::Preview).unwrap();
+        let roi = Region { x: 0, y: 0, width: 4, height: 3 };
+        let passed = executor.request_frame(merge, 0, 12, roi).unwrap();
+        assert_eq!(passed.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.2, 0.4, 0.6, 1.0]);
+        let cached = executor.request_frame(pull, 0, 13, roi).unwrap();
+        assert_eq!(cached.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.8, 0.1, 0.2, 1.0]);
+    }
+
+    #[test]
+    fn transient_merge_uses_a_size_and_pixels_even_when_b_is_smaller() {
+        let mut graph = Graph::new();
+        let a = graph.add(NodeOp::Background { rgba: [0.25, 0.5, 0.75, 1.0], width: 5, height: 3 }, "A").unwrap();
+        let b = graph.add(NodeOp::Background { rgba: [1.0, 0.0, 0.0, 1.0], width: 2, height: 2 }, "B").unwrap();
+        let merge = graph.add(NodeOp::Merge { operation: composition_core::MergeOperation::Transient, mix: 0.0, format_source: composition_core::MergeFormatSource::B, swap: true }, "Merge").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(a, merge, 0).unwrap();
+        graph.connect(b, merge, 1).unwrap();
+        graph.connect(merge, viewer, 0).unwrap();
+        let settings = ProjectSettings::default();
+        let (executor, prepared) = executor(&graph, &settings, viewer, 1, ExecutionContext::Preview).unwrap();
+        assert_eq!([prepared.render.width, prepared.render.height], [5, 3]);
+        let output = executor.request_frame(merge, 0, 1, Region { x: 0, y: 0, width: 5, height: 3 }).unwrap();
+        assert_eq!(output.raster_info().unwrap().format.dimensions, Some([5, 3]));
+        for pixel in output.raster(RASTER_CHANNEL).unwrap().pixels.iter() { assert_eq!(pixel.rgba, [0.25, 0.5, 0.75, 1.0]); }
     }
 
     #[test]

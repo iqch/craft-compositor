@@ -54,7 +54,7 @@ fn merged_crop(bounds: [Option<[u32; 4]>; 2], sizes: [[u32; 2]; 2], output_size:
 fn operation_crop(bounds: [Option<[u32; 4]>; 2], sizes: [[u32; 2]; 2], output_size: [u32; 2], mix: f32, operation: MergeOperation) -> Option<[u32; 4]> {
     let union = merged_crop(bounds, sizes, output_size, mix);
     match operation {
-        MergeOperation::OnTop => merged_crop([bounds[0], None], [sizes[0], [0, 0]], output_size, 1.0),
+        MergeOperation::OnTop | MergeOperation::Transient => merged_crop([bounds[0], None], [sizes[0], [0, 0]], output_size, 1.0),
         MergeOperation::Multiply if mix >= 1.0 => {
             let a = bounds[0].unwrap_or([0, 0, sizes[0][0], sizes[0][1]]);
             let b = bounds[1].unwrap_or([0, 0, sizes[1][0], sizes[1][1]]);
@@ -85,6 +85,23 @@ impl NodeKernel for MergeKernel {
             _ => return Err(format!("node {} is not a Merge node", node.id)),
         };
         if output != 0 { return Err(format!("Merge node {} has no output {output}", node.id)); }
+        if operation == MergeOperation::Transient {
+            if upstream.input_output_description(0)?.is_none() { return Err(format!("Merge {} Transient requires input A", node.id)); }
+            if let Some(description) = upstream.input_output_description(1)? {
+                let dimensions = description.channels.iter().find_map(|channel| match &channel.contract {
+                    ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => format.dimensions,
+                    _ => None,
+                });
+                let (region, canvas) = if let Some([width, height]) = dimensions {
+                    let part = requested_part(request, [width, height]).unwrap_or(Region { x: 0, y: 0, width: 1, height: 1 });
+                    (part, (width, height))
+                } else {
+                    (Region { x: 0, y: 0, width: 1, height: 1 }, request.canvas)
+                };
+                drop(upstream.input(1, RenderRequest { region, frame: request.frame, canvas })?);
+            }
+            return Ok((*upstream.input(0, request)?).clone());
+        }
         let slots = if swap { [1, 0] } else { [0, 1] };
         let formats = [input_format(upstream, slots[0])?, input_format(upstream, slots[1])?];
         let sizes = [formats[0].as_ref().map(|fmt| fmt.dimensions.unwrap_or([request.canvas.0, request.canvas.1])), formats[1].as_ref().map(|fmt| fmt.dimensions.unwrap_or([request.canvas.0, request.canvas.1]))];
@@ -300,6 +317,59 @@ mod tests {
         let original = RasterMixKernel.evaluate(graph.node(id).unwrap(), 0, request, &RasterMixInputs).unwrap();
         let Some(Channel::Raster(original)) = original.channel(RASTER_CHANNEL) else { panic!("original output missing"); };
         assert_eq!(original.pixels[0].rgba, Pixel::from_straight([1.0, 0.0, 0.0, 0.25]).rgba);
+    }
+
+    struct TransientInputs {
+        calls: std::sync::Mutex<Vec<(usize, RenderRequest)>>,
+        fail_b: bool,
+    }
+
+    impl UpstreamRequests for TransientInputs {
+        fn input(&self, slot: usize, request: RenderRequest) -> Result<std::sync::Arc<Packet>, String> {
+            self.calls.lock().unwrap().push((slot, request));
+            if slot == 1 && self.fail_b { return Err("B failed".into()); }
+            let mut packet = Packet::new();
+            let color = if slot == 0 { [0.2, 0.3, 0.4, 0.5] } else { [1.0, 0.0, 0.0, 1.0] };
+            packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, vec![Pixel { rgba: color }; (request.region.width * request.region.height) as usize])?))?;
+            packet.set_raster_info(RasterInfo::new(RasterFormat::rgba32f(Some(if slot == 0 { [4, 4] } else { [2, 2] })), if slot == 0 { [4, 4] } else { [2, 2] })?)?;
+            packet.insert("marker", Channel::Point(if slot == 0 { [7.0, 8.0] } else { [99.0, 99.0] }))?;
+            packet.insert("matrix", Channel::Matrix([[1.0, 0.0, 7.0], [0.0, 1.0, 8.0], [0.0, 0.0, 1.0]]))?;
+            Ok(std::sync::Arc::new(packet))
+        }
+        fn input_output_description(&self, slot: usize) -> Result<Option<OutputDescription>, String> {
+            Ok(Some(raster_output("raster", RasterFormat::rgba32f(Some(if slot == 0 { [4, 4] } else { [2, 2] })))))
+        }
+        fn external(&self, _node: u64, _request: RenderRequest) -> Result<Option<std::sync::Arc<Packet>>, String> { Ok(None) }
+    }
+
+    #[test]
+    fn transient_requests_b_then_passes_a_with_all_channels_and_crop() {
+        let mut graph = composition_core::Graph::new();
+        let node = graph.add(NodeOp::Merge { operation: MergeOperation::Transient, mix: 0.0, format_source: MergeFormatSource::B, swap: true }, "Merge").unwrap();
+        let request = RenderRequest { region: Region { x: 2, y: 2, width: 2, height: 2 }, frame: 17, canvas: (4, 4) };
+        let inputs = TransientInputs { calls: Default::default(), fail_b: false };
+        let result = MergeKernel.evaluate(graph.node(node).unwrap(), 0, request, &inputs).unwrap();
+        assert_eq!(result.raster_info().unwrap().format.dimensions, Some([4, 4]));
+        assert_eq!(result.raster(RASTER_CHANNEL).unwrap().region, request.region);
+        assert_eq!(result.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.2, 0.3, 0.4, 0.5]);
+        assert_eq!(result.point("marker"), Some([7.0, 8.0]));
+        assert!(result.matrix("matrix").is_some());
+        let calls = inputs.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, 1);
+        assert_eq!(calls[0].1.frame, 17);
+        assert_eq!(calls[0].1.region, Region { x: 0, y: 0, width: 1, height: 1 });
+        assert_eq!(calls[1], (0, request));
+    }
+
+    #[test]
+    fn transient_reports_b_failure_without_requesting_a() {
+        let mut graph = composition_core::Graph::new();
+        let node = graph.add(NodeOp::Merge { operation: MergeOperation::Transient, mix: 1.0, format_source: MergeFormatSource::A, swap: false }, "Merge").unwrap();
+        let inputs = TransientInputs { calls: Default::default(), fail_b: true };
+        let request = RenderRequest { region: Region { x: 0, y: 0, width: 2, height: 2 }, frame: 5, canvas: (4, 4) };
+        assert_eq!(MergeKernel.evaluate(graph.node(node).unwrap(), 0, request, &inputs).unwrap_err(), "B failed");
+        assert_eq!(inputs.calls.lock().unwrap().len(), 1);
     }
 
     struct CroppedInputs;

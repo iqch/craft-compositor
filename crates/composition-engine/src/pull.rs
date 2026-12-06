@@ -5,11 +5,36 @@ use composition_node_api::{raster_output, Channel, ChannelContract, ChannelDescr
 use composition_node_registry::NodeRegistry;
 use craft_nurbs::color::cms;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 
 const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CACHE_ENTRIES: usize = 512;
+
+// Reject implicit temporal recursion before acquiring a flight mutex. In a
+// frame-feedback graph an uncached Pull may otherwise reenter the same node.
+thread_local! {
+    static ACTIVE_EVALUATIONS: RefCell<HashSet<(usize, NodeId, usize, i32)>> = RefCell::new(HashSet::new());
+}
+
+struct ActiveEvaluation((usize, NodeId, usize, i32));
+impl ActiveEvaluation {
+    fn enter(key: (usize, NodeId, usize, i32)) -> Result<Self, String> {
+        if !ACTIVE_EVALUATIONS.with(|active| {
+            let mut active = active.borrow_mut();
+            if active.iter().any(|other| other.0 == key.0 && other.1 == key.1 && other.2 == key.2) { false }
+            else { active.insert(key) }
+        }) {
+            return Err(format!("temporal feedback cycle at node {} frame {}", key.1, key.3));
+        }
+        Ok(Self(key))
+    }
+}
+impl Drop for ActiveEvaluation {
+    fn drop(&mut self) { ACTIVE_EVALUATIONS.with(|active| { active.borrow_mut().remove(&self.0); }); }
+}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CacheKey {
@@ -439,6 +464,31 @@ impl PacketExecutor {
         let instance = &evaluated;
         let kernel = self.registry.get(&instance.op).ok_or_else(|| format!("node {} has no registered kernel", instance.id))?;
         let mut descriptions = kernel.output_descriptions(instance);
+        if matches!(&instance.op, NodeOp::Push { .. }) {
+            if let Some((slot, upstream)) = instance.inputs.iter().enumerate().find_map(|(slot, id)| id.map(|value| (slot, value))) {
+                let port = instance.input_outputs.get(slot).copied().unwrap_or(0);
+                if let Some(inherited) = self.output_descriptions(upstream)?.get(port) {
+                    if let Some(output) = descriptions.first_mut() {
+                        output.channels = inherited.channels.clone();
+                    }
+                }
+            }
+            if let Some(output) = descriptions.first_mut() {
+                for channel in &mut output.channels {
+                    if let ChannelContract::Raster(format) = &mut channel.contract {
+                        if format.dimensions.is_none() { format.dimensions = Some([self.prepared.render.width, self.prepared.render.height]); }
+                    }
+                }
+            }
+        } else if matches!(&instance.op, NodeOp::Pull { .. }) {
+            if let Some(output) = descriptions.first_mut() {
+                for channel in &mut output.channels {
+                    if let ChannelContract::Raster(format) = &mut channel.contract {
+                        format.dimensions = Some([self.prepared.render.width, self.prepared.render.height]);
+                    }
+                }
+            }
+        }
         if matches!(&instance.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ExternalSource { .. } | NodeOp::ContainerInput { .. }) {
             if let Some(format) = self.source.describe_raster(node)? {
                 format.validate()?;
@@ -531,11 +581,15 @@ impl PacketExecutor {
             description.channels.extend(inherited.channels.iter().filter(|item| matches!(item.contract, ChannelContract::Point | ChannelContract::Matrix)).cloned());
             descriptions = vec![description];
         } else if matches!(&instance.op, NodeOp::Merge { .. } | NodeOp::Over) {
-            let selected = match &instance.op { NodeOp::Merge { format_source, swap, .. } => format_source.input_index() ^ (*swap as usize), _ => MergeFormatSource::B.input_index() };
+            let transient = matches!(&instance.op, NodeOp::Merge { operation: composition_core::MergeOperation::Transient, .. });
+            let selected = match &instance.op { NodeOp::Merge { format_source, swap, .. } if !transient => format_source.input_index() ^ (*swap as usize), NodeOp::Merge { .. } => 0, _ => MergeFormatSource::B.input_index() };
             let source = instance.inputs.get(selected).copied().flatten().ok_or_else(|| format!("Merge {} has no connected format source input {}", instance.id, selected + 1))?;
             let index = instance.input_outputs.get(selected).copied().unwrap_or(0);
             let upstream = self.output_descriptions(source)?;
             let inherited = upstream.get(index).ok_or_else(|| format!("Merge {} selected input has no output {index}", instance.id))?;
+            if transient {
+                descriptions = vec![OutputDescription { name: instance.outputs.first().map_or("output", |port| port.name.as_str()).to_owned(), channels: inherited.channels.clone() }];
+            } else {
             let format = inherited.channels.iter().find_map(|channel| match &channel.contract {
                 ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.clone()),
                 _ => None,
@@ -549,6 +603,7 @@ impl PacketExecutor {
                         description.channels.push(channel.clone());
                     }
                 }
+            }
             }
         } else if matches!(&instance.op, NodeOp::Ofx { .. }) {
             let mut inputs = Vec::with_capacity(instance.inputs.len());
@@ -867,8 +922,66 @@ impl PacketExecutor {
         cms::with_active(self.cms.clone(), || self.evaluate_inner(node, output, request, generation))
     }
 
+    fn temporal_blank(request: RenderRequest) -> Result<Arc<Packet>, String> {
+        let count = (request.region.width as usize).checked_mul(request.region.height as usize).ok_or("temporal fallback exceeds address space")?;
+        let mut packet = Packet::new();
+        packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, vec![Pixel { rgba: [0.0; 4] }; count])?))?;
+        Ok(Arc::new(packet))
+    }
+
+    fn temporal_fallback(&self, push: &Node, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
+        if let Some(source) = push.inputs.get(1).copied().flatten() {
+            let port = push.input_outputs.get(1).copied().unwrap_or(0);
+            self.evaluate(source, port, request, generation)
+        } else {
+            Self::temporal_blank(request)
+        }
+    }
+
+    fn evaluate_push(&self, instance: &Node, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
+        let NodeOp::Push { max_frames, fallback_frame } = &instance.op else { unreachable!() };
+        let owner = (super::push_pull::scope(&self.prepared.graph, instance.id), instance.id);
+        if *fallback_frame == Some(request.frame) {
+            return self.temporal_fallback(instance, request, generation);
+        }
+        if let Some(packet) = super::push_pull::read(owner, request.frame, request.region, request.canvas) {
+            return Ok(Arc::new(packet));
+        }
+        let Some(source) = instance.inputs.first().copied().flatten() else {
+            return self.temporal_fallback(instance, request, generation);
+        };
+        let port = instance.input_outputs.first().copied().unwrap_or(0);
+        let packet = self.evaluate(source, port, request, generation)?;
+        if self.generation.load(Ordering::Acquire) == generation {
+            super::push_pull::save(owner, request.frame, request.region, request.canvas, Arc::clone(&packet), *max_frames);
+        }
+        Ok(packet)
+    }
+
+    fn evaluate_pull(&self, instance: &Node, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
+        let NodeOp::Pull { source, offset } = &instance.op else { unreachable!() };
+        let target = request.frame.checked_sub(i32::try_from(*offset).map_err(|_| "Pull offset exceeds i32")?).ok_or("Pull target frame overflow")?;
+        let Some((push_id, fallback_frame)) = super::push_pull::lookup(&self.prepared.graph, source)? else {
+            return Self::temporal_blank(request);
+        };
+        let push = self.prepared.graph.node(push_id).ok_or_else(|| format!("missing Push {push_id}"))?;
+        let requested = RenderRequest { frame: target, ..request };
+        if fallback_frame != Some(target) {
+            let owner = (super::push_pull::scope(&self.prepared.graph, push_id), push_id);
+            if let Some(packet) = super::push_pull::read(owner, target, request.region, request.canvas) {
+                return Ok(Arc::new(packet));
+            }
+        }
+        // A missing frame must not trigger evaluation of the producer. Only
+        // its fallback input may be evaluated, avoiding inadvertent recursion.
+        let fallback_request = if target < self.prepared.render.first_frame || target > self.prepared.render.last_frame { request } else { requested };
+        self.temporal_fallback(push, fallback_request, generation)
+    }
+
     fn evaluate_inner(&self, node: NodeId, output: usize, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
         self.validate_internal_request(request)?;
+        let active_key = (Arc::as_ptr(&self.prepared) as usize, node, output, request.frame);
+        let _active = ActiveEvaluation::enter(active_key)?;
         if self.generation.load(Ordering::Acquire) != generation {
             return Err("render invalidated while evaluating".into());
         }
@@ -894,7 +1007,9 @@ impl PacketExecutor {
         let (stamp, source_generation) = {
             let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
             if self.generation.load(Ordering::Acquire) != generation { return Err("render invalidated while evaluating".into()); }
-            if let Some(hit) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) { return Ok(hit); }
+            if !matches!(&instance.op, NodeOp::Push { .. } | NodeOp::Pull { .. }) {
+                if let Some(hit) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) { return Ok(hit); }
+            }
             (self.ensure_dirty_stamp(node, output), self.source_generation.load(Ordering::Acquire))
         };
         if matches!(instance.op, NodeOp::Viewer) {
@@ -924,6 +1039,10 @@ impl PacketExecutor {
                 packet.insert(RASTER_CHANNEL, composition_node_api::Channel::Raster(composition_node_api::Raster::new(request.region, vec![Pixel::from_straight([0.0, 0.0, 0.0, 1.0]); count])?))?;
                 Arc::new(packet)
             }
+        } else if matches!(&instance.op, NodeOp::Push { .. }) {
+            self.evaluate_push(instance, request, generation)?
+        } else if matches!(&instance.op, NodeOp::Pull { .. }) {
+            self.evaluate_pull(instance, request, generation)?
         } else if matches!(&instance.op, NodeOp::Container { .. }) {
             self.evaluate_container(instance, output, request, generation)?
         } else {
@@ -966,7 +1085,9 @@ impl PacketExecutor {
         if self.generation.load(Ordering::Acquire) != generation || self.dirty_stamp(node, output).map(|s| s.revision) != Some(stamp.revision) {
             return Err("render invalidated while evaluating".into());
         }
-        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, Arc::clone(&result));
+        if !matches!(&instance.op, NodeOp::Push { .. } | NodeOp::Pull { .. }) {
+            self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, Arc::clone(&result));
+        }
         Ok(result)
     }
 }
@@ -1092,7 +1213,7 @@ impl PacketExecutor {
         while let Some(id) = pending.pop() {
             if !seen.insert(id) { continue; }
             let Some(instance) = self.prepared.graph.node(id) else { return false; };
-            if matches!(instance.op, NodeOp::Container { .. }) || (matches!(instance.op, NodeOp::Write { .. }) && !(writer_input && id == node)) { return false; }
+            if matches!(instance.op, NodeOp::Container { .. } | NodeOp::Push { .. } | NodeOp::Pull { .. }) || (matches!(instance.op, NodeOp::Write { .. }) && !(writer_input && id == node)) { return false; }
             pending.extend(instance.inputs.iter().flatten().copied());
         }
         true
@@ -1947,5 +2068,81 @@ mod container_render_tests {
         let executor = PacketExecutor::new(prepared, Arc::new(super::super::RegionSourceAdapter { source: Arc::new(sources) })).unwrap();
         let output = executor.rgba_region_frame(outer, 0, 1, Region { x: 0, y: 0, width: 1, height: 1 }).unwrap();
         for (actual, expected) in output[0].rgba.iter().zip([0.4, 0.3, 0.2, 0.5]) { assert!((actual - expected).abs() < 0.000001); }
+    }
+}
+
+#[cfg(test)]
+mod temporal_contract_tests {
+    use super::*;
+    use composition_core::{Graph, NodeOp, PreparedGraph, RenderSettings};
+
+    fn executor(graph: Graph, output: NodeId) -> PacketExecutor {
+        let mut render = RenderSettings::for_output(output, 3, 2);
+        render.first_frame = 1;
+        render.last_frame = 8;
+        let prepared = Arc::new(PreparedGraph::new(graph, render).unwrap());
+        PacketExecutor::new(prepared, Arc::new(composition_node_api::EmptySource)).unwrap()
+    }
+
+    fn scene(max_frames: usize) -> (Graph, NodeId, NodeId, NodeId) {
+        let mut graph = Graph::new();
+        let red = graph.add(NodeOp::Background { rgba: [1.0, 0.0, 0.0, 1.0], width: 3, height: 2 }, "Red").unwrap();
+        let green = graph.add(NodeOp::Background { rgba: [0.0, 1.0, 0.0, 1.0], width: 3, height: 2 }, "Green").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames, fallback_frame: Some(1) }, "Memory").unwrap();
+        graph.connect(red, push, 0).unwrap();
+        graph.connect(green, push, 1).unwrap();
+        let pull = graph.add(NodeOp::Pull { source: "Memory".into(), offset: 1 }, "Read Previous").unwrap();
+        graph.validate().unwrap();
+        (graph, push, pull, green)
+    }
+
+    fn sample(executor: &PacketExecutor, node: NodeId, frame: i32) -> [f32; 4] {
+        executor.rgba_region_frame(node, 0, frame, Region { x: 0, y: 0, width: 3, height: 2 }).unwrap()[0].rgba
+    }
+
+    #[test]
+    fn push_pull_reads_previous_frame_across_distinct_executors() {
+        let (graph, push, pull, _) = scene(4);
+        let first = executor(graph.clone(), push);
+        assert_eq!(sample(&first, push, 1), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(sample(&first, push, 2), [1.0, 0.0, 0.0, 1.0]);
+        let second = executor(graph.clone(), pull);
+        assert_eq!(sample(&second, pull, 3), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(sample(&second, pull, 2), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(sample(&second, pull, 4), [0.0, 1.0, 0.0, 1.0]);
+        let recreated: Graph = serde_json::from_str(&serde_json::to_string(&graph).unwrap()).unwrap();
+        recreated.validate().unwrap();
+        assert_eq!(sample(&executor(recreated, pull), pull, 3), [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn push_max_frames_eviction_is_expressed_in_distinct_frame_keys() {
+        let (graph, push, pull, _) = scene(2);
+        let producer = executor(graph.clone(), push);
+        for frame in [2, 3, 4] { assert_eq!(sample(&producer, push, frame), [1.0, 0.0, 0.0, 1.0]); }
+        let reader = executor(graph, pull);
+        assert_eq!(sample(&reader, pull, 3), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(sample(&reader, pull, 4), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(sample(&reader, pull, 5), [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn absent_push_returns_transparent_without_implicit_evaluation() {
+        let (mut graph, _push, pull, _) = scene(2);
+        graph.set_op(pull, NodeOp::Pull { source: "Does not exist".into(), offset: 1 }).unwrap();
+        let reader = executor(graph, pull);
+        assert_eq!(sample(&reader, pull, 6), [0.0; 4]);
+    }
+
+    #[test]
+    fn temporal_input_and_output_contracts_survive_json() {
+        let (graph, push, pull, _) = scene(4);
+        assert_eq!(graph.node(push).unwrap().inputs.len(), 2);
+        assert_eq!(graph.node(pull).unwrap().inputs.len(), 0);
+        assert_eq!(graph.node(push).unwrap().outputs[0].kind, composition_core::OutputKind::Image);
+        assert_eq!(graph.node(pull).unwrap().outputs[0].kind, composition_core::OutputKind::Image);
+        let restored: Graph = serde_json::from_value(serde_json::to_value(graph).unwrap()).unwrap();
+        assert_eq!(restored.node(push).unwrap().op, NodeOp::Push { max_frames: 4, fallback_frame: Some(1) });
+        assert_eq!(restored.node(pull).unwrap().op, NodeOp::Pull { source: "Memory".into(), offset: 1 });
     }
 }

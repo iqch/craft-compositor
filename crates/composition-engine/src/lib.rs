@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use composition_core::{Frame, Graph, NodeId, NodeOp, Pixel, PreparedGraph, RenderSettings};
+mod push_pull;
 use composition_node_api::{RasterFormat, Region};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};

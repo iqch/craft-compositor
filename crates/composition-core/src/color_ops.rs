@@ -88,6 +88,7 @@ pub fn channel_math_pixel(a: Pixel, b: Pixel, modes: [ChannelMathMode; 4], mask:
 }
 
 pub fn merge_pixel(foreground: Pixel, background: Pixel, operation: MergeOperation, mix: f32) -> Pixel {
+    if operation == MergeOperation::Transient { return foreground; }
     let a = foreground.rgba[3].clamp(0.0, 1.0);
     let b = background.rgba[3].clamp(0.0, 1.0);
     let composite = if operation == MergeOperation::Multiply {
@@ -105,7 +106,7 @@ pub fn merge_pixel(foreground: Pixel, background: Pixel, operation: MergeOperati
             let ca = if a > 0.0 { foreground.rgba[channel] / a } else { 0.0 };
             let cb = if b > 0.0 { background.rgba[channel] / b } else { 0.0 };
             let combined = match operation {
-                MergeOperation::Over | MergeOperation::OnTop | MergeOperation::Plus => ca,
+                MergeOperation::Over | MergeOperation::OnTop | MergeOperation::Transient | MergeOperation::Plus => ca,
                 MergeOperation::Behind => cb,
                 MergeOperation::Multiply => ca * cb,
                 MergeOperation::Screen => ca + cb - ca * cb,

@@ -8,9 +8,8 @@ description = "Headless progressive composition graph executor"
 [dependencies]
 craft-nurbs.workspace = true
 composition-core.workspace = true
+serde_json.workspace = true
 composition-node-api.workspace = true
 composition-node-registry = { path = "../composition-node-registry" }
 composition-node-basic = { path = "../composition-node-basic" }
 
-[dev-dependencies]
-serde_json.workspace = true

@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use composition_core::NodeOp;
-use composition_node_api::NodeKernel;
+use composition_node_api::{NodeKernel, OutputDescription, RasterFormat, raster_output, Packet, RenderRequest, UpstreamRequests};
+use composition_core::Node;
 use composition_node_io::{ReadKernel, ExternalSourceKernel, CurveSelectKernel, ViewerKernel, WriteKernel};
 use composition_node_basic::BasicKernel;
 use composition_node_pan::PanKernel;
@@ -13,6 +14,17 @@ use composition_node_exposure::ExposureKernel;
 use composition_node_ofx::OfxKernel;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+struct TemporalKernel;
+
+impl NodeKernel for TemporalKernel {
+    fn output_descriptions(&self, node: &Node) -> Vec<OutputDescription> {
+        node.outputs.iter().map(|port| raster_output(&port.name, RasterFormat::rgba32f(None))).collect()
+    }
+    fn evaluate(&self, _node: &Node, _output: usize, _request: RenderRequest, _upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
+        Err("Push/Pull must be evaluated by composition-engine packet executor".into())
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct NodeRegistry {
@@ -37,6 +49,9 @@ impl NodeRegistry {
         }
         registry.register("external_source", Arc::new(ExternalSourceKernel));
         registry.register("curve_select", Arc::new(CurveSelectKernel));
+        let temporal: Arc<dyn NodeKernel> = Arc::new(TemporalKernel);
+        registry.register("push", Arc::clone(&temporal));
+        registry.register("pull", temporal);
         registry.register("pan", Arc::new(PanKernel));
         registry.register("viewer", Arc::new(ViewerKernel));
         registry.register("write", Arc::new(WriteKernel));
@@ -114,6 +129,8 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::FourPoints { .. } => "four_points",
         NodeOp::Symmetry { .. } => "symmetry",
         NodeOp::Line { .. } => "line",
+        NodeOp::Push { .. } => "push",
+        NodeOp::Pull { .. } => "pull",
         NodeOp::Viewer => "viewer",
         NodeOp::Output => "output",
         NodeOp::Write { .. } => "write",
