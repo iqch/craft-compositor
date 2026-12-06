@@ -39,7 +39,7 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
                     node.inputs.first().copied().flatten().ok_or_else(|| format!("Writer {node_id} has no raster input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen))
                 }
             }
-            NodeOp::Invert | NodeOp::Exposure { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Displace { .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
+            NodeOp::Invert | NodeOp::Exposure { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Displace { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } => node.inputs.first().copied().flatten().or_else(|| node.inputs.get(1).copied().flatten()).ok_or_else(|| format!("ChannelMath {node_id} has neither A nor B input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::Merge { format_source, swap, .. } => node.inputs.get(format_source.input_index() ^ (*swap as usize)).copied().flatten().ok_or_else(|| format!("Merge {node_id} has no selected format source input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::Over => node.inputs.get(1).copied().flatten().ok_or_else(|| format!("Over {node_id} has no background input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
@@ -186,6 +186,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn raster_fx_nodes_inherit_actual_input_dimensions() {
+        let operations = [
+            ("ChannelShuffle", NodeOp::channel_shuffle_default()),
+            ("AlphaMult", NodeOp::alpha_mult_default()),
+            ("Flip", NodeOp::Flip { horizontal: true, vertical: false }),
+            ("4Points", NodeOp::four_points_default()),
+            ("Symmetry", NodeOp::symmetry_default()),
+            ("Line", NodeOp::line_default()),
+        ];
+        let settings = ProjectSettings { width: 640, height: 360, ..Default::default() };
+        for (name, operation) in operations {
+            let mut graph = Graph::new();
+            let background = graph.add(NodeOp::Background { rgba: [1.0, 0.0, 0.0, 1.0], width: 80, height: 48 }, "Background").unwrap();
+            let effect = graph.add(operation, name).unwrap();
+            let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+            graph.connect(background, effect, 0).unwrap();
+            graph.connect(effect, viewer, 0).unwrap();
+            assert_eq!(raster_dimensions(&graph, &settings, effect, 1).unwrap(), [80, 48], "effect: {name}");
+            assert_eq!(raster_dimensions(&graph, &settings, viewer, 1).unwrap(), [80, 48], "viewer: {name}");
+            let (executor, prepared) = executor(&graph, &settings, viewer, 1, ExecutionContext::Preview).unwrap();
+            let frame = display(executor.as_ref(), &graph, viewer, 1, prepared.as_ref()).unwrap();
+            assert_eq!((frame.width, frame.height), (80, 48), "render: {name}");
+        }
+    }
+
+    #[test]
+    fn line_draws_over_background_through_runtime_viewer() {
+        let mut graph = Graph::new();
+        let background = graph.add(NodeOp::Background { rgba: [1.0, 0.0, 0.0, 1.0], width: 64, height: 48 }, "Background").unwrap();
+        let mut operation = NodeOp::line_default();
+        if let NodeOp::Line { first, second, width, .. } = &mut operation {
+            *first = [8.0, 24.0];
+            *second = [56.0, 24.0];
+            *width = 10.0;
+        }
+        let line = graph.add(operation, "Line").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(background, line, 0).unwrap();
+        graph.connect(line, viewer, 0).unwrap();
+        let settings = ProjectSettings { width: 640, height: 360, ..Default::default() };
+        let (executor, prepared) = executor(&graph, &settings, viewer, 1, ExecutionContext::Preview).unwrap();
+        let frame = display(executor.as_ref(), &graph, viewer, 1, prepared.as_ref()).unwrap();
+        assert_eq!((frame.width, frame.height), (64, 48));
+        let stroke = frame.pixel(32, 24).unwrap().straight();
+        assert!(stroke[0] > 0.98 && stroke[1] > 0.98 && stroke[2] > 0.98 && stroke[3] > 0.98, "Line missing from actual Viewer: {stroke:?}");
+        let outside = frame.pixel(32, 4).unwrap().straight();
+        assert!(outside[0] > 0.98 && outside[1] < 0.01 && outside[2] < 0.01 && outside[3] > 0.98, "Line unexpectedly replaced the background: {outside:?}");
     }
 
     #[test]
