@@ -9,6 +9,9 @@ pub struct ChannelMathKernel;
 
 pub struct RasterMixKernel;
 
+mod raster_fx;
+pub use raster_fx::RasterFxKernel;
+
 fn input_format(upstream: &dyn UpstreamRequests, slot: usize) -> Result<Option<RasterFormat>, String> {
     let Some(description) = upstream.input_output_description(slot)? else { return Ok(None); };
     Ok(description.channels.into_iter().find_map(|channel| match channel.contract {

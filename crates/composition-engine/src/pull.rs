@@ -509,17 +509,23 @@ impl PacketExecutor {
                     }
                 }
             }
-        } else if matches!(&instance.op, NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. }) {
+        } else if matches!(&instance.op, NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. }) {
             let selected = if instance.inputs.first().copied().flatten().is_some() { 0 } else { 1 };
-            let source = instance.inputs.get(selected).copied().flatten().ok_or_else(|| format!("RasterMix/ChannelMath {} has neither A nor B input", instance.id))?;
+            let source = instance.inputs.get(selected).copied().flatten().ok_or_else(|| format!("Raster FX {} has no required raster input", instance.id))?;
             let index = instance.input_outputs.get(selected).copied().unwrap_or(0);
             let upstream = self.output_descriptions(source)?;
-            let inherited = upstream.get(index).ok_or_else(|| format!("RasterMix/ChannelMath {} source has no output {index}", instance.id))?;
-            let format = inherited.channels.iter().find_map(|channel| match &channel.contract {
+            let inherited = upstream.get(index).ok_or_else(|| format!("Raster FX {} source has no output {index}", instance.id))?;
+            let mut format = inherited.channels.iter().find_map(|channel| match &channel.contract {
                 ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.clone()),
                 _ => None,
-            }).ok_or_else(|| format!("RasterMix/ChannelMath {} source has no raster format", instance.id))?;
-            if format.dimensions.is_none() { return Err(format!("RasterMix/ChannelMath {} source has no raster dimensions", instance.id)); }
+            }).ok_or_else(|| format!("Raster FX {} source has no raster format", instance.id))?;
+            if let NodeOp::ChannelShuffle { shuffle } = &instance.op {
+                if shuffle.len() == 1 { format.components = vec![shuffle.clone()]; format.alpha_mode = composition_core::AlphaMode::None; }
+            }
+            if let NodeOp::AlphaMult { mode } = &instance.op {
+                format.alpha_mode = if *mode == composition_core::AlphaMultiplyMode::Unpremultiply { composition_core::AlphaMode::Straight } else { composition_core::AlphaMode::Premultiplied };
+            }
+            if format.dimensions.is_none() { return Err(format!("Raster FX {} source has no raster dimensions", instance.id)); }
             format.validate()?;
             descriptions = vec![raster_output(instance.outputs.first().map_or("raster", |port| port.name.as_str()), format)];
         } else if matches!(&instance.op, NodeOp::Merge { .. } | NodeOp::Over) {

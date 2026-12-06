@@ -7,7 +7,7 @@ use composition_node_basic::BasicKernel;
 use composition_node_pan::PanKernel;
 use composition_node_grade::GradeKernel;
 use composition_node_color_correct::ColorCorrectKernel;
-use composition_node_merge::{ChannelMathKernel, MergeKernel, RasterMixKernel};
+use composition_node_merge::{ChannelMathKernel, MergeKernel, RasterMixKernel, RasterFxKernel};
 use composition_node_invert::InvertKernel;
 use composition_node_exposure::ExposureKernel;
 use composition_node_ofx::OfxKernel;
@@ -51,6 +51,8 @@ impl NodeRegistry {
         registry.register("merge", Arc::clone(&merge));
         registry.register("channel_math", Arc::new(ChannelMathKernel));
         registry.register("raster_mix", Arc::new(RasterMixKernel));
+        let raster_fx: Arc<dyn NodeKernel> = Arc::new(RasterFxKernel);
+        for kind in ["channel_shuffle", "alpha_mult", "flip", "four_points", "symmetry", "line"] { registry.register(kind, Arc::clone(&raster_fx)); }
         registry.register("over", merge);
         registry.parallel_builtin = true;
         registry
@@ -106,6 +108,12 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::Merge { .. } => "merge",
         NodeOp::ChannelMath { .. } => "channel_math",
         NodeOp::RasterMix { .. } => "raster_mix",
+        NodeOp::ChannelShuffle { .. } => "channel_shuffle",
+        NodeOp::AlphaMult { .. } => "alpha_mult",
+        NodeOp::Flip { .. } => "flip",
+        NodeOp::FourPoints { .. } => "four_points",
+        NodeOp::Symmetry { .. } => "symmetry",
+        NodeOp::Line { .. } => "line",
         NodeOp::Viewer => "viewer",
         NodeOp::Output => "output",
         NodeOp::Write { .. } => "write",

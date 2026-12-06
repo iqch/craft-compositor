@@ -59,6 +59,32 @@ struct DecodedRaster {
 }
 
 impl DecodedRaster {
+    fn from_svg(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|error| format!("SVG Reader {}: {error}", path.display()))?;
+        if bytes.len() > 16 * 1024 * 1024 { return Err("SVG Reader source exceeds 16 MiB".into()); }
+        let options = resvg::usvg::Options::default();
+        let tree = resvg::usvg::Tree::from_data(&bytes, &options).map_err(|error| format!("SVG Reader {}: {error}", path.display()))?;
+        let size = tree.size().to_int_size();
+        let dimensions = [size.width(), size.height()];
+        if dimensions[0] == 0 || dimensions[1] == 0 || dimensions[0] > 16384 || dimensions[1] > 16384 || (dimensions[0] as u64 * dimensions[1] as u64) > 16_777_216 {
+            return Err("SVG Reader dimensions exceed safe raster budget".into());
+        }
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(dimensions[0], dimensions[1]).ok_or("SVG Reader cannot allocate pixmap")?;
+        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+        let pixels = pixmap.data().chunks_exact(4).map(|rgba| {
+            let alpha = rgba[3] as f32 / 255.0;
+            if alpha <= 0.0 { return Pixel { rgba: [0.0; 4] }; }
+            let mut linear = [0.0; 4];
+            for i in 0..3 {
+                let srgb = (rgba[i] as f32 / 255.0 / alpha).clamp(0.0, 1.0);
+                linear[i] = if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) };
+            }
+            linear[3] = alpha;
+            Pixel::from_straight(linear)
+        }).collect::<Vec<_>>().into();
+        Ok(Self { dimensions, pixels, source_sample_format: SampleFormat::Unsigned8 })
+    }
+
     fn from_image(image: DynamicImage) -> Self {
         let source_sample_format = match image.color() {
             image::ColorType::L16 | image::ColorType::La16 | image::ColorType::Rgb16 | image::ColorType::Rgba16 => SampleFormat::Unsigned16,
@@ -179,7 +205,7 @@ impl FileSource {
         let source = self.graph.node(node).ok_or_else(|| format!("missing Reader {node}"))?;
         let NodeOp::Read { filename, .. } = &source.op else { return Err(format!("node {node} is not a file Reader")); };
         let path = source_path(filename, frame)?;
-        path_format(&path)?;
+        if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) { path_format(&path)?; }
         Ok(path)
     }
 
@@ -194,10 +220,14 @@ impl FileSource {
             if let Some(raster) = cache.lookup(path, modified, file_size) { return Ok(raster); }
             READER_EPOCH.load(Ordering::Acquire)
         };
-        let mut reader = image::ImageReader::open(path).map_err(|error| format!("Reader {}: {error}", path.display()))?;
-        reader.set_format(path_format(path)?);
-        let image = reader.decode().map_err(|error| format!("Reader {}: {error}", path.display()))?;
-        let decoded = Arc::new(DecodedRaster::from_image(image));
+        let decoded = if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
+            Arc::new(DecodedRaster::from_svg(path)?)
+        } else {
+            let mut reader = image::ImageReader::open(path).map_err(|error| format!("Reader {}: {error}", path.display()))?;
+            reader.set_format(path_format(path)?);
+            let image = reader.decode().map_err(|error| format!("Reader {}: {error}", path.display()))?;
+            Arc::new(DecodedRaster::from_image(image))
+        };
         let after = std::fs::metadata(path).map_err(|error| format!("Reader {}: {error}", path.display()))?;
         if after.modified().ok() != modified || after.len() != file_size { return Err(format!("Reader {} changed during decode", path.display())); }
         let mut cache = reader_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -228,6 +258,9 @@ impl ExternalSource for FileSource {
             reader_cache().lock().unwrap_or_else(|error| error.into_inner()).lookup(&path, metadata.modified().ok(), metadata.len())
         };
         let (dimensions, sample_format) = if let Some(decoded) = cached {
+            (decoded.dimensions, Some(decoded.source_sample_format))
+        } else if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
+            let decoded = self.load_path(&path)?;
             (decoded.dimensions, Some(decoded.source_sample_format))
         } else {
             let mut reader = image::ImageReader::open(&path).map_err(|e| format!("Reader metadata {}: {e}", path.display()))?;
@@ -499,6 +532,25 @@ mod tests {
             if encoding == ImageFormat::OpenExr { assert_eq!(decoded.source_sample_format, SampleFormat::Float32); }
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn svg_reader_describes_and_reads_partial_roi() {
+        let token = composition_node_api::DirtyStamp::now(412).timestamp_unix_ns;
+        let path = std::env::temp_dir().join(format!("composecraft-svg-{}-{token}.svg", std::process::id()));
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"><rect width="4" height="3" fill="#ff0000" /></svg>"##;
+        std::fs::write(&path, svg).unwrap();
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::Read { filename: path.to_string_lossy().to_string(), first_frame: 1, last_frame: 1, before: BoundaryMode::Hold, after: BoundaryMode::Hold }, "SVG").unwrap();
+        let reader = FileSource::new(Arc::new(graph));
+        assert_eq!(reader.describe_raster(id).unwrap().unwrap().dimensions, Some([4, 3]));
+        let region = Region { x: 2, y: 1, width: 2, height: 1 };
+        let packet = reader.read(id, RenderRequest { region, frame: 1, canvas: (4, 3) }).unwrap().unwrap();
+        for pixel in packet.raster(RASTER_CHANNEL).unwrap().pixels.iter() {
+            let color = pixel.straight();
+            assert!(color[0] > 0.99 && color[1] < 0.01 && color[2] < 0.01 && color[3] > 0.99);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

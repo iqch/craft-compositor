@@ -10,3 +10,4 @@ composition-core.workspace = true
 composition-engine.workspace = true
 composition-node-api.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "tga", "webp", "exr"] }
+resvg = { version = "0.47", default-features = false }

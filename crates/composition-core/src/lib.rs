@@ -99,6 +99,26 @@ impl MergeFormatSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AlphaMultiplyMode { #[default] Premultiply, Unpremultiply }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SymmetryMode { #[default] Mirror, Central }
+
+fn default_shuffle() -> String { "RGBA".into() }
+fn default_four_points() -> [[f32; 2]; 4] { [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] }
+fn default_symmetry_center() -> [f32; 2] { [0.5, 0.5] }
+fn default_symmetry_axis() -> [f32; 2] { [0.5, 0.0] }
+fn default_symmetry_sides() -> u32 { 6 }
+fn default_line_start() -> [f32; 2] { [100.0, 100.0] }
+fn default_line_end() -> [f32; 2] { [500.0, 100.0] }
+fn default_line_segments() -> [bool; 3] { [false, true, false] }
+fn default_line_width() -> f32 { 4.0 }
+fn default_line_color() -> [f32; 4] { [1.0, 1.0, 1.0, 1.0] }
+fn default_line_opacity() -> Profile { Profile { points: vec![[0.0, 1.0], [1.0, 1.0]] } }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FitMode {
@@ -192,6 +212,12 @@ pub enum NodeOp {
     Merge { operation: MergeOperation, mix: f32, #[serde(default)] format_source: MergeFormatSource, #[serde(default)] swap: bool },
     ChannelMath { modes: [ChannelMathMode; 4], #[serde(default)] mask_channel: MaskChannel, #[serde(default)] mask_invert: bool },
     RasterMix { mix: f32, #[serde(default)] mask_channel: MaskChannel, #[serde(default)] mask_invert: bool },
+    ChannelShuffle { #[serde(default = "default_shuffle")] shuffle: String },
+    AlphaMult { #[serde(default)] mode: AlphaMultiplyMode },
+    Flip { #[serde(default)] horizontal: bool, #[serde(default)] vertical: bool },
+    FourPoints { #[serde(default = "default_four_points")] corners: [[f32; 2]; 4] },
+    Symmetry { #[serde(default)] mode: SymmetryMode, #[serde(default = "default_symmetry_center")] center: [f32; 2], #[serde(default = "default_symmetry_axis")] axis: [f32; 2], #[serde(default = "default_symmetry_sides")] sides: u32, #[serde(default)] sway: bool, #[serde(default)] source_left: bool },
+    Line { #[serde(default = "default_line_start")] first: [f32; 2], #[serde(default = "default_line_end")] second: [f32; 2], #[serde(default = "default_line_segments")] segments: [bool; 3], #[serde(default = "default_line_width")] width: f32, #[serde(default = "default_line_color")] rgba: [f32; 4], #[serde(default = "default_polycurve_blend")] operation: MergeOperation, #[serde(default = "default_line_opacity")] opacity: Profile },
     Viewer,
     Output,
     Write { filename: String, first_frame: i32, last_frame: i32, frame_increment: u32, #[serde(default)] format: Option<RasterFormat>, #[serde(default = "default_writer_force_resolution")] force_resolution: bool, #[serde(default = "default_writer_roi_rows")] roi_rows: u32, #[serde(default)] delay: u64, #[serde(default = "default_fit_border")] border: FitBorderMode, #[serde(default = "default_fit_interpolation")] interpolation: InterpolationMode },
@@ -263,6 +289,13 @@ impl NodeOp {
     pub fn curve_select_default() -> Self { Self::CurveSelect { excluded: Vec::new() } }
 
     pub fn raster_mix_default() -> Self { Self::RasterMix { mix: 0.5, mask_channel: MaskChannel::Luma, mask_invert: false } }
+
+    pub fn channel_shuffle_default() -> Self { Self::ChannelShuffle { shuffle: default_shuffle() } }
+    pub fn alpha_mult_default() -> Self { Self::AlphaMult { mode: AlphaMultiplyMode::default() } }
+    pub fn flip_default() -> Self { Self::Flip { horizontal: true, vertical: false } }
+    pub fn four_points_default() -> Self { Self::FourPoints { corners: default_four_points() } }
+    pub fn symmetry_default() -> Self { Self::Symmetry { mode: SymmetryMode::default(), center: default_symmetry_center(), axis: default_symmetry_axis(), sides: default_symmetry_sides(), sway: false, source_left: true } }
+    pub fn line_default() -> Self { Self::Line { first: default_line_start(), second: default_line_end(), segments: default_line_segments(), width: default_line_width(), rgba: default_line_color(), operation: MergeOperation::Over, opacity: default_line_opacity() } }
 
     pub fn channel_math_default() -> Self {
         Self::ChannelMath { modes: [ChannelMathMode::A; 4], mask_channel: MaskChannel::Luma, mask_invert: false }
@@ -345,6 +378,18 @@ impl NodeOp {
                 if excluded.len() > 1024 || excluded.iter().any(|name| name.is_empty() || name.len() > 4096 || name.chars().any(char::is_control)) {
                     return Err(Error::Invalid("native curve selection exceeds limits or has invalid names".into()));
                 }
+            }
+            Self::ChannelShuffle { shuffle } => {
+                if shuffle.is_empty() || shuffle.len() > 4 || !shuffle.bytes().all(|ch| matches!(ch, b'R' | b'G' | b'B' | b'A' | b'0' | b'1')) { return Err(Error::Invalid("ChannelShuffle requires 1-4 symbols from RGBA01".into())); }
+            }
+            Self::FourPoints { corners } => {
+                if corners.iter().flatten().any(|v| !v.is_finite() || v.abs() > 64.0) { return Err(Error::Invalid("4Points corners must have finite normalized coordinates".into())); }
+            }
+            Self::Symmetry { center, axis, sides, .. } => {
+                if center.iter().chain(axis.iter()).any(|v| !v.is_finite() || v.abs() > 64.0) || !(2..=128).contains(sides) || (center[0] - axis[0]).abs() + (center[1] - axis[1]).abs() < 1e-6 { return Err(Error::Invalid("invalid Symmetry center, axis or sides".into())); }
+            }
+            Self::Line { first, second, width, rgba, opacity, .. } => {
+                if first.iter().chain(second.iter()).any(|v| !v.is_finite() || v.abs() > 1e7) || !width.is_finite() || !(0.01..=32768.0).contains(width) || !rgba.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) || !opacity.valid(0.0, 1.0) { return Err(Error::Invalid("invalid Line points, width, color or opacity profile".into())); }
             }
             Self::Pattern { settings } | Self::VectorField { settings, .. } => settings.validate().map_err(Error::Invalid)?,
             Self::Displace { amount, .. } => {
@@ -765,7 +810,7 @@ impl Graph {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).ok_or_else(|| Error::Invalid("node ID overflow".into()))?;
         let mut outputs = default_output_ports();
-        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. }) {
+        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. }) {
             outputs[0].name = "raster".into();
         }
         // Viewer is a terminal consumer, not a source of output ports.
@@ -805,7 +850,7 @@ impl Graph {
         if let NodeOp::Container { outputs, content, .. } = &op {
             node.outputs = Self::container_output_ports(content, *outputs);
         }
-        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. }) {
+        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. }) {
             node.outputs[0].name = "raster".into();
         }
         ensure_drawing_output(&op, &mut node.outputs);
@@ -1344,6 +1389,28 @@ mod tests {
             assert_eq!(node.input_outputs, vec![0, 0]);
             assert_eq!(node.op.input_name(1), "Mask");
         }
+    }
+
+    #[test]
+    fn raster_transform_nodes_roundtrip_and_have_one_input() {
+        let variants = [
+            NodeOp::channel_shuffle_default(), NodeOp::alpha_mult_default(), NodeOp::flip_default(),
+            NodeOp::four_points_default(), NodeOp::symmetry_default(), NodeOp::line_default(),
+        ];
+        for op in variants {
+            assert_eq!(op.input_count(), 1);
+            let json = serde_json::to_string(&op).unwrap();
+            let parsed: NodeOp = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, op);
+            let mut graph = Graph::new();
+            let id = graph.add(op, "Raster FX").unwrap();
+            assert_eq!(graph.node(id).unwrap().outputs.len(), 1);
+        }
+        let mut graph = Graph::new();
+        assert!(graph.add(NodeOp::ChannelShuffle { shuffle: "RZBA".into() }, "Invalid").is_err());
+        let mut bad_symmetry = NodeOp::symmetry_default();
+        if let NodeOp::Symmetry { sides, .. } = &mut bad_symmetry { *sides = 1; }
+        assert!(graph.add(bad_symmetry, "Invalid").is_err());
     }
 
     #[test]
