@@ -39,11 +39,27 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
                     node.inputs.first().copied().flatten().ok_or_else(|| format!("Writer {node_id} has no raster input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen))
                 }
             }
-            NodeOp::Push { .. } => node.inputs.iter().flatten().copied().next().map(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)).unwrap_or(Ok(project)),
+            NodeOp::Push { fallback_frame, .. } => {
+                let slot = if *fallback_frame == Some(frame) || node.inputs.first().copied().flatten().is_none() { 1 } else { 0 };
+                node.inputs.get(slot).copied().flatten().map(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)).unwrap_or(Ok(project))
+            },
             NodeOp::Pull { source, .. } => {
                 let pushes: Vec<_> = graph.nodes().iter().filter(|candidate| candidate.name == *source && matches!(candidate.op, NodeOp::Push { .. }) && !candidate.disabled).collect();
-                if pushes.len() != 1 { Ok(project) }
-                else { node_output_size(graph, pushes[0].id, describe_reader, project, frame, context, seen).or(Ok(project)) }
+                match pushes.as_slice() {
+                    [] => Ok(project),
+                    [push] => match node_output_size(graph, push.id, describe_reader, project, frame, context, seen) {
+                        Ok(size) => Ok(size),
+                        Err(error) if error.starts_with("cycle while resolving output size") => {
+                            if let Some(fallback) = push.inputs.get(1).copied().flatten() {
+                                node_output_size(graph, fallback, describe_reader, project, frame, context, seen)
+                            } else {
+                                Ok(project)
+                            }
+                        },
+                        Err(error) => Err(error),
+                    },
+                    _ => Err(format!("Pull source '{source}' refers to multiple enabled Push nodes")),
+                }
             },
             NodeOp::Invert | NodeOp::Exposure { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Displace { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } => node.inputs.first().copied().flatten().or_else(|| node.inputs.get(1).copied().flatten()).ok_or_else(|| format!("ChannelMath {node_id} has neither A nor B input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
@@ -491,6 +507,29 @@ mod tests {
     }
 
     #[test]
+    fn pull_feedback_inherits_fallback_resolution_instead_of_project_resolution() {
+        let mut graph = Graph::new();
+        let fallback = graph.add(NodeOp::Background { rgba: [0.25, 0.5, 0.75, 1.0], width: 192, height: 108 }, "Fallback").unwrap();
+        let pull = graph.add(NodeOp::Pull { source: "History".into(), offset: 1 }, "Pull").unwrap();
+        let invert = graph.add(NodeOp::Invert, "Invert").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 8, fallback_frame: Some(1) }, "History").unwrap();
+        let merge = graph.add(NodeOp::Merge { operation: composition_core::MergeOperation::Transient, mix: 1.0, format_source: composition_core::MergeFormatSource::B, swap: false }, "Transient").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(pull, invert, 0).unwrap();
+        graph.connect(invert, push, 0).unwrap();
+        graph.connect(fallback, push, 1).unwrap();
+        graph.connect(invert, merge, 0).unwrap();
+        graph.connect(push, merge, 1).unwrap();
+        graph.connect(merge, viewer, 0).unwrap();
+        graph.validate().unwrap();
+        let settings = ProjectSettings { width: 64, height: 36, ..ProjectSettings::default() };
+        let (fallback_prepared, _) = prepare(&graph, &settings, push, 1).unwrap();
+        assert_eq!([fallback_prepared.render.width, fallback_prepared.render.height], [192, 108]);
+        let (prepared, _) = prepare(&graph, &settings, viewer, 2).unwrap();
+        assert_eq!([prepared.render.width, prepared.render.height], [192, 108]);
+    }
+
+    #[test]
     fn background_and_checkerboard_are_supported_in_pull_pipeline() {
         let mut graph = Graph::new();
         let background = graph.add(NodeOp::Background { rgba: [0.1, 0.2, 0.3, 0.5], width: 1280, height: 720 }, "Background").unwrap();
@@ -508,6 +547,29 @@ mod tests {
         graph2.connect(checker2, viewer2, 0).unwrap();
         let source2: Arc<dyn ExternalSource> = Arc::new(FileSource::new(Arc::new(graph2.clone())));
         assert_eq!(output_size(&graph2, viewer2, source2.as_ref(), &ProjectSettings::default(), 1).unwrap(), [1920, 1080]);
+    }
+
+    #[test]
+    fn pull_feedback_transient_renders_on_the_fallback_canvas() {
+        let mut graph = Graph::new();
+        let fallback = graph.add(NodeOp::Background { rgba: [0.25, 0.5, 0.75, 1.0], width: 192, height: 108 }, "Fallback canvas").unwrap();
+        let pull = graph.add(NodeOp::Pull { source: "Temporal feedback".into(), offset: 1 }, "Pull").unwrap();
+        let invert = graph.add(NodeOp::Invert, "Invert").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 8, fallback_frame: Some(1) }, "Temporal feedback").unwrap();
+        let merge = graph.add(NodeOp::Merge { operation: composition_core::MergeOperation::Transient, mix: 0.0, format_source: composition_core::MergeFormatSource::B, swap: false }, "Merge").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(pull, invert, 0).unwrap();
+        graph.connect(invert, push, 0).unwrap();
+        graph.connect(fallback, push, 1).unwrap();
+        graph.connect(invert, merge, 0).unwrap();
+        graph.connect(push, merge, 1).unwrap();
+        graph.connect(merge, viewer, 0).unwrap();
+        let settings = ProjectSettings { width: 64, height: 36, ..ProjectSettings::default() };
+        let (executor, prepared) = executor(&graph, &settings, viewer, 2, ExecutionContext::Preview).unwrap();
+        let (frame, area) = display_with_area(executor.as_ref(), &graph, viewer, 2, prepared.as_ref()).unwrap();
+        assert_eq!([frame.width, frame.height], [192, 108]);
+        assert_eq!(area, [0, 0, 192, 108]);
+        assert_eq!(frame.pixels[0].rgba, [0.75, 0.5, 0.25, 1.0]);
     }
 
     #[test]
