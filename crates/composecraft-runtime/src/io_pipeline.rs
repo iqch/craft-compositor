@@ -262,6 +262,41 @@ mod tests {
     }
 
     #[test]
+    fn particle_feedback_branch_does_not_leak_metadata_roi_to_viewer() {
+        use composition_core::{MergeFormatSource, MergeOperation, ParticleEmitterSource, ParticleRenderMode};
+        let mut graph = Graph::new();
+        let background = graph.add(NodeOp::Background { rgba: [0.0; 4], width: 64, height: 48 }, "Fallback background").unwrap();
+        let mut op = NodeOp::particle_emit_default();
+        if let NodeOp::ParticleEmit { source, speed, size, rate, .. } = &mut op {
+            *source = ParticleEmitterSource::Point;
+            *speed = 0.0;
+            *size = 5.0;
+            *rate = 10;
+        }
+        let emitter = graph.add(op, "Particle Emit").unwrap();
+        graph.connect(background, emitter, 0).unwrap();
+        let sim = graph.add(NodeOp::ParticleSimulate { time_step: 1.0, substeps: 1, acceleration: [0.0, 0.0] }, "Particle Simulate").unwrap();
+        graph.connect(emitter, sim, 0).unwrap();
+        let transient = graph.add(NodeOp::Merge { operation: MergeOperation::Transient, mix: 1.0, format_source: MergeFormatSource::B, swap: false }, "Transient").unwrap();
+        graph.connect(sim, transient, 0).unwrap();
+        graph.connect(background, transient, 1).unwrap();
+        let mut render_op = NodeOp::particle_render_default();
+        if let NodeOp::ParticleRender { mode, .. } = &mut render_op { *mode = ParticleRenderMode::Circles; }
+        let render = graph.add(render_op, "Particle Render").unwrap();
+        graph.connect(transient, render, 0).unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(render, viewer, 0).unwrap();
+        let settings = ProjectSettings { width: 64, height: 48, ..Default::default() };
+        let (executor, prepared) = executor(&graph, &settings, viewer, 1, ExecutionContext::Preview).unwrap();
+        let packet = executor.request_data_frame(sim, 0, 1).unwrap();
+        assert_eq!(packet.particles().unwrap().particles.len(), 10);
+        assert!(packet.channel(RASTER_CHANNEL).is_none());
+        let frame = display(executor.as_ref(), &graph, viewer, 1, prepared.as_ref()).unwrap();
+        assert_eq!((frame.width, frame.height), (64, 48));
+        assert!(frame.pixels.iter().any(|pixel| pixel.rgba[3] > 0.0));
+    }
+
+    #[test]
     fn raster_fx_nodes_inherit_actual_input_dimensions() {
         let operations = [
             ("ChannelShuffle", NodeOp::channel_shuffle_default()),

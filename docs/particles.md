@@ -45,3 +45,16 @@ No existing graph node or packet channel is reinterpreted. The new operation kin
 **Particle Render:** optional input 2 `Background raster (optional)`. When that port is connected, its raster takes precedence. Otherwise a raster channel already in the particle input packet is used if present, or transparency if neither contains a raster. The `operation` parameter uses the shared `MergeOperation` enum; old JSON without the field defaults to `over`, and old one-socket nodes are upgraded to two sockets at graph load. With a raster, dimensions and metadata are inherited through the ordinary raster-size path; ROI compositing operates in premultiplied linear RGBA. The output still carries the editable particle system.
 
 Tests cover geometry vs. control polygon, sampled RGBA multiplication, the alpha channel, compositing and the older JSON schema. Local Windows check, test and visual validation are required before publishing CORE-R49 to `main`.
+
+## CORE-R51 — Geometry-only ROI correctness
+
+Particle Emit and Particle Simulate may probe an upstream package using a tiny
+1×1 raster request to obtain prior particle state or geometry. That sampled
+raster and its raster-info/dirty metadata are not full-frame output and must
+**not** pass through the geometry-only particle stages. All typed geometry and
+particle attributes remain available; renderer pixels are computed over the
+actual requested ROI. To composite particles over a background, connect the
+optional Background raster input of Particle Render. Push/Pull fallback behavior
+is unchanged. This eliminates the `node 14 returned a raster which does not
+cover its requested ROI` Viewer failure seen with Pull→Emit→Simulate→Merge
+Transient→Particle Render.

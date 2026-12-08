@@ -167,6 +167,18 @@ fn pick_weighted(sums: &[f32], total: f32, ratio: f32) -> Option<usize> {
     Some(sums.partition_point(|&entry| entry < ratio * total).min(sums.len() - 1))
 }
 
+// Particle-only stages ask upstream for a minimal metadata ROI. Forwarding that
+// temporary 1x1 raster as a full output breaks downstream Viewer ROI validation.
+// Keep all actual geometry and particle metadata, but not sampled pixel data.
+fn non_raster_packet(source: &Packet) -> Result<Packet, String> {
+    let mut result = Packet::new();
+    for (name, channel) in source.channels() {
+        if matches!(channel, Channel::Raster(_) | Channel::RasterInfo(_) | Channel::Dirty(_)) { continue; }
+        result.insert(name.clone(), channel.clone())?;
+    }
+    Ok(result)
+}
+
 fn emit(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
     let NodeOp::ParticleEmit { source, source_name, system_name, rate, seed, speed, direction, spread, lifetime, size, acceleration, color, transform, region, density } = &node.op else { unreachable!() };
     let has_primary = node.inputs.first().and_then(|input| *input).is_some();
@@ -239,7 +251,15 @@ fn emit(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) ->
         (0..limit).into_par_iter().map(generate).collect()
     } else { (0..limit).map(generate).collect() };
     system.particles.extend(born.into_iter().flatten());
-    let mut result = primary.as_deref().cloned().or_else(|| secondary.as_deref().cloned()).unwrap_or_default();
+    // The emitter's output is geometry, not the 1x1 raster used to probe the
+    // previous particle state. Preserve geometry supplied by either input.
+    let mut result = Packet::new();
+    for source in [primary.as_deref(), secondary.as_deref()].into_iter().flatten() {
+        let clean = non_raster_packet(source)?;
+        for (name, channel) in clean.channels() {
+            if result.channel(name).is_none() { result.insert(name.clone(), channel.clone())?; }
+        }
+    }
     result.set_particles(Arc::new(system))?;
     Ok(result)
 }
@@ -261,7 +281,7 @@ fn simulate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests
     if system.particles.len() >= 512 { system.particles.par_iter_mut().for_each(advance); }
     else { system.particles.iter_mut().for_each(advance); }
     system.particles.retain(|particle| particle.age < particle.lifetime && particle.position.iter().chain(particle.velocity.iter()).all(|value| value.is_finite()));
-    let mut packet = (*upstream).clone();
+    let mut packet = non_raster_packet(&upstream)?;
     packet.set_particles(Arc::new(system))?;
     Ok(packet)
 }
@@ -743,6 +763,32 @@ mod tests {
         json.as_object_mut().unwrap().remove("operation");
         let restored: NodeOp = serde_json::from_value(json).unwrap();
         assert!(matches!(restored, NodeOp::ParticleRender { operation: MergeOperation::Over, .. }));
+    }
+
+
+    #[test]
+    fn sampled_raster_is_not_exported_as_particle_stage_raster() {
+        let mut graph = Graph::new();
+        let upstream = graph.add(NodeOp::ImageInput, "Fallback image").unwrap();
+        let emitter = graph.add(NodeOp::particle_emit_default(), "Particle Emit").unwrap();
+        graph.connect(upstream, emitter, 0).unwrap();
+        let simulate = graph.add(NodeOp::ParticleSimulate { time_step: 1.0, substeps: 1, acceleration: [0.0, 0.0] }, "Simulate").unwrap();
+        graph.connect(emitter, simulate, 0).unwrap();
+        let renderer = graph.add(NodeOp::particle_render_default(), "Render").unwrap();
+        graph.connect(simulate, renderer, 0).unwrap();
+        let tiny = Region { x: 0, y: 0, width: 1, height: 1 };
+        let mut seed = Packet::new();
+        seed.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(tiny, vec![Pixel::from_straight([0.1, 0.2, 0.3, 1.0])]).unwrap())).unwrap();
+        let emitted = evaluate(graph.node(emitter).unwrap(), request(1), &Probe(Arc::new(seed))).unwrap();
+        assert!(emitted.particles().is_some());
+        assert!(emitted.channel(RASTER_CHANNEL).is_none(), "Emitter must not forward the 1x1 probe raster");
+        let mut stale = emitted.clone();
+        stale.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(tiny, vec![Pixel::from_straight([0.1, 0.2, 0.3, 1.0])]).unwrap())).unwrap();
+        let simulated = evaluate(graph.node(simulate).unwrap(), request(1), &Probe(Arc::new(stale))).unwrap();
+        assert!(simulated.particles().is_some());
+        assert!(simulated.channel(RASTER_CHANNEL).is_none(), "Simulation must not forward the 1x1 probe raster");
+        let rendered = evaluate(graph.node(renderer).unwrap(), request(1), &Probe(Arc::new(simulated))).unwrap();
+        assert_eq!(rendered.raster(RASTER_CHANNEL).unwrap().region, request(1).region);
     }
 
 }

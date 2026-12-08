@@ -1,3 +1,7 @@
+## CORE-R51 — Particle feedback and Viewer ROI fix
+
+Particle Emit/Simulate no longer relay sampled 1×1 raster pixels as full output. Geometry/particles retain their full data, while Particle Render creates a raster over the real requested ROI. This fixes Viewer errors with the feedback chain through Push/Pull and Transient Merge, without changing fallback initialization or the input graph. See [particle nodes](docs/particles.md). Full Cargo verification remains pending.
+
 ## CORE-R49 — particle emission colors and raster composition
 
 Particle Emit now follows evaluated NURBS outlines instead of connecting control vertices with straight lines. It samples birth locations by arc length, computes the local normal, and initializes each particle color as source straight-linear RGBA × the emitter's Particle Color (including alpha). Curve control colors and sampled raster colors are both supported. The resulting color is *mutable particle state*, not a permanent link to the source. See [particle nodes](docs/particles.md).
