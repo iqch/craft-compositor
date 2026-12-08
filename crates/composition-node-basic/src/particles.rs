@@ -1,0 +1,520 @@
+use composition_core::{Node, NodeOp, ParticleDensity, ParticleEmitterSource, ParticleRenderMode, Pixel, PolyData};
+use composition_node_api::{Channel, Packet, Particle, ParticleSystem, Raster, Region, RenderRequest, UpstreamRequests, PARTICLES_CHANNEL, RASTER_CHANNEL};
+use std::sync::Arc;
+use rayon::prelude::*;
+
+fn hash(mut value: u64) -> u64 {
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xbf58476d1ce4e5b9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94d049bb133111eb);
+    value ^ (value >> 31)
+}
+
+fn random(seed: u64, counter: u64) -> f32 {
+    ((hash(seed ^ counter.wrapping_mul(0x9e3779b97f4a7c15)) >> 40) as f32) / 16777216.0
+}
+
+fn poly_segments(curve: &PolyData, output: &mut Vec<([f32; 2], [f32; 2])>) {
+    for pair in curve.vertices.windows(2) { output.push((pair[0].point, pair[1].point)); }
+    if curve.closed && curve.vertices.len() > 2 { output.push((curve.vertices.last().unwrap().point, curve.vertices[0].point)); }
+}
+
+fn curve_segments(source: &Packet, name: &str) -> Vec<([f32; 2], [f32; 2])> {
+    let mut output = Vec::new();
+    for channel in source.channels().values() {
+        match channel {
+            Channel::Curve(curve) if name.is_empty() || curve.name == name => poly_segments(curve, &mut output),
+            Channel::Curves(curves) => { for curve in curves.iter().filter(|curve| name.is_empty() || curve.name == name) { poly_segments(curve, &mut output); } },
+            Channel::NativeCurves(files) => {
+                for file in files.iter() {
+                    for record in file.curves.iter().filter(|record| record.curve.visible && (name.is_empty() || record.name == name)) {
+                        let mut previous: Option<[f32; 2]> = None;
+                        for step in 0..=128 {
+                            let Ok(position) = record.curve.path.evaluate(step as f64 / 128.0) else { continue; };
+                            let world = record.curve.xf * position;
+                            let current = [world.x as f32, world.y as f32];
+                            if let Some(last) = previous { output.push((last, current)); }
+                            previous = Some(current);
+                        }
+                    }
+                }
+            }
+            _ => {},
+        }
+    }
+    output
+}
+
+fn sample_point(source: &Packet, name: &str) -> [f32; 2] {
+    if !name.is_empty() {
+        return source.point(name).or_else(|| source.point(&format!("points.{name}"))).unwrap_or([0.0, 0.0]);
+    }
+    source.channels().values().find_map(|channel| if let Channel::Point(point) = channel { Some(*point) } else { None }).unwrap_or([0.0, 0.0])
+}
+
+fn raster_candidates(source: &Packet, density: ParticleDensity) -> Vec<([f32; 2], f32)> {
+    let raster = source.raster(RASTER_CHANNEL).or_else(|_| source.raster("RGBA"));
+    let Ok(raster) = raster else { return Vec::new(); };
+    let mut positions = Vec::new();
+    for (index, pixel) in raster.pixels.iter().enumerate() {
+        let weight = match density {
+            ParticleDensity::Alpha => pixel.rgba[3],
+            ParticleDensity::Luminance => 0.2126 * pixel.rgba[0] + 0.7152 * pixel.rgba[1] + 0.0722 * pixel.rgba[2],
+        }.max(0.0);
+        if weight > 0.0 {
+            let width = raster.region.width as usize;
+            positions.push(([(raster.region.x as usize + index % width) as f32, (raster.region.y as usize + index / width) as f32], weight));
+        }
+    }
+    positions
+}
+
+/// Resolve the geometry request independently from the particle state. A single
+/// input may carry both, or a second optional input can carry geometry only.
+fn geometry_request(source: ParticleEmitterSource, region: &[u32; 4], request: RenderRequest) -> RenderRequest {
+    if source != ParticleEmitterSource::Raster {
+        return RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request };
+    }
+    let x = region[0].min(request.canvas.0.saturating_sub(1));
+    let y = region[1].min(request.canvas.1.saturating_sub(1));
+    RenderRequest { region: Region { x, y, width: region[2].min(request.canvas.0.saturating_sub(x)).max(1), height: region[3].min(request.canvas.1.saturating_sub(y)).max(1) }, ..request }
+}
+
+/// Store cumulative weights so emitter sampling is O(log N), not O(N) for
+/// every emitted particle. Return original entries in deterministic order.
+fn cumulative(weights: impl Iterator<Item = f32>) -> (Vec<f32>, f32) {
+    let mut sums = Vec::new();
+    let mut total = 0.0_f32;
+    for weight in weights {
+        total += weight.max(0.0);
+        sums.push(total);
+    }
+    (sums, total)
+}
+
+fn pick_weighted(sums: &[f32], total: f32, ratio: f32) -> Option<usize> {
+    if sums.is_empty() || total <= 0.0 || !total.is_finite() { return None; }
+    Some(sums.partition_point(|&entry| entry < ratio * total).min(sums.len() - 1))
+}
+
+fn emit(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
+    let NodeOp::ParticleEmit { source, source_name, system_name, rate, seed, speed, direction, spread, lifetime, size, acceleration, color, transform, region, density } = &node.op else { unreachable!() };
+    let has_primary = node.inputs.first().and_then(|input| *input).is_some();
+    let has_geometry = node.inputs.get(1).copied().flatten().is_some();
+    let small = RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request };
+    let source_request = geometry_request(*source, region, request);
+    let primary = if has_primary {
+        Some(upstream.input(0, if has_geometry { small } else { source_request })?)
+    } else { None };
+    let secondary = if has_geometry { Some(upstream.input(1, source_request)?) } else { None };
+    let geometry = secondary.as_deref().or(primary.as_deref());
+    let system_input = primary.as_deref().and_then(Packet::particles).or_else(|| secondary.as_deref().and_then(Packet::particles));
+    let mut system = system_input.cloned().unwrap_or_else(|| {
+        let mut created = ParticleSystem::empty(if system_name.is_empty() { node.name.clone() } else { system_name.clone() });
+        created.transform = *transform;
+        created
+    });
+    // An existing system owns its transform and identity. Re-evaluating an
+    // emitter must not reset either or transform the old particles twice.
+    let empty = Packet::new();
+    let geometry = geometry.unwrap_or(&empty);
+    let point = if *source == ParticleEmitterSource::Point { sample_point(geometry, source_name) } else { [0.0, 0.0] };
+    let segments = if *source == ParticleEmitterSource::Curve { curve_segments(geometry, source_name) } else { Vec::new() };
+    let segment_lengths: Vec<f32> = segments.iter().map(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1])).collect();
+    let (segment_sums, segment_total) = cumulative(segment_lengths.iter().copied());
+    let raster = if *source == ParticleEmitterSource::Raster { raster_candidates(geometry, *density) } else { Vec::new() };
+    let (raster_sums, raster_total) = cumulative(raster.iter().map(|(_, weight)| *weight));
+    let frame_seed = hash(*seed ^ node.id.rotate_left(17) ^ (request.frame as i64 as u64).rotate_left(32));
+    let limit = (*rate as usize).min(1_000_000_usize.saturating_sub(system.particles.len()));
+    let generate = |index: usize| -> Option<Particle> {
+        let index = index as u64;
+        let fraction = random(frame_seed, index * 5);
+        let picked = match source {
+            ParticleEmitterSource::Point => Some((point, *direction)),
+            ParticleEmitterSource::Curve => pick_weighted(&segment_sums, segment_total, fraction).and_then(|at| {
+                let (a, b) = segments[at];
+                let length = segment_lengths[at];
+                if length <= 1.0e-6 { return None; }
+                let previous = if at == 0 { 0.0 } else { segment_sums[at - 1] };
+                let u = ((fraction * segment_total - previous) / length).clamp(0.0, 1.0);
+                let dx = (b[0] - a[0]) / length;
+                let dy = (b[1] - a[1]) / length;
+                Some(([a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1])], dy.atan2(dx) + std::f32::consts::FRAC_PI_2 + *direction))
+            }),
+            ParticleEmitterSource::Raster => pick_weighted(&raster_sums, raster_total, fraction).map(|at| {
+                let position = raster[at].0;
+                ([position[0] + random(frame_seed, index * 5 + 1), position[1] + random(frame_seed, index * 5 + 2)], *direction)
+            }),
+        };
+        let (position, angle) = picked?;
+        let angle = angle + (random(frame_seed, index * 5 + 3) - 0.5) * *spread;
+        Some(Particle {
+            id: hash(frame_seed ^ index),
+            name: format!("{}_{}_{}", node.name, request.frame, index),
+            position,
+            velocity: [angle.cos() * *speed, angle.sin() * *speed],
+            acceleration: *acceleration,
+            size: *size,
+            age: 0.0,
+            born: request.frame as f32,
+            lifetime: *lifetime,
+            color: *color,
+        })
+    };
+    // Rayon uses a shared pool; no per-frame threads or nested worker pool.
+    // Indexed collect preserves order regardless of worker scheduling.
+    let born: Vec<Option<Particle>> = if limit >= 512 {
+        (0..limit).into_par_iter().map(generate).collect()
+    } else { (0..limit).map(generate).collect() };
+    system.particles.extend(born.into_iter().flatten());
+    let mut result = primary.as_deref().cloned().or_else(|| secondary.as_deref().cloned()).unwrap_or_default();
+    result.set_particles(Arc::new(system))?;
+    Ok(result)
+}
+
+fn simulate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
+    let NodeOp::ParticleSimulate { time_step, substeps, acceleration } = &node.op else { unreachable!() };
+    let upstream = upstream.input(0, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request })?;
+    let mut system = upstream.particles().cloned().unwrap_or_else(|| ParticleSystem::empty(node.name.clone()));
+    let step = *time_step / *substeps as f32;
+    let advance = |particle: &mut Particle| {
+        for _ in 0..*substeps {
+            particle.velocity[0] += (particle.acceleration[0] + acceleration[0]) * step;
+            particle.velocity[1] += (particle.acceleration[1] + acceleration[1]) * step;
+            particle.position[0] += particle.velocity[0] * step;
+            particle.position[1] += particle.velocity[1] * step;
+        }
+        particle.age += *time_step;
+    };
+    if system.particles.len() >= 512 { system.particles.par_iter_mut().for_each(advance); }
+    else { system.particles.iter_mut().for_each(advance); }
+    system.particles.retain(|particle| particle.age < particle.lifetime && particle.position.iter().chain(particle.velocity.iter()).all(|value| value.is_finite()));
+    let mut packet = (*upstream).clone();
+    packet.set_particles(Arc::new(system))?;
+    Ok(packet)
+}
+
+fn transformed(matrix: [[f32; 3]; 3], position: [f32; 2]) -> [f32; 2] {
+    let x = matrix[0][0] * position[0] + matrix[0][1] * position[1] + matrix[0][2];
+    let y = matrix[1][0] * position[0] + matrix[1][1] * position[1] + matrix[1][2];
+    let w = matrix[2][0] * position[0] + matrix[2][1] * position[1] + matrix[2][2];
+    if w.abs() < 1.0e-8 { return [f32::NAN, f32::NAN]; }
+    [x / w, y / w]
+}
+
+fn draw_pixel(pixels: &mut [Pixel], region: Region, position: [i32; 2], coverage: f32, color: [f32; 4]) {
+    let x = position[0] - region.x as i32;
+    let y = position[1] - region.y as i32;
+    if x < 0 || y < 0 || x >= region.width as i32 || y >= region.height as i32 { return; }
+    let at = y as usize * region.width as usize + x as usize;
+    let mut color = color;
+    color[3] = (color[3] * coverage).clamp(0.0, 1.0);
+    let foreground = Pixel::from_straight(color);
+    let background = pixels[at];
+    pixels[at] = Pixel { rgba: [
+        foreground.rgba[0] + background.rgba[0] * (1.0 - foreground.rgba[3]),
+        foreground.rgba[1] + background.rgba[1] * (1.0 - foreground.rgba[3]),
+        foreground.rgba[2] + background.rgba[2] * (1.0 - foreground.rgba[3]),
+        foreground.rgba[3] + background.rgba[3] * (1.0 - foreground.rgba[3]),
+    ] };
+}
+
+/// Immutable projected primitive; each output stripe gets exclusive pixel storage.
+/// Keeping per-stripe particle indices in input order preserves alpha blending.
+#[derive(Clone, Copy)]
+struct DrawParticle {
+    center: [f32; 2],
+    tail: [f32; 2],
+    radius: f32,
+    color: [f32; 4],
+    extent: f32,
+}
+
+fn project_particle(particle: &Particle, matrix: [[f32; 3]; 3], mode: ParticleRenderMode, size_scale: f32, velocity_scale: f32) -> Option<DrawParticle> {
+    let center = transformed(matrix, particle.position);
+    if !center.iter().all(|value| value.is_finite()) { return None; }
+    let tail = transformed(matrix, [particle.position[0] - particle.velocity[0] * velocity_scale, particle.position[1] - particle.velocity[1] * velocity_scale]);
+    if mode == ParticleRenderMode::Streaks && !tail.iter().all(|value| value.is_finite()) { return None; }
+    let radius = (particle.size * size_scale).clamp(0.0, 4096.0);
+    let extent = match mode {
+        ParticleRenderMode::Points => 1.0,
+        ParticleRenderMode::Circles => radius + 2.0,
+        ParticleRenderMode::Streaks => radius.max((center[0] - tail[0]).hypot(center[1] - tail[1])) + 2.0,
+    };
+    Some(DrawParticle { center, tail, radius, color: particle.color, extent })
+}
+
+fn draw_particle(pixels: &mut [Pixel], region: Region, particle: &DrawParticle, mode: ParticleRenderMode) {
+    let center = particle.center;
+    let color = particle.color;
+    match mode {
+        ParticleRenderMode::Points => draw_pixel(pixels, region, [center[0].floor() as i32, center[1].floor() as i32], 1.0, color),
+        ParticleRenderMode::Circles => {
+            let radius = particle.radius.max(0.5);
+            for y in ((center[1] - radius - 1.0).floor() as i32).max(region.y as i32)..=((center[1] + radius + 1.0).ceil() as i32).min((region.y + region.height - 1) as i32) {
+                for x in ((center[0] - radius - 1.0).floor() as i32).max(region.x as i32)..=((center[0] + radius + 1.0).ceil() as i32).min((region.x + region.width - 1) as i32) {
+                    let distance = (x as f32 + 0.5 - center[0]).hypot(y as f32 + 0.5 - center[1]);
+                    let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+                    if coverage > 0.0 { draw_pixel(pixels, region, [x, y], coverage, color); }
+                }
+            }
+        }
+        ParticleRenderMode::Streaks => {
+            let tail = particle.tail;
+            let steps = (center[0] - tail[0]).hypot(center[1] - tail[1]).ceil().clamp(1.0, 4096.0) as usize;
+            for step in 0..=steps {
+                let fraction = step as f32 / steps as f32;
+                let point = [tail[0] + (center[0] - tail[0]) * fraction, tail[1] + (center[1] - tail[1]) * fraction];
+                draw_pixel(pixels, region, [point[0].floor() as i32, point[1].floor() as i32], 1.0, color);
+            }
+        }
+    }
+}
+
+fn render_particles(particles: &[Particle], matrix: [[f32; 3]; 3], region: Region, mode: ParticleRenderMode, size_scale: f32, velocity_scale: f32, parallel: bool) -> Result<Vec<Pixel>, String> {
+    if region.width == 0 || region.height == 0 { return Err("empty particle raster region".into()); }
+    let width = region.width as usize;
+    let count = width.checked_mul(region.height as usize).ok_or("particle raster too large")?;
+    let mut pixels = vec![Pixel { rgba: [0.0; 4] }; count];
+    if particles.is_empty() { return Ok(pixels); }
+    let projected: Vec<Option<DrawParticle>> = if parallel && particles.len() >= 512 {
+        particles.par_iter().map(|p| project_particle(p, matrix, mode, size_scale, velocity_scale)).collect()
+    } else { particles.iter().map(|p| project_particle(p, matrix, mode, size_scale, velocity_scale)).collect() };
+    const ROWS: usize = 64;
+    let tiles = (region.height as usize).div_ceil(ROWS);
+    let mut bins: Vec<Vec<usize>> = vec![Vec::new(); tiles];
+    for (index, projected) in projected.iter().enumerate() {
+        let Some(particle) = projected else { continue; };
+        if particle.center[0] + particle.extent < region.x as f32 || particle.center[0] - particle.extent > region.x.saturating_add(region.width) as f32 { continue; }
+        let low = (particle.center[1] - particle.extent).floor() as i64 - region.y as i64;
+        let high = (particle.center[1] + particle.extent).ceil() as i64 - region.y as i64;
+        if high < 0 || low >= region.height as i64 { continue; }
+        let first = (low.max(0) as usize / ROWS).min(tiles - 1);
+        let last = (high.max(0) as usize / ROWS).min(tiles - 1);
+        for bin in &mut bins[first..=last] { bin.push(index); }
+    }
+    let paint = |tile: usize, output: &mut [Pixel]| {
+        let y = region.y + (tile * ROWS) as u32;
+        let local = Region { x: region.x, y, width: region.width, height: (output.len() / width) as u32 };
+        for &index in &bins[tile] {
+            if let Some(particle) = &projected[index] { draw_particle(output, local, particle, mode); }
+        }
+    };
+    // Use the global Rayon pool. All writes are to non-overlapping row stripes,
+    // preventing races and preserving exact per-pixel particle ordering.
+    if parallel && particles.len() >= 512 && count >= 32_768 && tiles > 1 {
+        pixels.par_chunks_mut(ROWS * width).enumerate().for_each(|(tile, output)| paint(tile, output));
+    } else {
+        for (tile, output) in pixels.chunks_mut(ROWS * width).enumerate() { paint(tile, output); }
+    }
+    Ok(pixels)
+}
+
+fn render(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
+    let NodeOp::ParticleRender { mode, size_scale, velocity_scale } = &node.op else { unreachable!() };
+    let upstream = upstream.input(0, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request })?;
+    let system = upstream.particles().ok_or("ParticleRender requires a particles channel")?;
+    let pixels = render_particles(&system.particles, system.transform, request.region, *mode, *size_scale, *velocity_scale, true)?;
+    let mut output = Packet::new();
+    output.insert(PARTICLES_CHANNEL, Channel::Particles(Arc::new(system.clone())))?;
+    output.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
+    Ok(output)
+}
+
+pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
+    match &node.op {
+        NodeOp::ParticleEmit { .. } => emit(node, request, upstream),
+        NodeOp::ParticleSimulate { .. } => simulate(node, request, upstream),
+        NodeOp::ParticleRender { .. } => render(node, request, upstream),
+        _ => Err("not a particle operation".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use composition_core::Graph;
+    use composition_node_api::OutputDescription;
+
+    struct Probe(Arc<Packet>);
+    impl UpstreamRequests for Probe {
+        fn input(&self, _slot: usize, _request: RenderRequest) -> Result<Arc<Packet>, String> { Ok(Arc::clone(&self.0)) }
+        fn external(&self, _node: u64, _request: RenderRequest) -> Result<Option<Arc<Packet>>, String> { Ok(None) }
+        fn input_output_description(&self, _slot: usize) -> Result<Option<OutputDescription>, String> { Ok(None) }
+    }
+
+    fn request(frame: i32) -> RenderRequest { RenderRequest { frame, canvas: (64, 64), region: Region { x: 0, y: 0, width: 64, height: 64 } } }
+
+    #[test]
+    fn deterministic_point_emission_and_integration() {
+        let mut graph = Graph::new();
+        let emitter = graph.add(NodeOp::particle_emit_default(), "Test emitter").unwrap();
+        let data = graph.add(NodeOp::ImageInput, "data").unwrap();
+        graph.connect(data, emitter, 0).unwrap();
+        let sim = graph.add(NodeOp::particle_simulate_default(), "Sim").unwrap();
+        graph.connect(emitter, sim, 0).unwrap();
+        let mut point = Packet::new();
+        point.insert("points.target", Channel::Point([12.0, 15.0])).unwrap();
+        let probe = Probe(Arc::new(point));
+        let emit = graph.node(emitter).unwrap();
+        let first = evaluate(emit, request(5), &probe).unwrap();
+        let second = evaluate(emit, request(5), &probe).unwrap();
+        assert_eq!(first.particles(), second.particles());
+        assert_eq!(first.particles().unwrap().particles.len(), 16);
+        assert!(first.particles().unwrap().particles.iter().all(|particle| particle.position == [12.0, 15.0]));
+        let sim_packet = evaluate(graph.node(sim).unwrap(), request(5), &Probe(Arc::new(first))).unwrap();
+        assert!(sim_packet.particles().unwrap().particles[0].age > 0.0);
+        assert_ne!(sim_packet.particles().unwrap().particles[0].position, [12.0, 15.0]);
+    }
+
+    #[test]
+    fn curve_normal_and_raster_weighted_emission() {
+        let mut graph = Graph::new();
+        let mut op = NodeOp::particle_emit_default();
+        if let NodeOp::ParticleEmit { source, source_name, rate, .. } = &mut op { *source = ParticleEmitterSource::Curve; *source_name = "Path".into(); *rate = 32; }
+        let curve_emitter = graph.add(op, "Curve emitter").unwrap();
+        let data = graph.add(NodeOp::ImageInput, "curve data").unwrap();
+        graph.connect(data, curve_emitter, 0).unwrap();
+        let mut curve = PolyData::default();
+        curve.name = "Path".into();
+        curve.vertices = vec![composition_core::PolyVertex::new([10.0, 10.0]), composition_core::PolyVertex::new([20.0, 10.0])];
+        curve.closed = false;
+        let mut packet = Packet::new();
+        packet.insert("curve", Channel::Curve(Arc::new(curve))).unwrap();
+        let result = evaluate(graph.node(curve_emitter).unwrap(), request(9), &Probe(Arc::new(packet))).unwrap();
+        assert_eq!(result.particles().unwrap().particles.len(), 32);
+        assert!(result.particles().unwrap().particles.iter().all(|item| item.position[1] == 10.0));
+
+        let mut op = NodeOp::particle_emit_default();
+        if let NodeOp::ParticleEmit { source, region, rate, density, .. } = &mut op { *source = ParticleEmitterSource::Raster; *region = [0, 0, 2, 2]; *rate = 8; *density = ParticleDensity::Alpha; }
+        let raster_emitter = graph.add(op, "Raster emitter").unwrap();
+        let raster_data = graph.add(NodeOp::ImageInput, "raster data").unwrap();
+        graph.connect(raster_data, raster_emitter, 0).unwrap();
+        let roi = Region { x: 0, y: 0, width: 2, height: 2 };
+        let pixels = vec![Pixel { rgba: [0.0; 4] }, Pixel::from_straight([1.0, 1.0, 1.0, 1.0]), Pixel { rgba: [0.0; 4] }, Pixel { rgba: [0.0; 4] }];
+        let mut packet = Packet::new();
+        packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(roi, pixels).unwrap())).unwrap();
+        let emitted = evaluate(graph.node(raster_emitter).unwrap(), request(9), &Probe(Arc::new(packet))).unwrap();
+        assert_eq!(emitted.particles().unwrap().particles.len(), 8);
+        assert!(emitted.particles().unwrap().particles.iter().all(|item| item.position[0] >= 1.0 && item.position[0] < 2.0 && item.position[1] < 1.0));
+    }
+
+    #[test]
+    fn emitter_reuses_system_without_resetting_identity_or_transform() {
+        let mut graph = Graph::new();
+        let mut op = NodeOp::particle_emit_default();
+        if let NodeOp::ParticleEmit { system_name, rate, .. } = &mut op { *system_name = "New System".into(); *rate = 800; }
+        let emitter = graph.add(op, "Emitter").unwrap();
+        let source = graph.add(NodeOp::Pull { source: "History".into(), offset: 1 }, "Previous frame").unwrap();
+        graph.connect(source, emitter, 0).unwrap();
+        let mut old = ParticleSystem::empty("Original");
+        old.transform[0][2] = 37.0;
+        old.particles.push(Particle { id: 99, name: "old".into(), position: [2.0, 3.0], velocity: [0.0; 2], acceleration: [0.0; 2], size: 2.0, age: 1.0, born: 2.0, lifetime: 100.0, color: [1.0; 4] });
+        let mut packet = Packet::new();
+        packet.set_particles(Arc::new(old.clone())).unwrap();
+        let first = evaluate(graph.node(emitter).unwrap(), request(10), &Probe(Arc::new(packet.clone()))).unwrap();
+        let second = evaluate(graph.node(emitter).unwrap(), request(10), &Probe(Arc::new(packet))).unwrap();
+        let result = first.particles().unwrap();
+        assert_eq!(result.particles.len(), 801);
+        assert_eq!(result.name, "Original");
+        assert_eq!(result.transform, old.transform);
+        assert_eq!(result.particles[0], old.particles[0]);
+        assert_eq!(first.particles(), second.particles());
+        let mut new_graph = Graph::new();
+        let mut fresh_op = NodeOp::particle_emit_default();
+        if let NodeOp::ParticleEmit { system_name, .. } = &mut fresh_op { *system_name = "Fresh".into(); }
+        let fresh_id = new_graph.add(fresh_op, "Emitter").unwrap();
+        let fresh = evaluate(new_graph.node(fresh_id).unwrap(), request(10), &Probe(Arc::new(Packet::new()))).unwrap();
+        assert_eq!(fresh.particles().unwrap().name, "Fresh");
+
+    }
+
+    struct DualProbe(Arc<Packet>, Arc<Packet>);
+    impl UpstreamRequests for DualProbe {
+        fn input(&self, slot: usize, _request: RenderRequest) -> Result<Arc<Packet>, String> {
+            Ok(Arc::clone(if slot == 0 { &self.0 } else { &self.1 }))
+        }
+        fn external(&self, _node: u64, _request: RenderRequest) -> Result<Option<Arc<Packet>>, String> { Ok(None) }
+        fn input_output_description(&self, _slot: usize) -> Result<Option<OutputDescription>, String> { Ok(None) }
+    }
+
+    #[test]
+    fn feedback_particles_and_independent_geometry_are_both_consumed() {
+        let mut graph = Graph::new();
+        let mut op = NodeOp::particle_emit_default();
+        if let NodeOp::ParticleEmit { source_name, rate, .. } = &mut op { *source_name = "tip".into(); *rate = 1024; }
+        let emitter = graph.add(op, "Emitter").unwrap();
+        let history = graph.add(NodeOp::Pull { source: "Particles".into(), offset: 1 }, "Pull").unwrap();
+        let geometry = graph.add(NodeOp::ImageInput, "Geometry").unwrap();
+        graph.connect(history, emitter, 0).unwrap();
+        graph.connect(geometry, emitter, 1).unwrap();
+        let mut previous = ParticleSystem::empty("Persisted");
+        previous.particles.push(Particle { id: 121, name: "keep".into(), position: [1.0, 2.0], velocity: [0.0; 2], acceleration: [0.0; 2], size: 1.0, age: 2.0, born: 1.0, lifetime: 50.0, color: [1.0; 4] });
+        let mut state = Packet::new();
+        state.set_particles(Arc::new(previous)).unwrap();
+        let mut source = Packet::new();
+        source.insert("points.tip", Channel::Point([31.0, 42.0])).unwrap();
+        let result = evaluate(graph.node(emitter).unwrap(), request(12), &DualProbe(Arc::new(state), Arc::new(source))).unwrap();
+        let system = result.particles().unwrap();
+        assert_eq!(system.name, "Persisted");
+        assert_eq!(system.particles.len(), 1025);
+        assert_eq!(system.particles[0].name, "keep");
+        assert!(system.particles[1..].iter().all(|particle| particle.position == [31.0, 42.0]));
+    }
+
+    #[test]
+    fn parallel_simulation_is_the_same_as_independent_scalar_steps() {
+        let mut graph = Graph::new();
+        let mut op = NodeOp::particle_simulate_default();
+        if let NodeOp::ParticleSimulate { time_step, substeps, acceleration } = &mut op { *time_step = 2.0; *substeps = 4; *acceleration = [0.5, -0.25]; }
+        let sim = graph.add(op, "Sim").unwrap();
+        let mut system = ParticleSystem::empty("Scene");
+        for id in 0..1024_u64 {
+            system.particles.push(Particle { id, name: String::new(), position: [id as f32, 0.0], velocity: [1.0, 0.5], acceleration: [0.0; 2], size: 1.0, age: 0.0, born: 0.0, lifetime: 10.0, color: [1.0; 4] });
+        }
+        let mut state = Packet::new();
+        state.set_particles(Arc::new(system)).unwrap();
+        let updated = evaluate(graph.node(sim).unwrap(), request(12), &Probe(Arc::new(state))).unwrap();
+        let system = updated.particles().unwrap();
+        assert_eq!(system.particles.len(), 1024);
+        assert_eq!(system.particles[0].velocity, [2.0, 0.0]);
+        assert_eq!(system.particles[0].position, [3.25, 0.375]);
+        assert_eq!(system.particles[0].age, 2.0);
+    }
+
+    #[test]
+    fn renderer_parallel_equals_serial_with_overlap() {
+        let mut particles = Vec::new();
+        for i in 0..1_200_u64 {
+            particles.push(Particle { id: i, name: String::new(), position: [(i % 87) as f32, (i % 143) as f32], velocity: [1.5, 2.5], acceleration: [0.0; 2], size: 2.0 + (i % 4) as f32, age: 0.0, born: 0.0, lifetime: 10.0, color: [0.8, 0.2, 0.3, 0.4] });
+        }
+        let region = Region { x: 0, y: 0, width: 128, height: 192 };
+        let matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for mode in [ParticleRenderMode::Points, ParticleRenderMode::Circles, ParticleRenderMode::Streaks] {
+            let serial = render_particles(&particles, matrix, region, mode, 1.0, 1.0, false).unwrap();
+            let parallel = render_particles(&particles, matrix, region, mode, 1.0, 1.0, true).unwrap();
+            assert_eq!(serial, parallel);
+        }
+    }
+
+    #[test]
+    fn lifetime_removal_and_render() {
+        let mut graph = Graph::new();
+        let mut op = NodeOp::particle_simulate_default();
+        if let NodeOp::ParticleSimulate { time_step, substeps, .. } = &mut op { *time_step = 2.0; *substeps = 4; }
+        let sim = graph.add(op, "Sim").unwrap();
+        let renderer = graph.add(NodeOp::particle_render_default(), "Render").unwrap();
+        let mut system = ParticleSystem::empty("test");
+        system.particles.push(Particle { id: 1, name: "p".into(), position: [8.0, 8.0], velocity: [1.0, 0.0], acceleration: [0.0, 0.0], size: 3.0, age: 0.0, born: 1.0, lifetime: 1.0, color: [1.0; 4] });
+        let mut packet = Packet::new();
+        packet.insert(PARTICLES_CHANNEL, Channel::Particles(Arc::new(system.clone()))).unwrap();
+        let updated = evaluate(graph.node(sim).unwrap(), request(2), &Probe(Arc::new(packet))).unwrap();
+        assert!(updated.particles().unwrap().particles.is_empty());
+        system.particles[0].lifetime = 100.0;
+        let mut packet = Packet::new();
+        packet.insert(PARTICLES_CHANNEL, Channel::Particles(Arc::new(system))).unwrap();
+        let rendered = evaluate(graph.node(renderer).unwrap(), request(2), &Probe(Arc::new(packet))).unwrap();
+        assert!(rendered.raster(RASTER_CHANNEL).unwrap().pixels.iter().any(|pixel| pixel.rgba[3] > 0.0));
+    }
+}

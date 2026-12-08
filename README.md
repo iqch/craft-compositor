@@ -1,3 +1,7 @@
+**CORE-R46 registry build fix (source candidate):** R45 omitted registration for the three particle NodeOp variants; this revision restores their BasicKernel dispatch, adds a regression test, and synchronizes `composecraft-runtime::SOURCE_REVISION` with root `REVISION`. [Details](docs/progress/2026-12-08-core-r46-particle-registry.md). Not yet Cargo-validated.
+
+**CORE-R45 particle data and nodes (source candidate):** [ParticleSystem, parallel emission/simulation/render, generic Push/Pull](docs/particles.md). This is not a compiled or published release.
+
 
 **Named geometry Context (CORE-R43 source candidate):** [Point/Matrix channels and native NURBS contract](docs/geometry-context.md).
 

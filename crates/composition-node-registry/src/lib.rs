@@ -44,7 +44,7 @@ impl NodeRegistry {
         for kind in ["read", "image_input", "container_input"] {
             registry.register(kind, Arc::clone(&read));
         }
-        for kind in ["background", "checkerboard", "pattern", "vector_field", "displace", "solid", "fit", "crop", "shape", "ramp", "poly_curve", "curve_region", "sdf_meta", "placeholder", "container"] {
+        for kind in ["background", "checkerboard", "pattern", "vector_field", "displace", "solid", "fit", "crop", "shape", "ramp", "poly_curve", "curve_region", "sdf_meta", "placeholder", "container", "particle_emit", "particle_simulate", "particle_render"] {
             registry.register(kind, Arc::clone(&basic));
         }
         registry.register("external_source", Arc::new(ExternalSourceKernel));
@@ -129,6 +129,9 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::FourPoints { .. } => "four_points",
         NodeOp::Symmetry { .. } => "symmetry",
         NodeOp::Line { .. } => "line",
+        NodeOp::ParticleEmit { .. } => "particle_emit",
+        NodeOp::ParticleSimulate { .. } => "particle_simulate",
+        NodeOp::ParticleRender { .. } => "particle_render",
         NodeOp::Push { .. } => "push",
         NodeOp::Pull { .. } => "pull",
         NodeOp::Viewer => "viewer",
@@ -139,5 +142,33 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::Container { .. } => "container",
         NodeOp::ContainerInput { .. } => "container_input",
         NodeOp::ContainerOutput { .. } => "container_output",
+    }
+}
+
+#[cfg(test)]
+mod particle_registry_tests {
+    use super::{kind, NodeRegistry};
+    use composition_core::{NodeOp, ParticleDensity, ParticleEmitterSource, ParticleRenderMode};
+
+    #[test]
+    fn particle_nodes_route_to_builtin_kernel() {
+        let nodes = [
+            (NodeOp::ParticleEmit {
+                source: ParticleEmitterSource::Point,
+                source_name: String::new(),
+                system_name: "Smoke".into(),
+                rate: 4, seed: 1, speed: 0.0, direction: 0.0, spread: 0.0,
+                lifetime: 5.0, size: 1.0, acceleration: [0.0; 2], color: [1.0; 4],
+                transform: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                region: [0, 0, 1, 1], density: ParticleDensity::Alpha,
+            }, "particle_emit"),
+            (NodeOp::ParticleSimulate { time_step: 1.0, substeps: 1, acceleration: [0.0; 2] }, "particle_simulate"),
+            (NodeOp::ParticleRender { mode: ParticleRenderMode::Points, size_scale: 1.0, velocity_scale: 1.0 }, "particle_render"),
+        ];
+        let registry = NodeRegistry::builtin();
+        for (op, expected) in nodes {
+            assert_eq!(kind(&op), expected);
+            assert!(registry.get(&op).is_some(), "{expected} must resolve to a kernel");
+        }
     }
 }

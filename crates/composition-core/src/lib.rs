@@ -165,6 +165,18 @@ pub enum InterpolationMode {
     Bicubic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticleEmitterSource { Point, Curve, Raster }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticleDensity { Alpha, Luminance }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticleRenderMode { Points, Circles, Streaks }
+
 fn default_color_pivot() -> f32 { 0.18 }
 fn default_color_zone_gain() -> [f32; 3] { [1.0; 3] }
 fn default_color_saturation() -> f32 { 1.0 }
@@ -191,6 +203,9 @@ pub enum NodeOp {
     CurveRegion { rgba: [f32; 4], feather: Profile, #[serde(flatten)] options: GeneratorOptions },
     SdfMeta { inputs: usize, weights: Vec<f64>, radius: f64, threshold: f64, detail: u16, #[serde(flatten)] options: GeneratorOptions },
     Pan { #[serde(default)] zoom_origin: [f32; 2], #[serde(default)] zoom: f32, #[serde(default)] zoom_neutral: f32, #[serde(default, rename = "move")] move_by: [f32; 2] },
+    ParticleEmit { source: ParticleEmitterSource, source_name: String, #[serde(default)] system_name: String, rate: u32, seed: u64, speed: f32, direction: f32, spread: f32, lifetime: f32, size: f32, acceleration: [f32; 2], color: [f32; 4], transform: [[f32; 3]; 3], region: [u32; 4], density: ParticleDensity },
+    ParticleSimulate { time_step: f32, substeps: u32, acceleration: [f32; 2] },
+    ParticleRender { mode: ParticleRenderMode, size_scale: f32, velocity_scale: f32 },
     ImageInput,
     /// Named application-host source with independent combined/raster/curve outputs.
     ExternalSource { #[serde(default, skip_serializing_if = "Vec::is_empty")] excluded: Vec<String> },
@@ -274,6 +289,8 @@ impl NodeOp {
                 if let Some(name) = graph.nodes().iter().find(|node| matches!(node.op, Self::ContainerInput { index: slot } if slot == index)).map(|node| node.name.as_str()) { return name.to_owned(); }
             }
         }
+        if matches!(self, Self::ParticleEmit { .. }) { return match index { 0 => "Particle system / source".into(), 1 => "Geometry source (optional)".into(), _ => format!("Input {}", index + 1) }; }
+        if matches!(self, Self::ParticleSimulate { .. } | Self::ParticleRender { .. }) { return "Particles".into(); }
         if matches!(self, Self::Push { .. }) { return match index { 0 => "Source".into(), 1 => "Fallback".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::Displace { .. }) { return match index { 0 => "Source".into(), 1 => "Vector Field".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::ChannelMath { .. } | Self::RasterMix { .. }) { return match index { 0 => "A".into(), 1 => "B".into(), 2 => "Mask".into(), _ => format!("Input {}", index + 1) }; }
@@ -302,6 +319,10 @@ impl NodeOp {
     }
 
     pub fn curve_select_default() -> Self { Self::CurveSelect { excluded: Vec::new() } }
+    pub fn particle_emit_default() -> Self { Self::ParticleEmit { source: ParticleEmitterSource::Point, source_name: String::new(), system_name: String::new(), rate: 16, seed: 1, speed: 3.0, direction: 0.0, spread: std::f32::consts::FRAC_PI_4, lifetime: 48.0, size: 3.0, acceleration: [0.0, 0.0], color: [1.0, 1.0, 1.0, 1.0], transform: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], region: [0, 0, 64, 64], density: ParticleDensity::Alpha } }
+    pub fn particle_simulate_default() -> Self { Self::ParticleSimulate { time_step: 1.0, substeps: 1, acceleration: [0.0, 0.0] } }
+    pub fn particle_render_default() -> Self { Self::ParticleRender { mode: ParticleRenderMode::Circles, size_scale: 1.0, velocity_scale: 1.0 } }
+
 
     pub fn raster_mix_default() -> Self { Self::RasterMix { mix: 0.5, mask_channel: MaskChannel::Luma, mask_invert: false } }
 
@@ -394,7 +415,7 @@ impl NodeOp {
             Self::Pull { .. } | Self::Solid { .. } | Self::Pattern { .. } | Self::VectorField { .. } | Self::ImageInput | Self::ExternalSource { .. } | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
             Self::Background { .. } | Self::Checkerboard { .. } => 1,
             Self::ChannelMath { .. } | Self::RasterMix { .. } => 3,
-            Self::Push { .. } | Self::Displace { .. } | Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
+            Self::ParticleEmit { .. } | Self::Push { .. } | Self::Displace { .. } | Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
             Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } | Self::SdfMeta { inputs, .. } => *inputs,
             _ => 1,
         }
@@ -413,6 +434,15 @@ impl NodeOp {
             }
             Self::Pull { source, offset } if source.len() > 256 || source.chars().any(char::is_control) || *offset > 1_000_000 => {
                 return Err(Error::Invalid("Pull requires a short node name and an offset between 0 and 1000000".into()));
+            }
+            Self::ParticleEmit { source_name, system_name, rate, speed, direction, spread, lifetime, size, acceleration, color, transform, region, .. } => {
+                if source_name.len() > 1024 || system_name.len() > 1024 || system_name.chars().any(char::is_control) || *rate > 100_000 || !speed.is_finite() || !direction.is_finite() || !spread.is_finite() || *spread < 0.0 || *spread > std::f32::consts::TAU || !lifetime.is_finite() || *lifetime <= 0.0 || !size.is_finite() || *size < 0.0 || acceleration.iter().chain(color.iter()).chain(transform.iter().flatten()).any(|v| !v.is_finite()) || region[2] == 0 || region[3] == 0 || region[2] > 256 || region[3] > 256 { return Err(Error::Invalid("invalid particle emitter parameters".into())); }
+            }
+            Self::ParticleSimulate { time_step, substeps, acceleration } => {
+                if !time_step.is_finite() || *time_step < 0.0 || *time_step > 1_000.0 || !(1..=128).contains(substeps) || acceleration.iter().any(|v| !v.is_finite()) { return Err(Error::Invalid("invalid particle simulation parameters".into())); }
+            }
+            Self::ParticleRender { size_scale, velocity_scale, .. } => {
+                if !size_scale.is_finite() || !velocity_scale.is_finite() || !(0.0..=1000.0).contains(size_scale) || !(0.0..=1000.0).contains(velocity_scale) { return Err(Error::Invalid("invalid particle render scales".into())); }
             }
             Self::ChannelShuffle { shuffle } => {
                 if shuffle.is_empty() || shuffle.len() > 4 || !shuffle.bytes().all(|ch| matches!(ch, b'R' | b'G' | b'B' | b'A' | b'0' | b'1')) { return Err(Error::Invalid("ChannelShuffle requires 1-4 symbols from RGBA01".into())); }
@@ -559,6 +589,15 @@ pub struct ReferenceOrigin {
 }
 
 fn ensure_drawing_output(op: &NodeOp, outputs: &mut Vec<OutputPort>) {
+    if matches!(op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. }) {
+        *outputs = vec![OutputPort { name: "particles".into(), kind: OutputKind::Geometry }];
+        return;
+    }
+    if matches!(op, NodeOp::ParticleRender { .. }) {
+        *outputs = vec![OutputPort { name: "raster".into(), kind: OutputKind::RgbaImage }];
+        return;
+    }
+
     if matches!(op, NodeOp::CurveSelect { .. }) {
         *outputs = vec![OutputPort { name: "Curves".into(), kind: OutputKind::Curve }];
         return;
@@ -1413,6 +1452,21 @@ impl std::error::Error for Error {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn particle_graph_roundtrip_and_ports() {
+        let mut graph = Graph::new();
+        let emit = graph.add(NodeOp::particle_emit_default(), "Emit").unwrap();
+        let simulate = graph.add(NodeOp::particle_simulate_default(), "Simulate").unwrap();
+        let render = graph.add(NodeOp::particle_render_default(), "Render").unwrap();
+        assert_eq!(graph.node(emit).unwrap().inputs.len(), 2);
+        assert_eq!(graph.node(emit).unwrap().outputs[0].kind, OutputKind::Geometry);
+        graph.connect(emit, simulate, 0).unwrap();
+        graph.connect(simulate, render, 0).unwrap();
+        graph.validate().unwrap();
+        let loaded: Graph = serde_json::from_str(&serde_json::to_string(&graph).unwrap()).unwrap();
+        assert_eq!(loaded.node(simulate).unwrap().inputs[0], Some(emit));
+    }
 
     #[test]
     fn grade_and_color_correct_get_source_and_optional_mask_sockets() {
