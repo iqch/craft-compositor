@@ -86,6 +86,9 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
                     Ok([*width, *height])
                 }
             }
+            // ParticleRender creates a raster on the project canvas from pure geometry.
+            // Its particle input has no raster dimensions to inherit.
+            NodeOp::ParticleRender { .. } => Ok(project),
             NodeOp::Read { .. } => describe_reader(node_id),
             NodeOp::Container { .. } | NodeOp::ContainerInput { .. } => Ok(project),
             NodeOp::Solid { .. } | NodeOp::ImageInput | NodeOp::ExternalSource { .. } => Ok(project),
@@ -209,6 +212,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn particle_curve_emission_is_visible_at_project_canvas_size() {
+        use composition_core::{ParticleEmitterSource, PolyVertex};
+        let mut graph = Graph::new();
+        let mut curve_op = NodeOp::poly_curve_default();
+        if let NodeOp::PolyCurve { curve, .. } = &mut curve_op {
+            curve.name = "Curve".into();
+            curve.vertices = vec![
+                PolyVertex::new([100.0, 100.0]),
+                PolyVertex::new([220.0, 100.0]),
+                PolyVertex::new([220.0, 200.0]),
+                PolyVertex::new([100.0, 200.0]),
+            ];
+            curve.closed = true;
+        }
+        let curve = graph.add(curve_op, "PolyCurve").unwrap();
+        let mut emitter_op = NodeOp::particle_emit_default();
+        if let NodeOp::ParticleEmit { source, source_name, rate, .. } = &mut emitter_op {
+            *source = ParticleEmitterSource::Curve;
+            *source_name = "Curve".into();
+            *rate = 16;
+        }
+        let emitter = graph.add(emitter_op, "Particle Emit").unwrap();
+        graph.connect_output(curve, 1, emitter, 1).unwrap();
+        let renderer = graph.add(NodeOp::particle_render_default(), "Particle Render").unwrap();
+        graph.connect(emitter, renderer, 0).unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(renderer, viewer, 0).unwrap();
+        let settings = ProjectSettings { width: 640, height: 360, ..Default::default() };
+        assert_eq!(raster_dimensions(&graph, &settings, renderer, 1).unwrap(), [640, 360]);
+        assert_eq!(raster_dimensions(&graph, &settings, viewer, 1).unwrap(), [640, 360]);
+        let (executor, prepared) = executor(&graph, &settings, viewer, 1, ExecutionContext::Preview).unwrap();
+        let packet = executor.request_data_frame(emitter, 0, 1).unwrap();
+        let particles = packet.particles().expect("particle emitter must produce particle data");
+        assert_eq!(particles.name, "Particle Emit");
+        assert_eq!(particles.particles.len(), 16);
+        let frame = display(executor.as_ref(), &graph, viewer, 1, prepared.as_ref()).unwrap();
+        assert_eq!((frame.width, frame.height), (640, 360));
+        assert!(frame.pixels.iter().any(|pixel| pixel.rgba[3] > 0.0), "emitted particles must be visible on Viewer");
     }
 
     #[test]

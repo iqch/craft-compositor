@@ -150,6 +150,34 @@ mod particle_registry_tests {
     use super::{kind, NodeRegistry};
     use composition_core::{NodeOp, ParticleDensity, ParticleEmitterSource, ParticleRenderMode};
 
+    struct EmptyInputs;
+    impl composition_node_api::UpstreamRequests for EmptyInputs {
+        fn input(&self, _slot: usize, _request: composition_node_api::RenderRequest) -> Result<std::sync::Arc<composition_node_api::Packet>, String> {
+            Err("unexpected upstream request".into())
+        }
+        fn external(&self, _node: u64, _request: composition_node_api::RenderRequest) -> Result<Option<std::sync::Arc<composition_node_api::Packet>>, String> {
+            Ok(None)
+        }
+        fn input_output_description(&self, _slot: usize) -> Result<Option<composition_node_api::OutputDescription>, String> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn registered_particle_kernel_actually_emits_a_packet() {
+        let mut graph = composition_core::Graph::new();
+        let id = graph.add(NodeOp::particle_emit_default(), "Particle Emit").unwrap();
+        let node = graph.node(id).unwrap();
+        let kernel = NodeRegistry::builtin();
+        let packet = kernel.get(&node.op).expect("particle kernel must be registered")
+            .evaluate(node, 0, composition_node_api::RenderRequest {
+                frame: 1,
+                canvas: (640, 360),
+                region: composition_node_api::Region { x: 0, y: 0, width: 1, height: 1 },
+            }, &EmptyInputs).expect("particle kernel must execute, not just register");
+        assert_eq!(packet.particles().expect("particle channel").particles.len(), 16);
+    }
+
     #[test]
     fn particle_nodes_route_to_builtin_kernel() {
         let nodes = [

@@ -482,6 +482,7 @@ impl PacketExecutor {
             }
         } else if matches!(&instance.op, NodeOp::Pull { .. }) {
             if let Some(output) = descriptions.first_mut() {
+                output.channels.push(ChannelDescription { name: composition_node_api::PARTICLES_CHANNEL.into(), contract: ChannelContract::Particles });
                 for channel in &mut output.channels {
                     if let ChannelContract::Raster(format) = &mut channel.contract {
                         format.dimensions = Some([self.prepared.render.width, self.prepared.render.height]);
@@ -2124,6 +2125,13 @@ mod temporal_contract_tests {
         assert_eq!(sample(&reader, pull, 3), [0.0, 1.0, 0.0, 1.0]);
         assert_eq!(sample(&reader, pull, 4), [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(sample(&reader, pull, 5), [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn absent_history_does_not_invent_particle_system() {
+        let packet = PacketExecutor::temporal_blank(RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, frame: 1, canvas: (3, 2) }).unwrap();
+        assert!(packet.particles().is_none());
+        assert_eq!(packet.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.0; 4]);
     }
 
     #[test]

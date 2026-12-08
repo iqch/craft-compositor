@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const RASTER_CHANNEL: &str = "raster";
+pub const PARTICLES_CHANNEL: &str = "particles";
 pub const CURVE_CHANNEL: &str = "curve";
 pub const CURVES_CHANNEL: &str = "curves";
 /// Authored native CN.007 documents, not flattened evaluated contours.
@@ -47,6 +48,7 @@ pub enum ChannelContract {
     Int2,
     Point,
     Matrix,
+    Particles,
     Animated,
     Binary,
     Dirty,
@@ -63,6 +65,7 @@ impl ChannelContract {
             Self::Int2 => Some("int2"),
             Self::Point => Some("point"),
             Self::Matrix => Some("matrix"),
+            Self::Particles => Some("particles"),
             Self::Animated => Some("animated"),
             Self::Binary => Some("binary"),
             Self::Dirty => None,
@@ -150,6 +153,44 @@ impl AnimatedParameter {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Particle {
+    pub id: u64,
+    pub name: String,
+    pub position: [f32; 2],
+    pub velocity: [f32; 2],
+    pub acceleration: [f32; 2],
+    pub size: f32,
+    pub age: f32,
+    pub born: f32,
+    pub lifetime: f32,
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParticleSystem {
+    pub name: String,
+    pub transform: [[f32; 3]; 3],
+    pub particles: Vec<Particle>,
+}
+
+impl ParticleSystem {
+    pub fn empty(name: impl Into<String>) -> Self {
+        Self { name: name.into(), transform: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], particles: Vec::new() }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.len() > 1024 || self.transform.iter().flatten().any(|value| !value.is_finite()) || self.particles.len() > 1_000_000 { return Err("invalid particle system name, transform or count".into()); }
+        let mut ids = std::collections::HashSet::new();
+        for particle in &self.particles {
+            if !ids.insert(particle.id) || particle.name.len() > 1024 || !particle.size.is_finite() || particle.size < 0.0 || !particle.age.is_finite() || !particle.born.is_finite() || !particle.lifetime.is_finite() || particle.lifetime <= 0.0 || particle.position.iter().chain(particle.velocity.iter()).chain(particle.acceleration.iter()).chain(particle.color.iter()).any(|value| !value.is_finite()) {
+                return Err("invalid particle fields or duplicate ID".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Channel {
     Raster(Raster),
@@ -165,6 +206,7 @@ pub enum Channel {
     Int2([i32; 2]),
     Point([f32; 2]),
     Matrix([[f32; 3]; 3]),
+    Particles(Arc<ParticleSystem>),
     Animated(Arc<AnimatedParameter>),
     Binary(Arc<[u8]>),
     Dirty(DirtyStamp),
@@ -191,6 +233,7 @@ impl Packet {
         match &channel {
             Channel::Point(value) if value.iter().any(|v| !v.is_finite()) => return Err(format!("point channel {name} must be finite")),
             Channel::Matrix(value) if value.iter().flatten().any(|v| !v.is_finite()) => return Err(format!("matrix channel {name} must be finite")),
+            Channel::Particles(value) => value.validate()?,
             _ => {},
         }
         self.channels.insert(name, channel);
@@ -209,13 +252,23 @@ impl Packet {
         match self.channel(name) { Some(Channel::Point(point)) => Some(*point), _ => None }
     }
 
+    pub fn set_particles(&mut self, system: Arc<ParticleSystem>) -> Result<(), String> {
+        system.validate()?;
+        self.channels.insert(PARTICLES_CHANNEL.into(), Channel::Particles(system));
+        Ok(())
+    }
+
+    pub fn particles(&self) -> Option<&ParticleSystem> {
+        match self.channel(PARTICLES_CHANNEL) { Some(Channel::Particles(value)) => Some(value.as_ref()), _ => None }
+    }
+
     pub fn matrix(&self, name: &str) -> Option<[[f32; 3]; 3]> {
         match self.channel(name) { Some(Channel::Matrix(matrix)) => Some(*matrix), _ => None }
     }
 
     pub fn inherit_spatial(&mut self, upstream: &Packet) -> Result<(), String> {
         for (name, channel) in upstream.channels() {
-            if matches!(channel, Channel::Point(_) | Channel::Matrix(_)) && !self.channels.contains_key(name) {
+            if matches!(channel, Channel::Point(_) | Channel::Matrix(_) | Channel::Particles(_)) && !self.channels.contains_key(name) {
                 self.insert(name.clone(), channel.clone())?;
             }
         }
@@ -269,6 +322,7 @@ impl Packet {
                 Channel::Int2(_) => std::mem::size_of::<[i32; 2]>(),
                 Channel::Point(_) => std::mem::size_of::<[f32; 2]>(),
                 Channel::Matrix(_) => std::mem::size_of::<[[f32; 3]; 3]>(),
+                Channel::Particles(value) => std::mem::size_of::<ParticleSystem>().saturating_add(value.name.len()).saturating_add(value.particles.len().saturating_mul(std::mem::size_of::<Particle>())).saturating_add(value.particles.iter().map(|particle| particle.name.len()).sum::<usize>()),
                 Channel::Animated(value) => value.samples.iter().map(|(_, item)| item.to_string().len() + 4).sum(),
                 Channel::Binary(value) => value.len(),
                 Channel::Dirty(_) => std::mem::size_of::<DirtyStamp>(),
@@ -515,5 +569,25 @@ mod spatial_packet_contract_tests {
         assert!(downstream.channel("opaque").is_none());
         assert!(downstream.insert("invalid", Channel::Point([f32::NAN, 0.0])).is_err());
         assert!(source.insert("invalid", Channel::Matrix([[f32::INFINITY; 3]; 3])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod particle_packet_tests {
+    use super::*;
+
+    #[test]
+    fn particles_are_validated_and_counted() {
+        let mut system = ParticleSystem::empty("System");
+        system.particles.push(Particle { id: 7, name: "Spark".into(), position: [1.0, 2.0], velocity: [3.0, 4.0], acceleration: [0.0, 0.1], size: 5.0, age: 1.0, born: 4.0, lifetime: 48.0, color: [1.0, 0.5, 0.0, 1.0] });
+        let mut packet = Packet::new();
+        packet.set_particles(Arc::new(system.clone())).unwrap();
+        assert_eq!(packet.particles(), Some(&system));
+        assert!(packet.bytes_estimate() >= std::mem::size_of::<Particle>());
+        let mut restored = Packet::new();
+        restored.inherit_spatial(&packet).unwrap();
+        assert_eq!(restored.particles(), packet.particles());
+        system.particles.push(system.particles[0].clone());
+        assert!(system.validate().is_err());
     }
 }

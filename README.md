@@ -1,3 +1,7 @@
+**CORE-R48 particle packet API restoration (source candidate):** restore the complete `Particle`/`ParticleSystem`/`particles` channel API omitted from the R47 delivery path, and ensure missing Pull history returns generic fallback without manufacturing a ParticleSystem. The `fallback_frame` startup behavior is preserved. [Details](docs/progress/2026-12-08-core-r48-particle-api.md). Cargo check/test still required.
+
+**CORE-R47 particle execution parity (source candidate):** repair missing `BasicKernel` particle dispatch in the published `main` source and recognize `ParticleRender` as a project-sized raster in the shared runtime Viewer. Includes real kernel execution and curve→emitter→render→Viewer regression tests. See [R47 checkpoint](docs/progress/2026-12-08-core-r47-particle-viewer.md). Full Rust build remains unverified.
+
 **CORE-R46 registry build fix (source candidate):** R45 omitted registration for the three particle NodeOp variants; this revision restores their BasicKernel dispatch, adds a regression test, and synchronizes `composecraft-runtime::SOURCE_REVISION` with root `REVISION`. [Details](docs/progress/2026-12-08-core-r46-particle-registry.md). Not yet Cargo-validated.
 
 **CORE-R45 particle data and nodes (source candidate):** [ParticleSystem, parallel emission/simulation/render, generic Push/Pull](docs/particles.md). This is not a compiled or published release.
