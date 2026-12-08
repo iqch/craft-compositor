@@ -1,3 +1,9 @@
+## CORE-R49 — particle emission colors and raster composition
+
+Particle Emit now follows evaluated NURBS outlines instead of connecting control vertices with straight lines. It samples birth locations by arc length, computes the local normal, and initializes each particle color as source straight-linear RGBA × the emitter's Particle Color (including alpha). Curve control colors and sampled raster colors are both supported. The resulting color is *mutable particle state*, not a permanent link to the source. See [particle nodes](docs/particles.md).
+
+Particle Render can composite over an input raster using the same blend operations as PolyCurve, with an optional second raster input; pure particle input still renders on transparency. Existing graphs acquire the second socket and default to Over. This is an uncompiled source candidate pending downstream Cargo validation.
+
 **CORE-R48 particle packet API restoration (source candidate):** restore the complete `Particle`/`ParticleSystem`/`particles` channel API omitted from the R47 delivery path, and ensure missing Pull history returns generic fallback without manufacturing a ParticleSystem. The `fallback_frame` startup behavior is preserved. [Details](docs/progress/2026-12-08-core-r48-particle-api.md). Cargo check/test still required.
 
 **CORE-R47 particle execution parity (source candidate):** repair missing `BasicKernel` particle dispatch in the published `main` source and recognize `ParticleRender` as a project-sized raster in the shared runtime Viewer. Includes real kernel execution and curve→emitter→render→Viewer regression tests. See [R47 checkpoint](docs/progress/2026-12-08-core-r47-particle-viewer.md). Full Rust build remains unverified.

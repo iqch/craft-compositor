@@ -237,6 +237,7 @@ dependencies = [
  "craft-nurbs",
  "craft-patterns",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]

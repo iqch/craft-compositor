@@ -1,5 +1,5 @@
-use composition_core::{Node, NodeOp, ParticleDensity, ParticleEmitterSource, ParticleRenderMode, Pixel, PolyData};
-use composition_node_api::{Channel, Packet, Particle, ParticleSystem, Raster, Region, RenderRequest, UpstreamRequests, PARTICLES_CHANNEL, RASTER_CHANNEL};
+use composition_core::{merge_pixel, CurveMode, Node, NodeOp, ParticleDensity, ParticleEmitterSource, ParticleRenderMode, Pixel, PolyData};
+use composition_node_api::{Channel, Packet, Particle, ParticleSystem, Raster, RasterFormat, RasterInfo, Region, RenderRequest, UpstreamRequests, PARTICLES_CHANNEL, RASTER_CHANNEL};
 use std::sync::Arc;
 use rayon::prelude::*;
 
@@ -15,12 +15,69 @@ fn random(seed: u64, counter: u64) -> f32 {
     ((hash(seed ^ counter.wrapping_mul(0x9e3779b97f4a7c15)) >> 40) as f32) / 16777216.0
 }
 
-fn poly_segments(curve: &PolyData, output: &mut Vec<([f32; 2], [f32; 2])>) {
-    for pair in curve.vertices.windows(2) { output.push((pair[0].point, pair[1].point)); }
-    if curve.closed && curve.vertices.len() > 2 { output.push((curve.vertices.last().unwrap().point, curve.vertices[0].point)); }
+/// Emitter samples the visible path, not the polygon of its NURBS controls.
+/// Color is authored straight linear RGBA. Segments retain the endpoint colors
+/// so a born particle inherits the interpolated tint of its birth location.
+#[derive(Clone, Copy, Debug)]
+struct CurveSegment {
+    a: [f32; 2],
+    b: [f32; 2],
+    ca: [f32; 4],
+    cb: [f32; 4],
 }
 
-fn curve_segments(source: &Packet, name: &str) -> Vec<([f32; 2], [f32; 2])> {
+fn lerp_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    std::array::from_fn(|index| a[index] * (1.0 - t) + b[index] * t)
+}
+
+fn tint_at(controls: &[[f32; 4]], closed: bool, u: f32) -> [f32; 4] {
+    if controls.is_empty() { return [1.0; 4]; }
+    if controls.len() == 1 { return controls[0]; }
+    let span = if closed { controls.len() } else { controls.len() - 1 };
+    let position = u.clamp(0.0, 1.0) * span as f32;
+    let before = (position.floor() as usize).min(span - 1);
+    let after = if closed { (before + 1) % controls.len() } else { before + 1 };
+    lerp_rgba(controls[before], controls[after], (position - before as f32).clamp(0.0, 1.0))
+}
+
+fn add_curve_segment(output: &mut Vec<CurveSegment>, a: [f32; 2], b: [f32; 2], ca: [f32; 4], cb: [f32; 4]) {
+    if a.iter().chain(b.iter()).chain(ca.iter()).chain(cb.iter()).all(|x| x.is_finite()) && (b[0] - a[0]).hypot(b[1] - a[1]) > 1.0e-6 {
+        output.push(CurveSegment { a, b, ca, cb });
+    }
+}
+
+fn sample_path(output: &mut Vec<CurveSegment>, control_colors: &[[f32; 4]], closed: bool, samples: usize, position_at: impl Fn(f64) -> Option<[f32; 2]>) {
+    let mut previous: Option<([f32; 2], [f32; 4])> = None;
+    for i in 0..=samples {
+        let u = i as f64 / samples as f64;
+        let Some(point) = position_at(u) else { previous = None; continue; };
+        let color = tint_at(control_colors, closed, u as f32);
+        if let Some((before, before_color)) = previous { add_curve_segment(output, before, point, before_color, color); }
+        previous = Some((point, color));
+    }
+}
+
+fn poly_segments(curve: &PolyData, output: &mut Vec<CurveSegment>) {
+    let colors: Vec<[f32; 4]> = curve.vertices.iter().map(|vertex| vertex.rgba.or(curve.fill_rgba).unwrap_or([1.0; 4])).collect();
+    if curve.mode == CurveMode::Nurbs && curve.vertices.len() >= 2 {
+        if let Ok(path) = curve.native_path([1.0; 4]) {
+            let samples = (curve.vertices.len() * 64).clamp(256, 4096);
+            sample_path(output, &colors, curve.closed, samples, |u| path.evaluate(u).ok().map(|point| [point.x as f32, point.y as f32]));
+            if !output.is_empty() { return; }
+        }
+    }
+    for (i, pair) in curve.vertices.windows(2).enumerate() { add_curve_segment(output, pair[0].point, pair[1].point, colors[i], colors[i + 1]); }
+    if curve.closed && curve.vertices.len() > 2 {
+        add_curve_segment(output, curve.vertices.last().unwrap().point, curve.vertices[0].point, *colors.last().unwrap(), colors[0]);
+    }
+}
+
+/// Native control colors are encoded sRGB; particle colors are linear.
+fn decode_srgb(value: f32) -> f32 {
+    if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+}
+
+fn curve_segments(source: &Packet, name: &str) -> Vec<CurveSegment> {
     let mut output = Vec::new();
     for channel in source.channels().values() {
         match channel {
@@ -29,14 +86,15 @@ fn curve_segments(source: &Packet, name: &str) -> Vec<([f32; 2], [f32; 2])> {
             Channel::NativeCurves(files) => {
                 for file in files.iter() {
                     for record in file.curves.iter().filter(|record| record.curve.visible && (name.is_empty() || record.name == name)) {
-                        let mut previous: Option<[f32; 2]> = None;
-                        for step in 0..=128 {
-                            let Ok(position) = record.curve.path.evaluate(step as f64 / 128.0) else { continue; };
-                            let world = record.curve.xf * position;
-                            let current = [world.x as f32, world.y as f32];
-                            if let Some(last) = previous { output.push((last, current)); }
-                            previous = Some(current);
-                        }
+                        let path = &record.curve.path;
+                        let colors: Vec<[f32; 4]> = path.controls().iter().map(|control| [decode_srgb(control.color[0] as f32), decode_srgb(control.color[1] as f32), decode_srgb(control.color[2] as f32), control.color[3] as f32 * record.curve.opacity as f32]).collect();
+                        let samples = (path.controls().len() * 64).clamp(256, 4096);
+                        sample_path(&mut output, &colors, path.is_periodic(), samples, |u| {
+                            path.evaluate(u).ok().map(|position| {
+                                let world = record.curve.xf * position;
+                                [world.x as f32, world.y as f32]
+                            })
+                        });
                     }
                 }
             }
@@ -53,18 +111,29 @@ fn sample_point(source: &Packet, name: &str) -> [f32; 2] {
     source.channels().values().find_map(|channel| if let Channel::Point(point) = channel { Some(*point) } else { None }).unwrap_or([0.0, 0.0])
 }
 
-fn raster_candidates(source: &Packet, density: ParticleDensity) -> Vec<([f32; 2], f32)> {
+#[derive(Clone, Copy)]
+struct RasterSample {
+    position: [f32; 2],
+    weight: f32,
+    rgba: [f32; 4],
+}
+
+fn raster_candidates(source: &Packet, density: ParticleDensity) -> Vec<RasterSample> {
     let raster = source.raster(RASTER_CHANNEL).or_else(|_| source.raster("RGBA"));
     let Ok(raster) = raster else { return Vec::new(); };
     let mut positions = Vec::new();
     for (index, pixel) in raster.pixels.iter().enumerate() {
+        // Input raster is premultiplied linear RGBA. Particle birth color is
+        // straight linear RGBA: never multiply premultiplication in twice.
+        let rgba = pixel.straight();
+        let alpha = rgba[3].clamp(0.0, 1.0);
         let weight = match density {
-            ParticleDensity::Alpha => pixel.rgba[3],
-            ParticleDensity::Luminance => 0.2126 * pixel.rgba[0] + 0.7152 * pixel.rgba[1] + 0.0722 * pixel.rgba[2],
-        }.max(0.0);
-        if weight > 0.0 {
+            ParticleDensity::Alpha => alpha,
+            ParticleDensity::Luminance => (0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2]).max(0.0) * alpha,
+        };
+        if weight > 0.0 && weight.is_finite() {
             let width = raster.region.width as usize;
-            positions.push(([(raster.region.x as usize + index % width) as f32, (raster.region.y as usize + index / width) as f32], weight));
+            positions.push(RasterSample { position: [(raster.region.x as usize + index % width) as f32, (raster.region.y as usize + index / width) as f32], weight, rgba });
         }
     }
     positions
@@ -121,33 +190,33 @@ fn emit(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) ->
     let geometry = geometry.unwrap_or(&empty);
     let point = if *source == ParticleEmitterSource::Point { sample_point(geometry, source_name) } else { [0.0, 0.0] };
     let segments = if *source == ParticleEmitterSource::Curve { curve_segments(geometry, source_name) } else { Vec::new() };
-    let segment_lengths: Vec<f32> = segments.iter().map(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1])).collect();
+    let segment_lengths: Vec<f32> = segments.iter().map(|segment| (segment.b[0] - segment.a[0]).hypot(segment.b[1] - segment.a[1])).collect();
     let (segment_sums, segment_total) = cumulative(segment_lengths.iter().copied());
     let raster = if *source == ParticleEmitterSource::Raster { raster_candidates(geometry, *density) } else { Vec::new() };
-    let (raster_sums, raster_total) = cumulative(raster.iter().map(|(_, weight)| *weight));
+    let (raster_sums, raster_total) = cumulative(raster.iter().map(|sample| sample.weight));
     let frame_seed = hash(*seed ^ node.id.rotate_left(17) ^ (request.frame as i64 as u64).rotate_left(32));
     let limit = (*rate as usize).min(1_000_000_usize.saturating_sub(system.particles.len()));
     let generate = |index: usize| -> Option<Particle> {
         let index = index as u64;
         let fraction = random(frame_seed, index * 5);
         let picked = match source {
-            ParticleEmitterSource::Point => Some((point, *direction)),
+            ParticleEmitterSource::Point => Some((point, *direction, [1.0; 4])),
             ParticleEmitterSource::Curve => pick_weighted(&segment_sums, segment_total, fraction).and_then(|at| {
-                let (a, b) = segments[at];
+                let segment = segments[at];
                 let length = segment_lengths[at];
                 if length <= 1.0e-6 { return None; }
                 let previous = if at == 0 { 0.0 } else { segment_sums[at - 1] };
                 let u = ((fraction * segment_total - previous) / length).clamp(0.0, 1.0);
-                let dx = (b[0] - a[0]) / length;
-                let dy = (b[1] - a[1]) / length;
-                Some(([a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1])], dy.atan2(dx) + std::f32::consts::FRAC_PI_2 + *direction))
+                let dx = (segment.b[0] - segment.a[0]) / length;
+                let dy = (segment.b[1] - segment.a[1]) / length;
+                Some(([segment.a[0] + u * (segment.b[0] - segment.a[0]), segment.a[1] + u * (segment.b[1] - segment.a[1])], dy.atan2(dx) + std::f32::consts::FRAC_PI_2 + *direction, lerp_rgba(segment.ca, segment.cb, u)))
             }),
             ParticleEmitterSource::Raster => pick_weighted(&raster_sums, raster_total, fraction).map(|at| {
-                let position = raster[at].0;
-                ([position[0] + random(frame_seed, index * 5 + 1), position[1] + random(frame_seed, index * 5 + 2)], *direction)
+                let sample = raster[at];
+                ([sample.position[0] + random(frame_seed, index * 5 + 1), sample.position[1] + random(frame_seed, index * 5 + 2)], *direction, sample.rgba)
             }),
         };
-        let (position, angle) = picked?;
+        let (position, angle, inherited_color) = picked?;
         let angle = angle + (random(frame_seed, index * 5 + 3) - 0.5) * *spread;
         Some(Particle {
             id: hash(frame_seed ^ index),
@@ -159,7 +228,9 @@ fn emit(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) ->
             age: 0.0,
             born: request.frame as f32,
             lifetime: *lifetime,
-            color: *color,
+            // Birth tint is only an initial attribute: future simulation nodes
+            // remain free to modify it, just like position, size, and velocity.
+            color: std::array::from_fn(|channel| inherited_color[channel] * color[channel]),
         })
     };
     // Rayon uses a shared pool; no per-frame threads or nested worker pool.
@@ -311,14 +382,46 @@ fn render_particles(particles: &[Particle], matrix: [[f32; 3]; 3], region: Regio
     Ok(pixels)
 }
 
+fn raster_at(raster: &Raster, region: Region) -> Vec<Pixel> {
+    let mut pixels = vec![Pixel { rgba: [0.0; 4] }; region.width as usize * region.height as usize];
+    for row in 0..region.height {
+        let y = region.y + row;
+        if y < raster.region.y || y >= raster.region.y + raster.region.height { continue; }
+        for column in 0..region.width {
+            let x = region.x + column;
+            if x < raster.region.x || x >= raster.region.x + raster.region.width { continue; }
+            pixels[(row * region.width + column) as usize] = raster.pixels[((y - raster.region.y) * raster.region.width + x - raster.region.x) as usize];
+        }
+    }
+    pixels
+}
+
 fn render(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
-    let NodeOp::ParticleRender { mode, size_scale, velocity_scale } = &node.op else { unreachable!() };
-    let upstream = upstream.input(0, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request })?;
-    let system = upstream.particles().ok_or("ParticleRender requires a particles channel")?;
-    let pixels = render_particles(&system.particles, system.transform, request.region, *mode, *size_scale, *velocity_scale, true)?;
+    let NodeOp::ParticleRender { mode, size_scale, velocity_scale, operation } = &node.op else { unreachable!() };
+    let particle_input = upstream.input(0, request)?;
+    let raster_input = if node.inputs.get(1).copied().flatten().is_some() { Some(upstream.input(1, request)?) } else { None };
+    let system = particle_input.particles().ok_or("ParticleRender requires a particles channel")?;
+    let base = raster_input.as_deref().and_then(|input| input.raster(RASTER_CHANNEL).or_else(|_| input.raster("RGBA")).ok())
+        .or_else(|| particle_input.raster(RASTER_CHANNEL).or_else(|_| particle_input.raster("RGBA")).ok());
+    let foreground = render_particles(&system.particles, system.transform, request.region, *mode, *size_scale, *velocity_scale, true)?;
+    let pixels = if let Some(raster) = base {
+        let mut pixels = raster_at(raster, request.region);
+        // Every output pixel is independent; the raster's premultiplied
+        // color is combined with the particles using ordinary node blending.
+        pixels.par_iter_mut().zip(foreground.par_iter()).for_each(|(background, particle)| *background = merge_pixel(*particle, *background, *operation, 1.0));
+        pixels
+    } else { foreground };
     let mut output = Packet::new();
-    output.insert(PARTICLES_CHANNEL, Channel::Particles(Arc::new(system.clone())))?;
+    for input in [&*particle_input, raster_input.as_deref().unwrap_or(&*particle_input)] {
+        for (name, channel) in input.channels() {
+            if matches!(name.as_str(), RASTER_CHANNEL | "RGBA" | composition_node_api::RASTER_INFO_CHANNEL | composition_node_api::DIRTY_CHANNEL | PARTICLES_CHANNEL) || output.channel(name).is_some() { continue; }
+            output.insert(name.clone(), channel.clone())?;
+        }
+    }
+    output.set_particles(Arc::new(system.clone()))?;
     output.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
+    let info = raster_input.as_deref().and_then(Packet::raster_info).or_else(|| particle_input.raster_info()).cloned().unwrap_or(RasterInfo::new(RasterFormat::rgba32f(Some([request.canvas.0, request.canvas.1])), [request.canvas.0, request.canvas.1])?);
+    output.set_raster_info(info)?;
     Ok(output)
 }
 
@@ -334,7 +437,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
 #[cfg(test)]
 mod tests {
     use super::*;
-    use composition_core::Graph;
+    use composition_core::{Graph, MergeOperation};
     use composition_node_api::OutputDescription;
 
     struct Probe(Arc<Packet>);
@@ -517,4 +620,129 @@ mod tests {
         let rendered = evaluate(graph.node(renderer).unwrap(), request(2), &Probe(Arc::new(packet))).unwrap();
         assert!(rendered.raster(RASTER_CHANNEL).unwrap().pixels.iter().any(|pixel| pixel.rgba[3] > 0.0));
     }
+
+    #[test]
+    fn nurbs_curve_emits_along_evaluated_path_not_control_polygon() {
+        let mut curve = PolyData::default();
+        curve.name = "Rounded".into();
+        let mut packet = Packet::new();
+        packet.insert("curve", Channel::Curve(Arc::new(curve.clone()))).unwrap();
+        let segments = curve_segments(&packet, "Rounded");
+        assert!(segments.len() >= 128, "NURBS emitter must sample the actual spline");
+        let path = curve.native_path([1.0; 4]).unwrap();
+        let expected = path.evaluate(0.25).unwrap();
+        assert!(segments.iter().any(|segment| (segment.a[0] - expected.x as f32).hypot(segment.a[1] - expected.y as f32) < 0.25));
+        assert!(segments.iter().any(|segment| (segment.a[0] - curve.vertices[0].point[0]).abs() > 2.0 && (segment.a[1] - curve.vertices[0].point[1]).abs() > 2.0));
+    }
+
+    #[test]
+    fn curve_birth_tint_interpolates_and_modulates_alpha() {
+        let mut graph = Graph::new();
+        let mut op = NodeOp::particle_emit_default();
+        if let NodeOp::ParticleEmit { source, source_name, rate, color, .. } = &mut op {
+            *source = ParticleEmitterSource::Curve;
+            *source_name = "Tint".into();
+            *rate = 48;
+            *color = [0.5, 0.25, 1.0, 0.6];
+        }
+        let id = graph.add(op, "Emitter").unwrap();
+        let source = graph.add(NodeOp::ImageInput, "Path").unwrap();
+        graph.connect(source, id, 0).unwrap();
+        let mut curve = PolyData::polygon([[0.0, 10.0], [20.0, 10.0]], false);
+        curve.name = "Tint".into();
+        curve.vertices[0].rgba = Some([1.0, 0.0, 0.0, 0.5]);
+        curve.vertices[1].rgba = Some([0.0, 0.0, 1.0, 1.0]);
+        let mut packet = Packet::new();
+        packet.insert("curve", Channel::Curve(Arc::new(curve))).unwrap();
+        let result = evaluate(graph.node(id).unwrap(), request(4), &Probe(Arc::new(packet))).unwrap();
+        let system = result.particles().unwrap();
+        assert_eq!(system.particles.len(), 48);
+        let mut extremes = (f32::MAX, f32::MIN);
+        for particle in &system.particles {
+            let u = particle.position[0] / 20.0;
+            extremes.0 = extremes.0.min(u);
+            extremes.1 = extremes.1.max(u);
+            assert!((particle.color[0] - 0.5 * (1.0 - u)).abs() < 0.0001);
+            assert_eq!(particle.color[1], 0.0);
+            assert!((particle.color[2] - u).abs() < 0.0001);
+            assert!((particle.color[3] - (0.5 + 0.5 * u) * 0.6).abs() < 0.0001);
+        }
+        assert!(extremes.1 - extremes.0 > 0.5);
+    }
+
+    #[test]
+    fn raster_birth_tint_uses_straight_linear_color_not_premultiplied_twice() {
+        let mut graph = Graph::new();
+        let mut op = NodeOp::particle_emit_default();
+        if let NodeOp::ParticleEmit { source, region, rate, color, .. } = &mut op {
+            *source = ParticleEmitterSource::Raster;
+            *region = [0, 0, 1, 1];
+            *rate = 8;
+            *color = [0.5, 0.5, 0.25, 0.8];
+        }
+        let id = graph.add(op, "Emitter").unwrap();
+        let raster = graph.add(NodeOp::ImageInput, "Raster").unwrap();
+        graph.connect(raster, id, 0).unwrap();
+        let mut packet = Packet::new();
+        packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(Region { x: 0, y: 0, width: 1, height: 1 }, vec![Pixel::from_straight([0.8, 0.4, 0.2, 0.5])]).unwrap())).unwrap();
+        let result = evaluate(graph.node(id).unwrap(), request(1), &Probe(Arc::new(packet))).unwrap();
+        assert_eq!(result.particles().unwrap().particles.len(), 8);
+        for particle in &result.particles().unwrap().particles {
+            for (got, expected) in particle.color.iter().zip([0.4, 0.2, 0.05, 0.4]) { assert!((*got - expected).abs() < 0.0001); }
+        }
+    }
+
+    #[test]
+    fn render_blends_with_input_raster_and_keeps_particles_editable() {
+        let mut graph = Graph::new();
+        let mut op = NodeOp::particle_render_default();
+        if let NodeOp::ParticleRender { mode, operation, .. } = &mut op {
+            *mode = ParticleRenderMode::Points;
+            *operation = MergeOperation::Over;
+        }
+        let id = graph.add(op, "Render").unwrap();
+        let mut system = ParticleSystem::empty("Live");
+        let mut particle = Particle { id: 5, name: "Tint".into(), position: [8.0, 8.0], velocity: [0.0; 2], acceleration: [0.0; 2], size: 1.0, age: 0.0, born: 1.0, lifetime: 100.0, color: [0.0, 0.0, 1.0, 0.5] };
+        // A previous simulation stage may edit any particle attribute.
+        particle.size = 4.0;
+        particle.color[2] = 1.0;
+        system.particles.push(particle);
+        let mut input = Packet::new();
+        input.set_particles(Arc::new(system.clone())).unwrap();
+        input.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request(1).region, vec![Pixel::from_straight([1.0, 0.0, 0.0, 1.0]); 64 * 64]).unwrap())).unwrap();
+        let result = evaluate(graph.node(id).unwrap(), request(1), &Probe(Arc::new(input))).unwrap();
+        assert_eq!(result.particles(), Some(&system));
+        let pixels = &result.raster(RASTER_CHANNEL).unwrap().pixels;
+        assert_eq!(pixels[0].rgba, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(pixels[8 * 64 + 8].rgba, [0.5, 0.0, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn renderer_optional_second_input_and_old_graph_default_blend() {
+        let mut graph = Graph::new();
+        let mut op = NodeOp::particle_render_default();
+        if let NodeOp::ParticleRender { mode, operation, .. } = &mut op {
+            *mode = ParticleRenderMode::Points;
+            *operation = MergeOperation::Behind;
+        }
+        let id = graph.add(op, "Render").unwrap();
+        let particles_node = graph.add(NodeOp::ImageInput, "Particles").unwrap();
+        let raster_node = graph.add(NodeOp::ImageInput, "Raster").unwrap();
+        graph.connect(particles_node, id, 0).unwrap();
+        graph.connect(raster_node, id, 1).unwrap();
+        let mut particles = ParticleSystem::empty("Live");
+        particles.particles.push(Particle { id: 7, name: "P".into(), position: [8.0, 8.0], velocity: [0.0; 2], acceleration: [0.0; 2], size: 2.0, age: 0.0, born: 1.0, lifetime: 100.0, color: [0.0, 0.0, 1.0, 0.5] });
+        let mut state = Packet::new();
+        state.set_particles(Arc::new(particles)).unwrap();
+        let mut background = Packet::new();
+        background.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request(1).region, vec![Pixel::from_straight([1.0, 0.0, 0.0, 1.0]); 64 * 64]).unwrap())).unwrap();
+        let result = evaluate(graph.node(id).unwrap(), request(1), &DualProbe(Arc::new(state), Arc::new(background))).unwrap();
+        assert_eq!(result.raster(RASTER_CHANNEL).unwrap().pixels[8 * 64 + 8].rgba, [1.0, 0.0, 0.0, 1.0]);
+        // Older saved graphs have no operation field and must continue to load.
+        let mut json = serde_json::to_value(NodeOp::particle_render_default()).unwrap();
+        json.as_object_mut().unwrap().remove("operation");
+        let restored: NodeOp = serde_json::from_value(json).unwrap();
+        assert!(matches!(restored, NodeOp::ParticleRender { operation: MergeOperation::Over, .. }));
+    }
+
 }

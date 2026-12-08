@@ -11,3 +11,6 @@ craft-patterns.workspace = true
 rayon = "1"
 composition-core.workspace = true
 composition-node-api.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

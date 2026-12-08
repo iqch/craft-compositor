@@ -205,7 +205,7 @@ pub enum NodeOp {
     Pan { #[serde(default)] zoom_origin: [f32; 2], #[serde(default)] zoom: f32, #[serde(default)] zoom_neutral: f32, #[serde(default, rename = "move")] move_by: [f32; 2] },
     ParticleEmit { source: ParticleEmitterSource, source_name: String, #[serde(default)] system_name: String, rate: u32, seed: u64, speed: f32, direction: f32, spread: f32, lifetime: f32, size: f32, acceleration: [f32; 2], color: [f32; 4], transform: [[f32; 3]; 3], region: [u32; 4], density: ParticleDensity },
     ParticleSimulate { time_step: f32, substeps: u32, acceleration: [f32; 2] },
-    ParticleRender { mode: ParticleRenderMode, size_scale: f32, velocity_scale: f32 },
+    ParticleRender { mode: ParticleRenderMode, size_scale: f32, velocity_scale: f32, #[serde(default = "default_polycurve_blend")] operation: MergeOperation },
     ImageInput,
     /// Named application-host source with independent combined/raster/curve outputs.
     ExternalSource { #[serde(default, skip_serializing_if = "Vec::is_empty")] excluded: Vec<String> },
@@ -290,7 +290,8 @@ impl NodeOp {
             }
         }
         if matches!(self, Self::ParticleEmit { .. }) { return match index { 0 => "Particle system / source".into(), 1 => "Geometry source (optional)".into(), _ => format!("Input {}", index + 1) }; }
-        if matches!(self, Self::ParticleSimulate { .. } | Self::ParticleRender { .. }) { return "Particles".into(); }
+        if matches!(self, Self::ParticleRender { .. }) { return match index { 0 => "Particles / source".into(), 1 => "Background raster (optional)".into(), _ => format!("Input {}", index + 1) }; }
+        if matches!(self, Self::ParticleSimulate { .. }) { return "Particles".into(); }
         if matches!(self, Self::Push { .. }) { return match index { 0 => "Source".into(), 1 => "Fallback".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::Displace { .. }) { return match index { 0 => "Source".into(), 1 => "Vector Field".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::ChannelMath { .. } | Self::RasterMix { .. }) { return match index { 0 => "A".into(), 1 => "B".into(), 2 => "Mask".into(), _ => format!("Input {}", index + 1) }; }
@@ -321,7 +322,7 @@ impl NodeOp {
     pub fn curve_select_default() -> Self { Self::CurveSelect { excluded: Vec::new() } }
     pub fn particle_emit_default() -> Self { Self::ParticleEmit { source: ParticleEmitterSource::Point, source_name: String::new(), system_name: String::new(), rate: 16, seed: 1, speed: 3.0, direction: 0.0, spread: std::f32::consts::FRAC_PI_4, lifetime: 48.0, size: 3.0, acceleration: [0.0, 0.0], color: [1.0, 1.0, 1.0, 1.0], transform: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], region: [0, 0, 64, 64], density: ParticleDensity::Alpha } }
     pub fn particle_simulate_default() -> Self { Self::ParticleSimulate { time_step: 1.0, substeps: 1, acceleration: [0.0, 0.0] } }
-    pub fn particle_render_default() -> Self { Self::ParticleRender { mode: ParticleRenderMode::Circles, size_scale: 1.0, velocity_scale: 1.0 } }
+    pub fn particle_render_default() -> Self { Self::ParticleRender { mode: ParticleRenderMode::Circles, size_scale: 1.0, velocity_scale: 1.0, operation: MergeOperation::Over } }
 
 
     pub fn raster_mix_default() -> Self { Self::RasterMix { mix: 0.5, mask_channel: MaskChannel::Luma, mask_invert: false } }
@@ -415,7 +416,7 @@ impl NodeOp {
             Self::Pull { .. } | Self::Solid { .. } | Self::Pattern { .. } | Self::VectorField { .. } | Self::ImageInput | Self::ExternalSource { .. } | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
             Self::Background { .. } | Self::Checkerboard { .. } => 1,
             Self::ChannelMath { .. } | Self::RasterMix { .. } => 3,
-            Self::ParticleEmit { .. } | Self::Push { .. } | Self::Displace { .. } | Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
+            Self::ParticleEmit { .. } | Self::ParticleRender { .. } | Self::Push { .. } | Self::Displace { .. } | Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
             Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } | Self::SdfMeta { inputs, .. } => *inputs,
             _ => 1,
         }
@@ -823,7 +824,7 @@ impl From<GraphWire> for Graph {
     fn from(mut wire: GraphWire) -> Self {
         let drawing_nodes: HashSet<NodeId> = wire.nodes.iter().filter(|node| matches!(node.op, NodeOp::Ramp { .. })).map(|node| node.id).collect();
         for node in &mut wire.nodes {
-            if matches!(&node.op, NodeOp::PolyCurve { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. }) && node.inputs.len() == 1 {
+            if matches!(&node.op, NodeOp::PolyCurve { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::ParticleRender { .. }) && node.inputs.len() == 1 {
                 node.inputs.push(None);
                 if !node.input_outputs.is_empty() { node.input_outputs.push(0); }
             }
@@ -2354,5 +2355,27 @@ mod curve_select_regressions {
         // Existing scripts whose ExternalSource is a unit object remain readable.
         let old: NodeOp = serde_json::from_value(serde_json::json!({"kind":"external_source"})).unwrap();
         assert!(matches!(old, NodeOp::ExternalSource { excluded } if excluded.is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod particle_render_backward_compatibility {
+    use super::*;
+
+    #[test]
+    fn legacy_one_input_particle_render_gains_optional_raster_socket() {
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::particle_render_default(), "Particles").unwrap();
+        let mut value = serde_json::to_value(&graph).unwrap();
+        let node = value["nodes"].as_array_mut().unwrap().iter_mut().find(|node| node["id"].as_u64() == Some(id)).unwrap();
+        node["inputs"].as_array_mut().unwrap().pop();
+        node["input_outputs"].as_array_mut().unwrap().pop();
+        node["op"].as_object_mut().unwrap().remove("operation");
+        let restored: Graph = serde_json::from_value(value).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.node(id).unwrap().inputs.len(), 2);
+        assert!(restored.node(id).unwrap().inputs[1].is_none());
+        assert_eq!(restored.node(id).unwrap().op.input_name(1), "Background raster (optional)");
+        assert!(matches!(&restored.node(id).unwrap().op, NodeOp::ParticleRender { operation: MergeOperation::Over, .. }));
     }
 }

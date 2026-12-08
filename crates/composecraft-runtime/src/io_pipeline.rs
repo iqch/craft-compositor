@@ -86,9 +86,15 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
                     Ok([*width, *height])
                 }
             }
-            // ParticleRender creates a raster on the project canvas from pure geometry.
-            // Its particle input has no raster dimensions to inherit.
-            NodeOp::ParticleRender { .. } => Ok(project),
+            // ParticleRender inherits dimensions from a connected background raster,
+            // or from the primary input when it carries a raster. Pure particle
+            // channels have no size; in that case use the project canvas.
+            NodeOp::ParticleRender { .. } => {
+                let background = node.inputs.get(1).copied().flatten().or_else(|| node.inputs.first().copied().flatten());
+                if let Some(source) = background {
+                    node_output_size(graph, source, describe_reader, project, frame, context, seen).or(Ok(project))
+                } else { Ok(project) }
+            },
             NodeOp::Read { .. } => describe_reader(node_id),
             NodeOp::Container { .. } | NodeOp::ContainerInput { .. } => Ok(project),
             NodeOp::Solid { .. } | NodeOp::ImageInput | NodeOp::ExternalSource { .. } => Ok(project),
