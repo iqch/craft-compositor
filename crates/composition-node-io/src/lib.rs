@@ -9,6 +9,46 @@ pub struct ExternalSourceKernel;
 /// Passes on native CurveFile bundles without converting them into rasters.
 pub struct CurveSelectKernel;
 
+fn geometry_entries(context: &composition_core::ContextNode, key: &str) -> Vec<(String, serde_json::Value)> {
+    match context.get(key) {
+        Some(serde_json::Value::Object(entries)) => entries.into_iter().collect(),
+        Some(serde_json::Value::Array(names)) => names.into_iter().filter_map(|name| name.as_str().map(|name| (name.to_owned(), serde_json::Value::Null))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn spatial_context(packet: &mut Packet, context: &composition_core::ContextNode) -> Result<(), String> {
+    for (name, value) in geometry_entries(context, "geometry:points") {
+        if name.is_empty() || name.chars().any(char::is_control) { continue; }
+        let point = value.as_array().filter(|coords| coords.len() == 2).and_then(|coords| Some([
+            coords.first()?.as_f64()? as f32, coords.get(1)?.as_f64()? as f32,
+        ])).filter(|point| point.iter().all(|v| v.is_finite())).unwrap_or([0.0, 0.0]);
+        let prefixed = format!("points.{name}");
+        if packet.channel(&prefixed).is_none() { packet.insert(prefixed, Channel::Point(point))?; }
+        if packet.channel(&name).is_none() { packet.insert(name, Channel::Point(point))?; }
+    }
+    for (name, value) in geometry_entries(context, "geometry:frames") {
+        if name.is_empty() || name.chars().any(char::is_control) { continue; }
+        let matrix = value.as_array().filter(|rows| rows.len() == 3).and_then(|rows| {
+            let mut result = [[0.0_f32; 3]; 3];
+            for (row, items) in rows.iter().enumerate() {
+                let items = items.as_array().filter(|items| items.len() == 3)?;
+                for (col, item) in items.iter().enumerate() { result[row][col] = item.as_f64()? as f32; }
+            }
+            result.iter().flatten().all(|n| n.is_finite()).then_some(result)
+        }).unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let prefixed = format!("frames.{name}");
+        if packet.channel(&prefixed).is_none() { packet.insert(prefixed, Channel::Matrix(matrix))?; }
+        if packet.channel(&name).is_none() { packet.insert(name, Channel::Matrix(matrix))?; }
+    }
+    Ok(())
+}
+
+fn add_context_geometry(packet: &mut Packet, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<(), String> {
+    if let Ok(context) = upstream.context_node(request) { spatial_context(packet, &context)?; }
+    Ok(())
+}
+
 impl NodeKernel for ExternalSourceKernel {
     fn output_descriptions(&self, node: &Node) -> Vec<OutputDescription> {
         let native = ChannelDescription { name: NATIVE_CURVES_CHANNEL.into(), contract: ChannelContract::NativeCurves };
@@ -25,6 +65,7 @@ impl NodeKernel for ExternalSourceKernel {
             let files = upstream.external_curves(node.id, request)?.ok_or_else(|| format!("ExternalSource {} has no native curves for frame {}", node.id, request.frame))?;
             let mut packet = Packet::new();
             packet.insert(NATIVE_CURVES_CHANNEL, Channel::NativeCurves(std::sync::Arc::new(composition_core::select_native_curves(&files, excluded))))?;
+            add_context_geometry(&mut packet, request, upstream)?;
             return Ok(packet);
         }
         if output > 2 { return Err(format!("ExternalSource {} has no output {output}", node.id)); }
@@ -36,6 +77,7 @@ impl NodeKernel for ExternalSourceKernel {
             packet.insert(RASTER_CHANNEL, Channel::Raster(image.clone()))?;
             if let Some(Channel::RasterInfo(info)) = source.channel(RASTER_INFO_CHANNEL) { packet.insert(RASTER_INFO_CHANNEL, Channel::RasterInfo(info.clone()))?; }
             packet.inherit_spatial(&source)?;
+            add_context_geometry(&mut packet, request, upstream)?;
             return Ok(packet);
         }
         let mut packet = Packet::new();
@@ -58,6 +100,7 @@ impl NodeKernel for ExternalSourceKernel {
         if packet.channel(RASTER_CHANNEL).is_none() && packet.channel(NATIVE_CURVES_CHANNEL).is_none() {
             return Err(format!("ExternalSource {} provided neither raster nor curves", node.id));
         }
+        add_context_geometry(&mut packet, request, upstream)?;
         Ok(packet)
     }
 }
@@ -180,6 +223,28 @@ impl NodeKernel for WriteKernel {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn geometry_context_provides_named_point_and_matrix_channels_with_fallbacks() {
+        use super::*;
+        use composition_core::ContextNode;
+        use serde_json::json;
+        let context = ContextNode::from_json(8, 8.25, &json!({
+            "geometry:points": {"Hand": [17.0, 21.0], "Missing": [0.0, 0.0]},
+            "geometry:frames": {"Hand": [[0.0, -1.0, 17.0], [1.0, 0.0, 21.0], [0.0, 0.0, 1.0]]},
+        })).unwrap();
+        let mut packet = Packet::new();
+        spatial_context(&mut packet, &context).unwrap();
+        assert_eq!(packet.point("Hand"), Some([17.0, 21.0]));
+        assert_eq!(packet.point("points.Hand"), Some([17.0, 21.0]));
+        assert_eq!(packet.point("Missing"), Some([0.0, 0.0]));
+        assert_eq!(packet.matrix("frames.Hand").unwrap()[0], [0.0, -1.0, 17.0]);
+        let standalone = ContextNode::from_json(1, 1.0, &json!({"geometry:points": ["not_on_host"], "geometry:frames": ["not_on_host"]})).unwrap();
+        let mut placeholders = Packet::new();
+        spatial_context(&mut placeholders, &standalone).unwrap();
+        assert_eq!(placeholders.point("not_on_host"), Some([0.0, 0.0]));
+        assert_eq!(placeholders.matrix("frames.not_on_host"), Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]));
+    }
+
     #[test]
     fn external_source_outputs_keep_curves_and_raster_independent() {
         use super::*;

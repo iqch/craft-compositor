@@ -9,3 +9,4 @@ description = "Independent Read, Write, Viewer and output kernels"
 craft-nurbs.workspace = true
 composition-core.workspace = true
 composition-node-api.workspace = true
+serde_json.workspace = true

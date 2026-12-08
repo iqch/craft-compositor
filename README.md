@@ -1,3 +1,6 @@
+
+**Named geometry Context (CORE-R43 source candidate):** [Point/Matrix channels and native NURBS contract](docs/geometry-context.md).
+
 # CORE-R26 — Merge alpha, On Top и ChannelMath (candidate)
 
 См. [контракт ChannelMath и Merge](docs/channel-math-and-merge-r26.md). Новая нода 3-input ChannelMath и операции Multiply/On Top требуют Cargo-проверки, публикации общей библиотеки и обновления потребителей.

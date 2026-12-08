@@ -126,16 +126,33 @@ pub fn coerce_parameter(source: &Value, target: &Value) -> Option<Value> {
     }
 }
 
+fn context_child(value: &Value, path: &str) -> Option<Value> {
+    if path.is_empty() { return Some(value.clone()); }
+    if let Some(suffix) = path.strip_prefix('[') {
+        let (index, rest) = suffix.split_once(']')?;
+        let index = index.parse::<usize>().ok()?;
+        return context_child(value.as_array()?.get(index)?, rest);
+    }
+    let suffix = path.strip_prefix('.')?;
+    if let Value::Object(fields) = value {
+        if let Some(exact) = fields.get(suffix) { return Some(exact.clone()); }
+        for (at, separator) in suffix.char_indices().rev() {
+            if separator != '.' && separator != '[' { continue; }
+            if let Some(child) = fields.get(&suffix[..at]) { return context_child(child, &suffix[at..]); }
+        }
+        return None;
+    }
+    let position = match suffix { "x" | "red" | "r" => 0, "y" | "green" | "g" => 1, "z" | "blue" | "b" => 2, "w" | "alpha" | "a" => 3, _ => return None };
+    value.as_array()?.get(position).cloned()
+}
+
 pub fn context_value(context: &ContextNode, path: &str) -> Option<Value> {
-    if let Some((name, tail)) = path.split_once('[') {
-        let index = tail.strip_suffix(']')?.parse::<usize>().ok()?;
-        return context.get(name)?.as_array()?.get(index).cloned();
+    if let Some(exact) = context.get(path) { return Some(exact); }
+    for (at, separator) in path.char_indices().rev() {
+        if separator != '.' && separator != '[' { continue; }
+        if let Some(value) = context.get(&path[..at]) { return context_child(&value, &path[at..]); }
     }
-    if let Some((name, component)) = path.rsplit_once('.') {
-        let index = match component { "x" | "red" | "r" => 0, "y" | "green" | "g" => 1, "z" | "blue" | "b" => 2, "w" | "alpha" | "a" => 3, _ => return context.get(path) };
-        return context.get(name).and_then(|value| value.as_array().and_then(|a| a.get(index)).cloned());
-    }
-    context.get(path)
+    None
 }
 
 struct Resolver<'a> {
@@ -343,6 +360,17 @@ impl Graph {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn nested_geometry_context_bindings() {
+        let context = ContextNode::from_json(20, 20.5, &json!({
+            "geometry:points": {"L2.Hand": [31.0, 42.0]},
+            "geometry:frames": {"Hand": [[1.0, 0.0, 31.0], [0.0, 1.0, 42.0], [0.0, 0.0, 1.0]]},
+        })).unwrap();
+        assert_eq!(super::context_value(&context, "geometry:points.L2.Hand.x"), Some(json!(31.0)));
+        assert_eq!(super::context_value(&context, "geometry:points.L2.Hand[1]"), Some(json!(42.0)));
+        assert_eq!(super::context_value(&context, "geometry:frames.Hand[0][2]"), Some(json!(31.0)));
+    }
+
     #[test]
     fn key_bound_parameter_writes_source_splines_atomically() {
         use serde_json::json;
