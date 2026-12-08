@@ -1,3 +1,7 @@
+## R56 — Packet-preserving particles, DataFilter/DataMerge/Point (candidate)
+
+Particle Emit and Particle Simulate pass through all input packet channels including raster pixels and metadata; Particle Render uses the configured fallback dimensions when no raster is available. DataFilter inspects and removes selected channels, DataMerge combines multiple input packets with later inputs replacing matching name/type, and Point creates or updates named position+RGBA channels. See [R56 progress](docs/progress/2026-12-09-r56-packet-data-nodes.md). Rust/Cargo verification pending.
+
 ## CORE-R53 — Particle Render canvas regression fix
 
 Restore project-canvas sizing for particle-only graphs with Apply to input enabled. Connected background rasters still supply their dimensions; Apply to input disabled retains the configured fallback canvas. Regression tests cover all three cases. Rust test validation pending.

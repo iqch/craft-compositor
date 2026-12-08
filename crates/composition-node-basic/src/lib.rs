@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod data_nodes;
+
 use composition_core::{FitAlign, FitBorderMode, FitMode, InterpolationMode, Node, NodeOp, Pixel};
 use composition_node_api::{
     packet_size, raster_output, Channel, ChannelContract, DirtyStamp, NodeKernel, OutputDescription, Packet, Raster, RasterFormat,
@@ -289,6 +291,11 @@ impl NodeKernel for BasicKernel {
         node.outputs.iter().enumerate().map(|(index, port)| {
             let mut description = if matches!(&node.op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. }) { OutputDescription { name: port.name.clone(), channels: vec![composition_node_api::ChannelDescription { name: composition_node_api::PARTICLES_CHANNEL.into(), contract: ChannelContract::Particles }] } } else if index == 1 && matches!(&node.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) { OutputDescription { name: port.name.clone(), channels: Vec::new() } } else { raster_output(&port.name, format.clone()) };
             if matches!(&node.op, NodeOp::ParticleRender { .. }) { description.channels.push(composition_node_api::ChannelDescription { name: composition_node_api::PARTICLES_CHANNEL.into(), contract: ChannelContract::Particles }); }
+            if let NodeOp::Point { points } = &node.op {
+                for point in points {
+                    description.channels.push(composition_node_api::ChannelDescription { name: point.name.clone(), contract: ChannelContract::PointRgba });
+                }
+            }
             let channel = match &node.op {
                 NodeOp::PolyCurve { .. } => Some((composition_node_api::CURVE_CHANNEL, ChannelContract::Curve)),
                 NodeOp::SdfMeta { .. } if index == 1 => Some((composition_node_api::CURVES_CHANNEL, ChannelContract::Curves)),
@@ -305,6 +312,7 @@ impl NodeKernel for BasicKernel {
 
     fn evaluate(&self, node: &Node, output: usize, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
         if matches!(&node.op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. } | NodeOp::ParticleRender { .. }) { return particles::evaluate(node, request, upstream); }
+        if matches!(&node.op, NodeOp::DataFilter { .. } | NodeOp::DataMerge { .. } | NodeOp::Point { .. }) { return data_nodes::evaluate(node, request, upstream); }
         if matches!(&node.op, NodeOp::PolyCurve { .. }) && output == 1 { return drawing::curve_data(node, request, upstream); }
         if matches!(&node.op, NodeOp::SdfMeta { .. } | NodeOp::CurveRegion { .. }) { return curve_fields::evaluate(node, output, request, upstream); }
         if output != 0 && !matches!(&node.op, NodeOp::Placeholder { .. }) {

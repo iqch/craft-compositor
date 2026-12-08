@@ -579,7 +579,7 @@ impl PacketExecutor {
             if format.dimensions.is_none() { return Err(format!("Raster FX {} source has no raster dimensions", instance.id)); }
             format.validate()?;
             let mut description = raster_output(instance.outputs.first().map_or("raster", |port| port.name.as_str()), format);
-            description.channels.extend(inherited.channels.iter().filter(|item| matches!(item.contract, ChannelContract::Point | ChannelContract::Matrix)).cloned());
+            description.channels.extend(inherited.channels.iter().filter(|item| matches!(item.contract, ChannelContract::Point | ChannelContract::PointRgba | ChannelContract::Matrix)).cloned());
             descriptions = vec![description];
         } else if matches!(&instance.op, NodeOp::Merge { .. } | NodeOp::Over) {
             let transient = matches!(&instance.op, NodeOp::Merge { operation: composition_core::MergeOperation::Transient, .. });

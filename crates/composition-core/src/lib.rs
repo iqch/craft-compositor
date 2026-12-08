@@ -177,6 +177,17 @@ pub enum ParticleDensity { Alpha, Luminance }
 #[serde(rename_all = "snake_case")]
 pub enum ParticleRenderMode { Points, Circles, Streaks }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NamedPoint {
+    pub name: String,
+    pub position: [f32; 2],
+    #[serde(default = "default_point_color")]
+    pub rgba: [f32; 4],
+}
+fn default_point_color() -> [f32; 4] { [1.0; 4] }
+
+
+fn default_data_merge_inputs() -> usize { 2 }
 fn default_color_pivot() -> f32 { 0.18 }
 fn default_color_zone_gain() -> [f32; 3] { [1.0; 3] }
 fn default_color_saturation() -> f32 { 1.0 }
@@ -207,6 +218,9 @@ pub enum NodeOp {
     Pan { #[serde(default)] zoom_origin: [f32; 2], #[serde(default)] zoom: f32, #[serde(default)] zoom_neutral: f32, #[serde(default, rename = "move")] move_by: [f32; 2] },
     ParticleEmit { source: ParticleEmitterSource, source_name: String, #[serde(default)] system_name: String, rate: u32, seed: u64, speed: f32, direction: f32, spread: f32, lifetime: f32, size: f32, acceleration: [f32; 2], color: [f32; 4], transform: [[f32; 3]; 3], region: [u32; 4], density: ParticleDensity },
     ParticleSimulate { time_step: f32, substeps: u32, acceleration: [f32; 2] },
+    DataFilter { #[serde(default)] excluded: Vec<String> },
+    DataMerge { #[serde(default = "default_data_merge_inputs")] inputs: usize },
+    Point { #[serde(default)] points: Vec<NamedPoint> },
     ParticleRender { mode: ParticleRenderMode, size_scale: f32, velocity_scale: f32, #[serde(default = "default_polycurve_blend")] operation: MergeOperation, #[serde(default = "default_enabled")] apply_to_input: bool, #[serde(default = "default_particle_width")] fallback_width: u32, #[serde(default = "default_particle_height")] fallback_height: u32 },
     ImageInput,
     /// Named application-host source with independent combined/raster/curve outputs.
@@ -293,7 +307,8 @@ impl NodeOp {
         }
         if matches!(self, Self::ParticleEmit { .. }) { return match index { 0 => "Particle system / source".into(), 1 => "Geometry source (optional)".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::ParticleRender { .. }) { return match index { 0 => "Particles / source".into(), 1 => "Background raster (optional)".into(), _ => format!("Input {}", index + 1) }; }
-        if matches!(self, Self::ParticleSimulate { .. }) { return "Particles".into(); }
+        if matches!(self, Self::ParticleSimulate { .. }) { return "Source".into(); }
+        if matches!(self, Self::DataMerge { .. }) { return format!("Input {}", index + 1); }
         if matches!(self, Self::Push { .. }) { return match index { 0 => "Source".into(), 1 => "Fallback".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::Displace { .. }) { return match index { 0 => "Source".into(), 1 => "Vector Field".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::ChannelMath { .. } | Self::RasterMix { .. }) { return match index { 0 => "A".into(), 1 => "B".into(), 2 => "Mask".into(), _ => format!("Input {}", index + 1) }; }
@@ -324,6 +339,9 @@ impl NodeOp {
     pub fn curve_select_default() -> Self { Self::CurveSelect { excluded: Vec::new() } }
     pub fn particle_emit_default() -> Self { Self::ParticleEmit { source: ParticleEmitterSource::Point, source_name: String::new(), system_name: String::new(), rate: 16, seed: 1, speed: 3.0, direction: 0.0, spread: std::f32::consts::FRAC_PI_4, lifetime: 48.0, size: 3.0, acceleration: [0.0, 0.0], color: [1.0, 1.0, 1.0, 1.0], transform: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], region: [0, 0, 64, 64], density: ParticleDensity::Alpha } }
     pub fn particle_simulate_default() -> Self { Self::ParticleSimulate { time_step: 1.0, substeps: 1, acceleration: [0.0, 0.0] } }
+    pub fn data_filter_default() -> Self { Self::DataFilter { excluded: Vec::new() } }
+    pub fn data_merge_default() -> Self { Self::DataMerge { inputs: 2 } }
+    pub fn point_default() -> Self { Self::Point { points: vec![NamedPoint { name: "point".into(), position: [0.0; 2], rgba: [1.0; 4] }] } }
     pub fn particle_render_default() -> Self { Self::ParticleRender { mode: ParticleRenderMode::Circles, size_scale: 1.0, velocity_scale: 1.0, operation: MergeOperation::Over, apply_to_input: true, fallback_width: 1920, fallback_height: 1080 } }
 
 
@@ -418,6 +436,7 @@ impl NodeOp {
             Self::Pull { .. } | Self::Solid { .. } | Self::Pattern { .. } | Self::VectorField { .. } | Self::ImageInput | Self::ExternalSource { .. } | Self::Read { .. } | Self::ContainerInput { .. } | Self::AnimCurve { .. } => 0,
             Self::Background { .. } | Self::Checkerboard { .. } => 1,
             Self::ChannelMath { .. } | Self::RasterMix { .. } => 3,
+            Self::DataMerge { inputs } => *inputs,
             Self::ParticleEmit { .. } | Self::ParticleRender { .. } | Self::Push { .. } | Self::Displace { .. } | Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
             Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } | Self::SdfMeta { inputs, .. } => *inputs,
             _ => 1,
@@ -427,9 +446,16 @@ impl NodeOp {
     fn validate(&self) -> Result<(), Error> {
         if let Some(options) = self.generator_options() { options.validate().map_err(Error::Invalid)?; }
         match self {
-            Self::ExternalSource { excluded } | Self::CurveSelect { excluded } => {
+            Self::ExternalSource { excluded } | Self::CurveSelect { excluded } | Self::DataFilter { excluded } => {
                 if excluded.len() > 1024 || excluded.iter().any(|name| name.is_empty() || name.len() > 4096 || name.chars().any(char::is_control)) {
                     return Err(Error::Invalid("native curve selection exceeds limits or has invalid names".into()));
+                }
+            }
+            Self::DataMerge { inputs } if !(2..=32).contains(inputs) => return Err(Error::Invalid("DataMerge input count must be 2..32".into())),
+            Self::Point { points } => {
+                let mut names = HashSet::new();
+                if points.len() > 256 || points.iter().any(|point| point.name.is_empty() || point.name.chars().any(char::is_control) || !names.insert(&point.name) || point.position.iter().chain(point.rgba.iter()).any(|v| !v.is_finite())) {
+                    return Err(Error::Invalid("Point requires unique names and finite positions/colors".into()));
                 }
             }
             Self::Push { max_frames, .. } if !(1..=512).contains(max_frames) => {
@@ -593,6 +619,10 @@ pub struct ReferenceOrigin {
 }
 
 fn ensure_drawing_output(op: &NodeOp, outputs: &mut Vec<OutputPort>) {
+    if matches!(op, NodeOp::DataFilter { .. } | NodeOp::DataMerge { .. } | NodeOp::Point { .. }) {
+        *outputs = vec![OutputPort { name: "data".into(), kind: OutputKind::Image }];
+        return;
+    }
     if matches!(op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. }) {
         *outputs = vec![OutputPort { name: "particles".into(), kind: OutputKind::Geometry }];
         return;
@@ -925,10 +955,10 @@ impl Graph {
         op.validate()?;
         let node = self.nodes.iter_mut().find(|node| node.id == id).ok_or(Error::MissingNode(id))?;
         if op.input_count() != node.inputs.len() {
-            if matches!((&node.op, &op), (NodeOp::SdfMeta { .. }, NodeOp::SdfMeta { .. })) {
+            if matches!((&node.op, &op), (NodeOp::SdfMeta { .. }, NodeOp::SdfMeta { .. }) | (NodeOp::DataMerge { .. }, NodeOp::DataMerge { .. })) {
                 node.inputs.resize(op.input_count(), None);
                 node.input_outputs.resize(op.input_count(), 0);
-                node.animation.remove("weights");
+                if matches!(&op, NodeOp::SdfMeta { .. }) { node.animation.remove("weights"); }
             } else { return Err(Error::Invalid("new operation has a different input count".into())); }
         }
         if matches!(node.op, NodeOp::ExternalSource { .. }) && !matches!(op, NodeOp::ExternalSource { .. }) {
@@ -2388,5 +2418,28 @@ mod particle_render_backward_compatibility {
         assert!(restored.node(id).unwrap().inputs[1].is_none());
         assert_eq!(restored.node(id).unwrap().op.input_name(1), "Background raster (optional)");
         assert!(matches!(&restored.node(id).unwrap().op, NodeOp::ParticleRender { operation: MergeOperation::Over, .. }));
+    }
+}
+
+#[cfg(test)]
+mod data_node_revision_tests {
+    use super::*;
+
+    #[test]
+    fn data_merge_resizes_inputs_and_serializes() {
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::data_merge_default(), "DataMerge").unwrap();
+        graph.set_op(id, NodeOp::DataMerge { inputs: 4 }).unwrap();
+        assert_eq!(graph.node(id).unwrap().inputs.len(), 4);
+        let restored: Graph = serde_json::from_str(&serde_json::to_string(&graph).unwrap()).unwrap();
+        assert_eq!(restored.node(id).unwrap().inputs.len(), 4);
+    }
+
+    #[test]
+    fn named_points_store_rgba_and_validate_unique_names() {
+        let point = NodeOp::point_default();
+        assert!(point.validate().is_ok());
+        let restored: NodeOp = serde_json::from_str(&serde_json::to_string(&point).unwrap()).unwrap();
+        assert!(matches!(restored, NodeOp::Point { points } if points.len() == 1 && points[0].rgba == [1.0; 4]));
     }
 }

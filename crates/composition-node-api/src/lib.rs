@@ -47,6 +47,7 @@ pub enum ChannelContract {
     Static,
     Int2,
     Point,
+    PointRgba,
     Matrix,
     Particles,
     Animated,
@@ -63,7 +64,7 @@ impl ChannelContract {
             Self::Ramp => Some("ramp"),
             Self::Static => Some("static"),
             Self::Int2 => Some("int2"),
-            Self::Point => Some("point"),
+            Self::Point | Self::PointRgba => Some("point"),
             Self::Matrix => Some("matrix"),
             Self::Particles => Some("particles"),
             Self::Animated => Some("animated"),
@@ -205,6 +206,7 @@ pub enum Channel {
     Static(Value),
     Int2([i32; 2]),
     Point([f32; 2]),
+    PointRgba { position: [f32; 2], rgba: [f32; 4] },
     Matrix([[f32; 3]; 3]),
     Particles(Arc<ParticleSystem>),
     Animated(Arc<AnimatedParameter>),
@@ -232,6 +234,7 @@ impl Packet {
         }
         match &channel {
             Channel::Point(value) if value.iter().any(|v| !v.is_finite()) => return Err(format!("point channel {name} must be finite")),
+            Channel::PointRgba { position, rgba } if position.iter().chain(rgba.iter()).any(|v| !v.is_finite()) => return Err(format!("colored point channel {name} must be finite")),
             Channel::Matrix(value) if value.iter().flatten().any(|v| !v.is_finite()) => return Err(format!("matrix channel {name} must be finite")),
             Channel::Particles(value) => value.validate()?,
             _ => {},
@@ -248,8 +251,18 @@ impl Packet {
         &self.channels
     }
 
+    pub fn upsert(&mut self, name: impl Into<String>, channel: Channel) -> Result<(), String> {
+        let name = name.into();
+        let previous = self.channels.remove(&name);
+        if let Err(error) = self.insert(name.clone(), channel) {
+            if let Some(value) = previous { self.channels.insert(name, value); }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn point(&self, name: &str) -> Option<[f32; 2]> {
-        match self.channel(name) { Some(Channel::Point(point)) => Some(*point), _ => None }
+        match self.channel(name) { Some(Channel::Point(point)) => Some(*point), Some(Channel::PointRgba { position, .. }) => Some(*position), _ => None }
     }
 
     pub fn set_particles(&mut self, system: Arc<ParticleSystem>) -> Result<(), String> {
@@ -268,7 +281,7 @@ impl Packet {
 
     pub fn inherit_spatial(&mut self, upstream: &Packet) -> Result<(), String> {
         for (name, channel) in upstream.channels() {
-            if matches!(channel, Channel::Point(_) | Channel::Matrix(_) | Channel::Particles(_)) && !self.channels.contains_key(name) {
+            if matches!(channel, Channel::Point(_) | Channel::PointRgba { .. } | Channel::Matrix(_) | Channel::Particles(_)) && !self.channels.contains_key(name) {
                 self.insert(name.clone(), channel.clone())?;
             }
         }
@@ -321,6 +334,7 @@ impl Packet {
                 Channel::Static(value) => value.to_string().len(),
                 Channel::Int2(_) => std::mem::size_of::<[i32; 2]>(),
                 Channel::Point(_) => std::mem::size_of::<[f32; 2]>(),
+                Channel::PointRgba { .. } => std::mem::size_of::<[f32; 6]>(),
                 Channel::Matrix(_) => std::mem::size_of::<[[f32; 3]; 3]>(),
                 Channel::Particles(value) => std::mem::size_of::<ParticleSystem>().saturating_add(value.name.len()).saturating_add(value.particles.len().saturating_mul(std::mem::size_of::<Particle>())).saturating_add(value.particles.iter().map(|particle| particle.name.len()).sum::<usize>()),
                 Channel::Animated(value) => value.samples.iter().map(|(_, item)| item.to_string().len() + 4).sum(),

@@ -90,12 +90,33 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
                 let fallback = [(*fallback_width).max(1), (*fallback_height).max(1)];
                 if !apply_to_input { return Ok(fallback); }
                 if let Some(source) = node.inputs.get(1).copied().flatten() {
-                    return node_output_size(graph, source, describe_reader, project, frame, context, seen).or(Ok(project));
+                    return node_output_size(graph, source, describe_reader, project, frame, context, seen).or(Ok(fallback));
                 }
                 if let Some(source) = node.inputs.first().copied().flatten() {
-                    return node_output_size(graph, source, describe_reader, project, frame, context, seen).or(Ok(project));
+                    return node_output_size(graph, source, describe_reader, project, frame, context, seen).or(Ok(fallback));
                 }
-                Ok(project)
+                Ok(fallback)
+            },
+            NodeOp::DataFilter { excluded } if excluded.iter().any(|name| name == "raster" || name == "RGBA") => Err("DataFilter removed the raster".into()),
+            NodeOp::ParticleEmit { .. } => {
+                let mut result = Err("no raster input".into());
+                for (index, source) in node.inputs.iter().enumerate() {
+                    let Some(source) = source else { continue; };
+                    let output = node.input_outputs.get(index).copied().unwrap_or(0);
+                    let raster_capable = graph.node(*source).and_then(|producer| producer.outputs.get(output)).is_some_and(|port| matches!(port.kind, composition_core::OutputKind::Image | composition_core::OutputKind::RgbaImage));
+                    if raster_capable {
+                        if let Ok(size) = node_output_size(graph, *source, describe_reader, project, frame, context, seen) { result = Ok(size); break; }
+                    }
+                }
+                result
+            },
+            NodeOp::ParticleSimulate { .. } | NodeOp::Point { .. } | NodeOp::DataFilter { .. } => {
+                if let Some(source) = node.inputs.first().copied().flatten() { node_output_size(graph, source, describe_reader, project, frame, context, seen) } else { Err("no raster input".into()) }
+            },
+            NodeOp::DataMerge { .. } => {
+                let mut result = Err("no raster in DataMerge".into());
+                for source in node.inputs.iter().flatten() { if let Ok(size) = node_output_size(graph, *source, describe_reader, project, frame, context, seen) { result = Ok(size); } }
+                result
             },
             NodeOp::Read { .. } => describe_reader(node_id),
             NodeOp::Container { .. } | NodeOp::ContainerInput { .. } => Ok(project),
@@ -246,7 +267,9 @@ mod tests {
         }
         let emitter = graph.add(emitter_op, "Particle Emit").unwrap();
         graph.connect_output(curve, 1, emitter, 1).unwrap();
-        let renderer = graph.add(NodeOp::particle_render_default(), "Particle Render").unwrap();
+        let mut render_op = NodeOp::particle_render_default();
+        if let NodeOp::ParticleRender { fallback_width, fallback_height, .. } = &mut render_op { *fallback_width = 640; *fallback_height = 360; }
+        let renderer = graph.add(render_op, "Particle Render").unwrap();
         graph.connect(emitter, renderer, 0).unwrap();
         let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
         graph.connect(renderer, viewer, 0).unwrap();
@@ -292,20 +315,20 @@ mod tests {
         let (executor, prepared) = executor(&graph, &settings, viewer, 1, ExecutionContext::Preview).unwrap();
         let packet = executor.request_data_frame(sim, 0, 1).unwrap();
         assert_eq!(packet.particles().unwrap().particles.len(), 10);
-        assert!(packet.channel(RASTER_CHANNEL).is_none());
+        assert!(packet.channel(RASTER_CHANNEL).is_some(), "simulate must preserve upstream raster");
         let frame = display(executor.as_ref(), &graph, viewer, 1, prepared.as_ref()).unwrap();
         assert_eq!((frame.width, frame.height), (64, 48));
         assert!(frame.pixels.iter().any(|pixel| pixel.rgba[3] > 0.0));
     }
 
     #[test]
-    fn particle_render_preserves_project_size_when_particle_source_has_no_raster() {
+    fn particle_render_uses_fallback_size_when_particle_source_has_no_raster() {
         let mut graph = Graph::new();
         let emitter = graph.add(NodeOp::particle_emit_default(), "Particles").unwrap();
         let render = graph.add(NodeOp::particle_render_default(), "Particle Render").unwrap();
         graph.connect(emitter, render, 0).unwrap();
         let settings = ProjectSettings { width: 320, height: 240, ..Default::default() };
-        assert_eq!(raster_dimensions(&graph, &settings, render, 1).unwrap(), [320, 240]);
+        assert_eq!(raster_dimensions(&graph, &settings, render, 1).unwrap(), [1920, 1080]);
     }
 
     #[test]
@@ -918,5 +941,24 @@ mod drawing_pipeline_tests {
         let full = exec.request_frame(ramp, 0, 1, Region { x: 0, y: 0, width: 8, height: 4 }).unwrap();
         let tile = exec.request_frame(ramp, 0, 1, Region { x: 4, y: 2, width: 4, height: 1 }).unwrap();
         assert_eq!(&full.raster(RASTER_CHANNEL).unwrap().pixels[20..24], &tile.raster(RASTER_CHANNEL).unwrap().pixels[..]);
+    }
+}
+
+#[cfg(test)]
+mod data_fallback_revision_tests {
+    use super::*;
+
+    #[test]
+    fn particle_only_input_uses_configured_fallback_even_with_apply_enabled() {
+        let mut graph = Graph::new();
+        let emit = graph.add(NodeOp::particle_emit_default(), "Emit").unwrap();
+        let mut op = NodeOp::particle_render_default();
+        if let NodeOp::ParticleRender { fallback_width, fallback_height, apply_to_input, .. } = &mut op {
+            *fallback_width = 17; *fallback_height = 9; *apply_to_input = true;
+        }
+        let render = graph.add(op, "Particle Render").unwrap();
+        graph.connect(emit, render, 0).unwrap();
+        let settings = ProjectSettings { width: 320, height: 240, ..Default::default() };
+        assert_eq!(raster_dimensions(&graph, &settings, render, 1).unwrap(), [17, 9]);
     }
 }

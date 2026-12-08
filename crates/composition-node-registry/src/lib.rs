@@ -44,7 +44,7 @@ impl NodeRegistry {
         for kind in ["read", "image_input", "container_input"] {
             registry.register(kind, Arc::clone(&read));
         }
-        for kind in ["background", "checkerboard", "pattern", "vector_field", "displace", "solid", "fit", "crop", "shape", "ramp", "poly_curve", "curve_region", "sdf_meta", "placeholder", "container", "particle_emit", "particle_simulate", "particle_render"] {
+        for kind in ["background", "checkerboard", "pattern", "vector_field", "displace", "solid", "fit", "crop", "shape", "ramp", "poly_curve", "curve_region", "sdf_meta", "placeholder", "container", "particle_emit", "particle_simulate", "particle_render", "data_filter", "data_merge", "point"] {
             registry.register(kind, Arc::clone(&basic));
         }
         registry.register("external_source", Arc::new(ExternalSourceKernel));
@@ -129,6 +129,9 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::FourPoints { .. } => "four_points",
         NodeOp::Symmetry { .. } => "symmetry",
         NodeOp::Line { .. } => "line",
+        NodeOp::DataFilter { .. } => "data_filter",
+        NodeOp::DataMerge { .. } => "data_merge",
+        NodeOp::Point { .. } => "point",
         NodeOp::ParticleEmit { .. } => "particle_emit",
         NodeOp::ParticleSimulate { .. } => "particle_simulate",
         NodeOp::ParticleRender { .. } => "particle_render",
