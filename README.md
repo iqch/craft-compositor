@@ -1,3 +1,11 @@
+## CORE-R53 — Particle Render canvas regression fix
+
+Restore project-canvas sizing for particle-only graphs with Apply to input enabled. Connected background rasters still supply their dimensions; Apply to input disabled retains the configured fallback canvas. Regression tests cover all three cases. Rust test validation pending.
+
+## CORE-R52 — Particle Render source and fallback
+
+See [R52 progress](docs/progress/2026-12-08-core-r52-particle-render-source.md).
+
 ## CORE-R51 — Particle feedback and Viewer ROI fix
 
 Particle Emit/Simulate no longer relay sampled 1×1 raster pixels as full output. Geometry/particles retain their full data, while Particle Render creates a raster over the real requested ROI. This fixes Viewer errors with the feedback chain through Push/Pull and Transient Merge, without changing fallback initialization or the input graph. See [particle nodes](docs/particles.md). Full Cargo verification remains pending.

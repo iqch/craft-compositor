@@ -86,14 +86,16 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
                     Ok([*width, *height])
                 }
             }
-            // ParticleRender inherits dimensions from a connected background raster,
-            // or from the primary input when it carries a raster. Pure particle
-            // channels have no size; in that case use the project canvas.
-            NodeOp::ParticleRender { .. } => {
-                let background = node.inputs.get(1).copied().flatten().or_else(|| node.inputs.first().copied().flatten());
-                if let Some(source) = background {
-                    node_output_size(graph, source, describe_reader, project, frame, context, seen).or(Ok(project))
-                } else { Ok(project) }
+            NodeOp::ParticleRender { apply_to_input, fallback_width, fallback_height, .. } => {
+                let fallback = [(*fallback_width).max(1), (*fallback_height).max(1)];
+                if !apply_to_input { return Ok(fallback); }
+                if let Some(source) = node.inputs.get(1).copied().flatten() {
+                    return node_output_size(graph, source, describe_reader, project, frame, context, seen).or(Ok(project));
+                }
+                if let Some(source) = node.inputs.first().copied().flatten() {
+                    return node_output_size(graph, source, describe_reader, project, frame, context, seen).or(Ok(project));
+                }
+                Ok(project)
             },
             NodeOp::Read { .. } => describe_reader(node_id),
             NodeOp::Container { .. } | NodeOp::ContainerInput { .. } => Ok(project),
@@ -294,6 +296,41 @@ mod tests {
         let frame = display(executor.as_ref(), &graph, viewer, 1, prepared.as_ref()).unwrap();
         assert_eq!((frame.width, frame.height), (64, 48));
         assert!(frame.pixels.iter().any(|pixel| pixel.rgba[3] > 0.0));
+    }
+
+    #[test]
+    fn particle_render_preserves_project_size_when_particle_source_has_no_raster() {
+        let mut graph = Graph::new();
+        let emitter = graph.add(NodeOp::particle_emit_default(), "Particles").unwrap();
+        let render = graph.add(NodeOp::particle_render_default(), "Particle Render").unwrap();
+        graph.connect(emitter, render, 0).unwrap();
+        let settings = ProjectSettings { width: 320, height: 240, ..Default::default() };
+        assert_eq!(raster_dimensions(&graph, &settings, render, 1).unwrap(), [320, 240]);
+    }
+
+    #[test]
+    fn particle_render_uses_connected_background_or_explicit_transparent_fallback() {
+        let mut graph = Graph::new();
+        let emitter = graph.add(NodeOp::particle_emit_default(), "Particles").unwrap();
+        let background = graph.add(NodeOp::Background { rgba: [0.0; 4], width: 80, height: 45 }, "Background").unwrap();
+        let mut render_op = NodeOp::particle_render_default();
+        if let NodeOp::ParticleRender { fallback_width, fallback_height, .. } = &mut render_op {
+            *fallback_width = 120;
+            *fallback_height = 75;
+        }
+        let render = graph.add(render_op, "Particle Render").unwrap();
+        graph.connect(emitter, render, 0).unwrap();
+        graph.connect(background, render, 1).unwrap();
+        let settings = ProjectSettings { width: 320, height: 240, ..Default::default() };
+        assert_eq!(raster_dimensions(&graph, &settings, render, 1).unwrap(), [80, 45]);
+        let mut transparent_op = NodeOp::particle_render_default();
+        if let NodeOp::ParticleRender { apply_to_input, fallback_width, fallback_height, .. } = &mut transparent_op {
+            *apply_to_input = false;
+            *fallback_width = 120;
+            *fallback_height = 75;
+        }
+        graph.set_op(render, transparent_op).unwrap();
+        assert_eq!(raster_dimensions(&graph, &settings, render, 1).unwrap(), [120, 75]);
     }
 
     #[test]

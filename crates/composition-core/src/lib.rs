@@ -181,6 +181,8 @@ fn default_color_pivot() -> f32 { 0.18 }
 fn default_color_zone_gain() -> [f32; 3] { [1.0; 3] }
 fn default_color_saturation() -> f32 { 1.0 }
 fn default_enabled() -> bool { true }
+fn default_particle_width() -> u32 { 1920 }
+fn default_particle_height() -> u32 { 1080 }
 fn default_polycurve_blend() -> MergeOperation { MergeOperation::Over }
 
 fn default_fit_border() -> FitBorderMode { FitBorderMode::Color }
@@ -205,7 +207,7 @@ pub enum NodeOp {
     Pan { #[serde(default)] zoom_origin: [f32; 2], #[serde(default)] zoom: f32, #[serde(default)] zoom_neutral: f32, #[serde(default, rename = "move")] move_by: [f32; 2] },
     ParticleEmit { source: ParticleEmitterSource, source_name: String, #[serde(default)] system_name: String, rate: u32, seed: u64, speed: f32, direction: f32, spread: f32, lifetime: f32, size: f32, acceleration: [f32; 2], color: [f32; 4], transform: [[f32; 3]; 3], region: [u32; 4], density: ParticleDensity },
     ParticleSimulate { time_step: f32, substeps: u32, acceleration: [f32; 2] },
-    ParticleRender { mode: ParticleRenderMode, size_scale: f32, velocity_scale: f32, #[serde(default = "default_polycurve_blend")] operation: MergeOperation },
+    ParticleRender { mode: ParticleRenderMode, size_scale: f32, velocity_scale: f32, #[serde(default = "default_polycurve_blend")] operation: MergeOperation, #[serde(default = "default_enabled")] apply_to_input: bool, #[serde(default = "default_particle_width")] fallback_width: u32, #[serde(default = "default_particle_height")] fallback_height: u32 },
     ImageInput,
     /// Named application-host source with independent combined/raster/curve outputs.
     ExternalSource { #[serde(default, skip_serializing_if = "Vec::is_empty")] excluded: Vec<String> },
@@ -322,7 +324,7 @@ impl NodeOp {
     pub fn curve_select_default() -> Self { Self::CurveSelect { excluded: Vec::new() } }
     pub fn particle_emit_default() -> Self { Self::ParticleEmit { source: ParticleEmitterSource::Point, source_name: String::new(), system_name: String::new(), rate: 16, seed: 1, speed: 3.0, direction: 0.0, spread: std::f32::consts::FRAC_PI_4, lifetime: 48.0, size: 3.0, acceleration: [0.0, 0.0], color: [1.0, 1.0, 1.0, 1.0], transform: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], region: [0, 0, 64, 64], density: ParticleDensity::Alpha } }
     pub fn particle_simulate_default() -> Self { Self::ParticleSimulate { time_step: 1.0, substeps: 1, acceleration: [0.0, 0.0] } }
-    pub fn particle_render_default() -> Self { Self::ParticleRender { mode: ParticleRenderMode::Circles, size_scale: 1.0, velocity_scale: 1.0, operation: MergeOperation::Over } }
+    pub fn particle_render_default() -> Self { Self::ParticleRender { mode: ParticleRenderMode::Circles, size_scale: 1.0, velocity_scale: 1.0, operation: MergeOperation::Over, apply_to_input: true, fallback_width: 1920, fallback_height: 1080 } }
 
 
     pub fn raster_mix_default() -> Self { Self::RasterMix { mix: 0.5, mask_channel: MaskChannel::Luma, mask_invert: false } }
@@ -442,8 +444,9 @@ impl NodeOp {
             Self::ParticleSimulate { time_step, substeps, acceleration } => {
                 if !time_step.is_finite() || *time_step < 0.0 || *time_step > 1_000.0 || !(1..=128).contains(substeps) || acceleration.iter().any(|v| !v.is_finite()) { return Err(Error::Invalid("invalid particle simulation parameters".into())); }
             }
-            Self::ParticleRender { size_scale, velocity_scale, .. } => {
+            Self::ParticleRender { size_scale, velocity_scale, fallback_width, fallback_height, .. } => {
                 if !size_scale.is_finite() || !velocity_scale.is_finite() || !(0.0..=1000.0).contains(size_scale) || !(0.0..=1000.0).contains(velocity_scale) { return Err(Error::Invalid("invalid particle render scales".into())); }
+                if !(1..=32768).contains(fallback_width) || !(1..=32768).contains(fallback_height) { return Err(Error::Invalid("invalid particle render fallback size".into())); }
             }
             Self::ChannelShuffle { shuffle } => {
                 if shuffle.is_empty() || shuffle.len() > 4 || !shuffle.bytes().all(|ch| matches!(ch, b'R' | b'G' | b'B' | b'A' | b'0' | b'1')) { return Err(Error::Invalid("ChannelShuffle requires 1-4 symbols from RGBA01".into())); }
@@ -1772,6 +1775,14 @@ mod reference_and_outputs_tests {
         let restored: Graph = serde_json::from_value(value).unwrap();
         restored.validate().unwrap();
         assert_eq!(restored.node(viewer).unwrap().input_outputs[0], 1);
+    }
+
+    #[test]
+    fn legacy_particle_render_defaults_to_input_compositing_and_valid_fallback() {
+        let mut legacy = serde_json::to_value(NodeOp::particle_render_default()).unwrap();
+        for name in ["apply_to_input", "fallback_width", "fallback_height"] { legacy.as_object_mut().unwrap().remove(name); }
+        let restored: NodeOp = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(restored, NodeOp::ParticleRender { apply_to_input: true, fallback_width: 1920, fallback_height: 1080, .. }));
     }
 
     #[test]

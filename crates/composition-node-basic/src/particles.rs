@@ -417,12 +417,12 @@ fn raster_at(raster: &Raster, region: Region) -> Vec<Pixel> {
 }
 
 fn render(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
-    let NodeOp::ParticleRender { mode, size_scale, velocity_scale, operation } = &node.op else { unreachable!() };
+    let NodeOp::ParticleRender { mode, size_scale, velocity_scale, operation, apply_to_input, .. } = &node.op else { unreachable!() };
     let particle_input = upstream.input(0, request)?;
     let raster_input = if node.inputs.get(1).copied().flatten().is_some() { Some(upstream.input(1, request)?) } else { None };
     let system = particle_input.particles().ok_or("ParticleRender requires a particles channel")?;
-    let base = raster_input.as_deref().and_then(|input| input.raster(RASTER_CHANNEL).or_else(|_| input.raster("RGBA")).ok())
-        .or_else(|| particle_input.raster(RASTER_CHANNEL).or_else(|_| particle_input.raster("RGBA")).ok());
+    let base = if *apply_to_input { raster_input.as_deref().and_then(|input| input.raster(RASTER_CHANNEL).or_else(|_| input.raster("RGBA")).ok())
+        .or_else(|| particle_input.raster(RASTER_CHANNEL).or_else(|_| particle_input.raster("RGBA")).ok()) } else { None };
     let foreground = render_particles(&system.particles, system.transform, request.region, *mode, *size_scale, *velocity_scale, true)?;
     let pixels = if let Some(raster) = base {
         let mut pixels = raster_at(raster, request.region);
@@ -765,6 +765,26 @@ mod tests {
         assert!(matches!(restored, NodeOp::ParticleRender { operation: MergeOperation::Over, .. }));
     }
 
+
+    #[test]
+    fn particle_render_without_input_application_ignores_background_but_retains_particles() {
+        let mut graph = Graph::new();
+        let mut op = NodeOp::particle_render_default();
+        if let NodeOp::ParticleRender { mode, apply_to_input, .. } = &mut op {
+            *mode = ParticleRenderMode::Points;
+            *apply_to_input = false;
+        }
+        let id = graph.add(op, "Independent particle source").unwrap();
+        let mut system = ParticleSystem::empty("Live");
+        system.particles.push(Particle { id: 9, name: "P".into(), position: [8.0, 8.0], velocity: [0.0; 2], acceleration: [0.0; 2], size: 1.0, age: 0.0, born: 1.0, lifetime: 100.0, color: [0.0, 1.0, 0.0, 1.0] });
+        let mut input = Packet::new();
+        input.set_particles(Arc::new(system.clone())).unwrap();
+        input.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request(1).region, vec![Pixel::from_straight([1.0, 0.0, 0.0, 1.0]); 64 * 64]).unwrap())).unwrap();
+        let result = evaluate(graph.node(id).unwrap(), request(1), &Probe(Arc::new(input))).unwrap();
+        assert_eq!(result.particles(), Some(&system));
+        assert_eq!(result.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.0; 4]);
+        assert_eq!(result.raster(RASTER_CHANNEL).unwrap().pixels[8 * 64 + 8].rgba, [0.0, 1.0, 0.0, 1.0]);
+    }
 
     #[test]
     fn sampled_raster_is_not_exported_as_particle_stage_raster() {
