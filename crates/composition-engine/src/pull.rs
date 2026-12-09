@@ -272,6 +272,7 @@ pub struct PacketExecutor {
     flights: Arc<Mutex<HashMap<CacheKey, Weak<Mutex<()>>>>>,
     writer_epoch: Arc<AtomicU64>,
     cms: Arc<cms::Cms>,
+    temporal_scopes: Arc<HashMap<NodeId, u64>>,
 }
 
 impl PacketExecutor {
@@ -289,11 +290,16 @@ impl PacketExecutor {
 
     pub fn with_context_registry(prepared: Arc<PreparedGraph>, source: Arc<dyn ExternalSource>, context: ExecutionContext, registry: Arc<NodeRegistry>) -> Result<Self, String> {
         prepared.validate()?;
-        Ok(Self { prepared, context, registry, source, generation: Arc::new(AtomicU64::new(1)), source_generation: Arc::new(AtomicU64::new(1)), cache: Arc::new(Mutex::new(PacketCache::new(DEFAULT_CACHE_BYTES, DEFAULT_CACHE_ENTRIES))), subscriptions: Arc::new(Mutex::new(DirtyBus::default())), writer_progress: Arc::new(Mutex::new(HashMap::new())), dirty_stamps: Arc::new(Mutex::new(HashMap::new())), publication: Arc::new(Mutex::new(())), writer_job: Arc::new(Mutex::new(())), revision: Arc::new(AtomicU64::new(1)), flights: Arc::new(Mutex::new(HashMap::new())), writer_epoch: Arc::new(AtomicU64::new(0)), cms: cms::active() })
+        let temporal_scopes = prepared.graph.nodes().iter().filter(|node| matches!(node.op, NodeOp::Push { .. })).map(|node| (node.id, super::push_pull::scope(&prepared.graph, node.id))).collect();
+        Ok(Self { prepared, context, registry, source, generation: Arc::new(AtomicU64::new(1)), source_generation: Arc::new(AtomicU64::new(1)), cache: Arc::new(Mutex::new(PacketCache::new(DEFAULT_CACHE_BYTES, DEFAULT_CACHE_ENTRIES))), subscriptions: Arc::new(Mutex::new(DirtyBus::default())), writer_progress: Arc::new(Mutex::new(HashMap::new())), dirty_stamps: Arc::new(Mutex::new(HashMap::new())), publication: Arc::new(Mutex::new(())), writer_job: Arc::new(Mutex::new(())), revision: Arc::new(AtomicU64::new(1)), flights: Arc::new(Mutex::new(HashMap::new())), writer_epoch: Arc::new(AtomicU64::new(0)), cms: cms::active(), temporal_scopes: Arc::new(temporal_scopes) })
     }
 
     fn shared_worker(&self) -> Self {
-        Self { context: self.context, prepared: self.prepared.clone(), registry: self.registry.clone(), source: self.source.clone(), generation: self.generation.clone(), source_generation: self.source_generation.clone(), cache: self.cache.clone(), subscriptions: self.subscriptions.clone(), writer_progress: self.writer_progress.clone(), dirty_stamps: self.dirty_stamps.clone(), publication: self.publication.clone(), writer_job: self.writer_job.clone(), revision: self.revision.clone(), flights: self.flights.clone(), writer_epoch: self.writer_epoch.clone(), cms: self.cms.clone() }
+        Self { context: self.context, prepared: self.prepared.clone(), registry: self.registry.clone(), source: self.source.clone(), generation: self.generation.clone(), source_generation: self.source_generation.clone(), cache: self.cache.clone(), subscriptions: self.subscriptions.clone(), writer_progress: self.writer_progress.clone(), dirty_stamps: self.dirty_stamps.clone(), publication: self.publication.clone(), writer_job: self.writer_job.clone(), revision: self.revision.clone(), flights: self.flights.clone(), writer_epoch: self.writer_epoch.clone(), cms: self.cms.clone(), temporal_scopes: self.temporal_scopes.clone() }
+    }
+
+    fn temporal_scope(&self, node: NodeId) -> u64 {
+        self.temporal_scopes.get(&node).copied().unwrap_or_else(|| super::push_pull::scope(&self.prepared.graph, node))
     }
 
     pub fn context(&self) -> ExecutionContext {
@@ -939,7 +945,7 @@ impl PacketExecutor {
 
     fn evaluate_push(&self, instance: &Node, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
         let NodeOp::Push { max_frames, fallback_frame } = &instance.op else { unreachable!() };
-        let owner = (super::push_pull::scope(&self.prepared.graph, instance.id), instance.id);
+        let owner = (self.temporal_scope(instance.id), instance.id);
         if *fallback_frame == Some(request.frame) {
             // A forced fallback selects the fallback raster, not an entirely
             // different data packet. Preserve all unrelated source channels.
@@ -986,7 +992,7 @@ impl PacketExecutor {
         };
         let push = self.prepared.graph.node(push_id).ok_or_else(|| format!("missing Push {push_id}"))?;
         let requested = RenderRequest { frame: target, ..request };
-        let owner = (super::push_pull::scope(&self.prepared.graph, push_id), push_id);
+        let owner = (self.temporal_scope(push_id), push_id);
         if let Some(packet) = super::push_pull::read(owner, target, request.region, request.canvas) {
             return Ok(Arc::new(packet));
         }
@@ -1014,6 +1020,14 @@ impl PacketExecutor {
 
     fn evaluate_inner(&self, node: NodeId, output: usize, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
         self.validate_internal_request(request)?;
+        if self.prepared.graph.node(node).is_some_and(|entry| matches!(entry.op, NodeOp::Push { .. } | NodeOp::Pull { .. })) {
+            let full_region = Region { x: 0, y: 0, width: request.canvas.0, height: request.canvas.1 };
+            if request.region != full_region {
+                let complete = self.evaluate(node, output, RenderRequest { region: full_region, ..request }, generation)?;
+                let subset = super::push_pull::subset(&[complete], request.region).ok_or("temporal packet does not cover requested region")?;
+                return Ok(Arc::new(subset));
+            }
+        }
         let active_key = (Arc::as_ptr(&self.prepared) as usize, node, output, request.frame);
         let _active = ActiveEvaluation::enter(active_key)?;
         if self.generation.load(Ordering::Acquire) != generation {
@@ -1041,7 +1055,7 @@ impl PacketExecutor {
         let (stamp, source_generation) = {
             let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
             if self.generation.load(Ordering::Acquire) != generation { return Err("render invalidated while evaluating".into()); }
-            if !matches!(&instance.op, NodeOp::Push { .. } | NodeOp::Pull { .. }) {
+            if !matches!(&instance.op, NodeOp::Push { .. }) {
                 if let Some(hit) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) { return Ok(hit); }
             }
             (self.ensure_dirty_stamp(node, output), self.source_generation.load(Ordering::Acquire))
@@ -1119,7 +1133,7 @@ impl PacketExecutor {
         if self.generation.load(Ordering::Acquire) != generation || self.dirty_stamp(node, output).map(|s| s.revision) != Some(stamp.revision) {
             return Err("render invalidated while evaluating".into());
         }
-        if !matches!(&instance.op, NodeOp::Push { .. } | NodeOp::Pull { .. }) {
+        if !matches!(&instance.op, NodeOp::Push { .. }) {
             self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, Arc::clone(&result));
         }
         Ok(result)
@@ -1247,7 +1261,7 @@ impl PacketExecutor {
         while let Some(id) = pending.pop() {
             if !seen.insert(id) { continue; }
             let Some(instance) = self.prepared.graph.node(id) else { return false; };
-            if matches!(instance.op, NodeOp::Container { .. } | NodeOp::Push { .. } | NodeOp::Pull { .. }) || (matches!(instance.op, NodeOp::Write { .. }) && !(writer_input && id == node)) { return false; }
+            if matches!(instance.op, NodeOp::Container { .. }) || (matches!(instance.op, NodeOp::Write { .. }) && !(writer_input && id == node)) { return false; }
             pending.extend(instance.inputs.iter().flatten().copied());
         }
         true
@@ -2215,6 +2229,30 @@ mod temporal_contract_tests {
         assert!(previous.raster(RASTER_CHANNEL).is_ok());
         let current = reader.request_frame(push, 0, 4, region).unwrap();
         assert_eq!(current.particles().unwrap().particles.len(), 8);
+    }
+
+    #[test]
+    fn particle_feedback_with_one_cached_frame_reuses_full_packet_across_roi_requests() {
+        let mut graph = Graph::new();
+        let pull = graph.add(NodeOp::Pull { source: "One frame memory".into(), offset: 1 }, "Previous particle state").unwrap();
+        let mut emit_op = NodeOp::particle_emit_default();
+        if let NodeOp::ParticleEmit { rate, .. } = &mut emit_op { *rate = 2; }
+        let emit = graph.add(emit_op, "Emit into feedback").unwrap();
+        let simulate = graph.add(NodeOp::particle_simulate_default(), "Simulate feedback").unwrap();
+        let background = graph.add(NodeOp::Background { rgba: [0.1,0.2,0.3,1.0], width: 3, height: 2 }, "Fallback image").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 1, fallback_frame: Some(1) }, "One frame memory").unwrap();
+        graph.connect(pull, emit, 0).unwrap();
+        graph.connect(emit, simulate, 0).unwrap();
+        graph.connect(simulate, push, 0).unwrap();
+        graph.connect(background, push, 1).unwrap();
+        graph.validate().unwrap();
+        let runtime = executor(graph, pull);
+        let first = runtime.request_frame(pull, 0, 4, Region { x:0,y:0,width:1,height:2 }).unwrap();
+        let second = runtime.request_frame(pull, 0, 4, Region { x:1,y:0,width:2,height:2 }).unwrap();
+        assert_eq!(first.particles().unwrap().particles.len(), 6);
+        assert_eq!(second.particles().unwrap().particles.len(), 6);
+        assert_eq!(first.raster(RASTER_CHANNEL).unwrap().region.width, 1);
+        assert_eq!(second.raster(RASTER_CHANNEL).unwrap().region.width, 2);
     }
 
     #[test]

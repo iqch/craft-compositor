@@ -1,0 +1,3 @@
+# Craft Compositor R60
+
+Push/Pull full-frame packets are computed once and subset to individual ROIs so that tiles do not independently replay temporal feedback. Cached Pull results remain available even when Push max_frames is one, and the temporal producer scope hash is computed when the executor is constructed. Spatially independent raster workers are no longer disabled solely because a graph contains temporal nodes. The `composition-core` crate contains only a frozen legacy compatibility marker; the live source revision belongs to `composecraft-runtime` and remains available to application titles and diagnostics.

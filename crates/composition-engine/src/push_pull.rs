@@ -91,7 +91,7 @@ pub(super) fn save(owner: Owner, frame: i32, region: Region, canvas: (u32, u32),
 /// Produce a packet for this ROI from a cached raster or a collection of ROI
 /// strips. Non-raster channels are copied unchanged; no old dirty stamp is
 /// authoritative (the PacketExecutor installs the current stamp afterwards).
-fn subset(parts: &[Arc<Packet>], target: Region) -> Option<Packet> {
+pub(super) fn subset(parts: &[Arc<Packet>], target: Region) -> Option<Packet> {
     let prototype = parts.first()?;
     let mut result = Packet::new();
     for (name, channel) in prototype.channels() {
