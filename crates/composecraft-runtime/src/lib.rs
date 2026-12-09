@@ -13,7 +13,7 @@ pub mod io_pipeline;
 pub use composition_core::{ContextFields, ContextNode};
 
 // Keep a string literal here: the local publishing script parses this declaration before Cargo runs.
-pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R60";
+pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R63";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectSettings {
@@ -51,7 +51,7 @@ pub struct Boundaries {
 pub fn template(width: u32, height: u32) -> Result<Value, String> {
     let mut graph = Graph::new();
     let reader = graph.add(NodeOp::ExternalSource { excluded: Vec::new() }, INPUT_NAME).map_err(|error| error.to_string())?;
-    let writer = graph.add(NodeOp::Write { filename: String::new(), first_frame: -99999, last_frame: 99999, frame_increment: 1, format: None, force_resolution: true, roi_rows: 16, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear }, OUTPUT_NAME).map_err(|error| error.to_string())?;
+    let writer = graph.add(NodeOp::Write { filename: String::new(), first_frame: -99999, last_frame: 99999, frame_increment: 1, format: None, force_resolution: true, roi_rows: 16, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear , renderable: false }, OUTPUT_NAME).map_err(|error| error.to_string())?;
     graph.connect(reader, writer, 0).map_err(|error| error.to_string())?;
     let viewer = graph.add(NodeOp::Viewer, "Viewer").map_err(|error| error.to_string())?;
     graph.connect(writer, viewer, 0).map_err(|error| error.to_string())?;

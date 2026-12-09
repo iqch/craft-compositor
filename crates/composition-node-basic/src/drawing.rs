@@ -132,15 +132,12 @@ pub(crate) fn curve_data(node: &Node, request: RenderRequest, upstream: &dyn Ups
 pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
     let options = node.op.generator_options().ok_or("missing generator options")?;
     let description = upstream.input_output_description(0)?;
-    let has_raster = description.as_ref().is_some_and(|d| d.channels.iter().any(|c| c.name == RASTER_CHANNEL && matches!(&c.contract, ChannelContract::Raster(_))));
     let size = description.and_then(|d| d.channels.into_iter().find_map(|channel| match channel.contract { ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => format.dimensions, _ => None })).unwrap_or([options.width, options.height]);
     let request = RenderRequest { canvas: (size[0], size[1]), ..request };
     request.region.validate(request.canvas)?;
     let full = [0, 0, size[0], size[1]];
     let connected = node.inputs.first().copied().flatten().is_some();
-    let input = if !connected { None } else if matches!(&node.op, NodeOp::PolyCurve { .. }) && (!has_raster || (!options.apply && !options.use_crop)) {
-        if matches!(&node.op, NodeOp::PolyCurve { curve_source: CurveSource::Input, .. }) { Some(upstream.input_curve_data(0, request)?) } else { None }
-    } else { Some(upstream.input(0, request)?) };
+    let input = if connected { Some(upstream.input(0, request)?) } else { None };
     let mut resolved_node = node.clone();
     let native_input = if matches!(node.op, NodeOp::PolyCurve { curve_source: CurveSource::Input, .. }) {
         match input.as_ref().and_then(|packet| packet.channel(composition_node_api::NATIVE_CURVES_CHANNEL)) {
@@ -174,6 +171,14 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
     let input_crop = input.as_ref().and_then(|p| p.raster_info()).and_then(|info| info.crop_bounds);
     let limit = if options.use_crop { input_crop.unwrap_or(full) } else { full };
     let raster = input.as_ref().and_then(|p| p.channel(RASTER_CHANNEL).or_else(|| p.channel("RGBA"))).map(|channel| match channel { Channel::Raster(raster) => Ok(raster), _ => Err("input raster channel has incorrect type") }).transpose()?;
+    if matches!(&node.op, NodeOp::PolyCurve { .. }) && raster.is_none() {
+        let mut output = input.as_ref().map(|packet| packet.as_ref().clone()).unwrap_or_default();
+        let generated = curve_data(node, request, upstream)?;
+        for (name, channel) in generated.channels() {
+            output.upsert(name.clone(), channel.clone())?;
+        }
+        return Ok(output);
+    }
     let sample_input = |x: u32, y: u32| -> Pixel {
         if !inside([x as f32 + 0.5, y as f32 + 0.5], float_bounds(input_crop.unwrap_or(full))) { return Pixel { rgba: [0.0; 4] }; }
         let Some(r) = raster else { return Pixel { rgba: [0.0; 4] }; };
@@ -254,13 +259,13 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
         }
     }
     let mut packet = Packet::new();
-    if options.apply {
-        if let Some(input) = &input {
-            for (name, channel) in input.channels() {
-                if matches!(name.as_str(), RASTER_CHANNEL | "RGBA" | composition_node_api::RASTER_INFO_CHANNEL | composition_node_api::DIRTY_CHANNEL) { continue; }
-                if ((name == composition_node_api::CURVE_CHANNEL || matches!(name.as_str(), "spline.width" | "spline.offset" | "spline.opacity")) && matches!(node.op, NodeOp::PolyCurve { .. })) || (name == composition_node_api::RAMP_CHANNEL && matches!(node.op, NodeOp::Ramp { .. })) { continue; }
-                packet.insert(name.clone(), channel.clone())?;
-            }
+    if let Some(input) = &input {
+        for (name, channel) in input.channels() {
+            if matches!(name.as_str(), RASTER_CHANNEL | "RGBA" | composition_node_api::RASTER_INFO_CHANNEL | composition_node_api::DIRTY_CHANNEL) { continue; }
+            if ((name == composition_node_api::CURVE_CHANNEL || matches!(name.as_str(), "spline.width" | "spline.offset" | "spline.opacity")) && matches!(node.op, NodeOp::PolyCurve { .. })) || (name == composition_node_api::RAMP_CHANNEL && matches!(node.op, NodeOp::Ramp { .. })) { continue; }
+            packet.insert(name.clone(), channel.clone())?;
+            if let Some(origin) = input.channel_origin(name) { packet.set_channel_origin(name, origin.clone())?; }
+            if let Some(modified) = input.channel_last_modified(name) { packet.set_channel_last_modified(name, modified.clone())?; }
         }
     }
     packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
@@ -358,6 +363,29 @@ mod tests {
         }
         assert_eq!(extent, Some([19, 19, 41, 21]));
     }
+    struct PassthroughInput(Packet);
+
+    impl UpstreamRequests for PassthroughInput {
+        fn input(&self, _: usize, _: RenderRequest) -> Result<std::sync::Arc<Packet>, String> { Ok(std::sync::Arc::new(self.0.clone())) }
+        fn external(&self, _: composition_core::NodeId, _: RenderRequest) -> Result<Option<std::sync::Arc<Packet>>, String> { Ok(None) }
+        fn input_output_description(&self, _: usize) -> Result<Option<composition_node_api::OutputDescription>, String> { Ok(None) }
+    }
+
+    #[test]
+    fn polycurve_without_raster_passes_data_without_allocating_raster() {
+        let mut graph = composition_core::Graph::new();
+        let source = graph.add(NodeOp::ImageInput, "Source").unwrap();
+        let curve = graph.add(NodeOp::poly_curve_default(), "PolyCurve").unwrap();
+        graph.connect(source, curve, 0).unwrap();
+        let mut packet = Packet::new();
+        packet.insert("hand", Channel::Point([1.0, 2.0])).unwrap();
+        let request = RenderRequest { frame: 2, canvas: (32, 32), region: Region { x: 0, y: 0, width: 32, height: 32 } };
+        let result = evaluate(graph.node(curve).unwrap(), request, &PassthroughInput(packet)).unwrap();
+        assert_eq!(result.point("hand"), Some([1.0, 2.0]));
+        assert!(result.channel(composition_node_api::CURVE_CHANNEL).is_some());
+        assert!(result.channel(RASTER_CHANNEL).is_none());
+    }
+
     #[test]
     fn crop_union_enlarges_for_shape_outside_input_crop() {
         assert_eq!(union(Some([2, 2, 4, 4]), Some([5, 1, 9, 6])), Some([2, 1, 9, 6]));

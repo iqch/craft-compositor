@@ -266,7 +266,7 @@ pub enum NodeOp {
     Pull { #[serde(default)] source: String, #[serde(default = "default_pull_offset")] offset: u32 },
     Viewer,
     Output,
-    Write { filename: String, first_frame: i32, last_frame: i32, frame_increment: u32, #[serde(default)] format: Option<RasterFormat>, #[serde(default = "default_writer_force_resolution")] force_resolution: bool, #[serde(default = "default_writer_roi_rows")] roi_rows: u32, #[serde(default)] delay: u64, #[serde(default = "default_fit_border")] border: FitBorderMode, #[serde(default = "default_fit_interpolation")] interpolation: InterpolationMode },
+    Write { filename: String, first_frame: i32, last_frame: i32, frame_increment: u32, #[serde(default)] renderable: bool, #[serde(default)] format: Option<RasterFormat>, #[serde(default = "default_writer_force_resolution")] force_resolution: bool, #[serde(default = "default_writer_roi_rows")] roi_rows: u32, #[serde(default)] delay: u64, #[serde(default = "default_fit_border")] border: FitBorderMode, #[serde(default = "default_fit_interpolation")] interpolation: InterpolationMode },
     Placeholder { inputs: usize, outputs: usize },
     Container { inputs: usize, outputs: usize, content: serde_json::Value },
     ContainerInput { index: usize },
@@ -651,6 +651,7 @@ fn ensure_drawing_output(op: &NodeOp, outputs: &mut Vec<OutputPort>) {
         if matches!(op, NodeOp::SdfMeta { .. }) { outputs.push(OutputPort { name: "curves".into(), kind: OutputKind::Curve }); }
     }
 }
+
 
 fn default_output_ports() -> Vec<OutputPort> {
     vec![OutputPort { name: "RGBA".into(), kind: OutputKind::RgbaImage }]
@@ -1864,7 +1865,7 @@ mod topology_edit_tests {
         let source = graph.add(NodeOp::Background { rgba: [0.2, 0.3, 0.4, 1.0], width: 1920, height: 1080 }, "Source").unwrap();
         let effect = graph.add(NodeOp::Exposure { stops: 0.5 }, "Effect").unwrap();
         let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
-        let write = graph.add(NodeOp::Write { filename: "test.png".into(), first_frame: 1, last_frame: 1, frame_increment: 1, format: None, force_resolution: true, roi_rows: 16, delay: 0 , border: crate::FitBorderMode::Color, interpolation: crate::InterpolationMode::Bilinear }, "Write").unwrap();
+        let write = graph.add(NodeOp::Write { filename: "test.png".into(), first_frame: 1, last_frame: 1, frame_increment: 1, format: None, force_resolution: true, roi_rows: 16, delay: 0 , border: crate::FitBorderMode::Color, interpolation: crate::InterpolationMode::Bilinear , renderable: true }, "Write").unwrap();
         graph.connect(source, effect, 0).unwrap();
         graph.connect(effect, viewer, 0).unwrap();
         graph.connect(effect, write, 0).unwrap();
@@ -1990,13 +1991,17 @@ mod disabled_node_tests {
             "frame_increment": 1, "roi_rows": 16,
         });
         let operation: NodeOp = serde_json::from_value(legacy).unwrap();
-        assert!(matches!(operation, NodeOp::Write { force_resolution: true, .. }));
+        assert!(matches!(operation, NodeOp::Write { force_resolution: true, renderable: false, .. }));
         let mut automatic = operation;
         if let NodeOp::Write { force_resolution, .. } = &mut automatic { *force_resolution = false; }
         let json = serde_json::to_value(&automatic).unwrap();
         assert_eq!(json["force_resolution"], false);
         let decoded: NodeOp = serde_json::from_value(json).unwrap();
-        assert!(matches!(decoded, NodeOp::Write { force_resolution: false, .. }));
+        assert!(matches!(decoded, NodeOp::Write { force_resolution: false, renderable: false, .. }));
+        let mut enabled = decoded.clone();
+        if let NodeOp::Write { renderable, .. } = &mut enabled { *renderable = true; }
+        let restored: NodeOp = serde_json::from_value(serde_json::to_value(&enabled).unwrap()).unwrap();
+        assert!(matches!(restored, NodeOp::Write { renderable: true, .. }));
     }
 
 }

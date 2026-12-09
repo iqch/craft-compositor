@@ -481,7 +481,7 @@ mod tests {
         let test_path = std::env::temp_dir().join(format!("composecraft-io-{}-{}.png", std::process::id(), composition_node_api::DirtyStamp::now(1).timestamp_unix_ns));
         let mut graph = Graph::new();
         let read = graph.add(NodeOp::Read { filename: test_path.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, before: BoundaryMode::Hold, after: BoundaryMode::Hold }, "Read").unwrap();
-        let write = graph.add(NodeOp::Write { filename: test_path.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, frame_increment: 1, format: None, force_resolution: true, roi_rows: 1, delay: 0 , border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear }, "Write").unwrap();
+        let write = graph.add(NodeOp::Write { filename: test_path.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, frame_increment: 1, format: None, force_resolution: true, roi_rows: 1, delay: 0 , border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear , renderable: true }, "Write").unwrap();
         let prepared = PreparedGraph::new(graph.clone(), RenderSettings::for_output(write, 2, 2)).unwrap();
         let sink = FileSink::new(&prepared);
         let roi = Region { x: 0, y: 0, width: 2, height: 1 };
@@ -508,7 +508,7 @@ mod tests {
             let path = std::env::temp_dir().join(format!("composecraft-format-{}-{token}.{extension}", std::process::id()));
             let mut graph = Graph::new();
             let read = graph.add(NodeOp::Read { filename: path.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, before: BoundaryMode::Hold, after: BoundaryMode::Hold }, "Read").unwrap();
-            let write = graph.add(NodeOp::Write { filename: path.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, frame_increment: 1, format: None, force_resolution: true, roi_rows: 1, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear }, "Write").unwrap();
+            let write = graph.add(NodeOp::Write { filename: path.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, frame_increment: 1, format: None, force_resolution: true, roi_rows: 1, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear , renderable: true }, "Write").unwrap();
             let prepared = PreparedGraph::new(graph.clone(), RenderSettings::for_output(write, 3, 2)).unwrap();
             let sink = FileSink::new(&prepared);
             let color = if encoding == ImageFormat::OpenExr { [1.5, 0.25, 0.75, 1.0] } else { [0.25, 0.5, 0.75, 1.0] };

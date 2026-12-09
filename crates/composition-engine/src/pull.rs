@@ -1,16 +1,44 @@
 use composition_core::{ContextNode, FitAlign, FitMode, Graph, MergeFormatSource, Node, NodeId, NodeOp, Pixel, PreparedGraph, RenderSettings};
 use composition_node_basic::BasicKernel;
 use composition_node_api::NodeKernel;
-use composition_node_api::{raster_output, Channel, ChannelContract, ChannelDescription, DirtyStamp, ExternalSink, ExternalSource, OutputDescription, Packet, Raster, RasterFormat, Region, RenderRequest, UpstreamRequests, ViewerSink, DIRTY_CHANNEL, RASTER_CHANNEL, NATIVE_CURVES_CHANNEL, RasterInfo};
+use composition_node_api::{raster_output, Channel, ChannelContract, ChannelDescription, ChannelOrigin, ChannelModification, DirtyStamp, ExternalSink, ExternalSource, OutputDescription, Packet, Raster, RasterFormat, Region, RenderRequest, UpstreamRequests, ViewerSink, DIRTY_CHANNEL, RASTER_CHANNEL, NATIVE_CURVES_CHANNEL, RasterInfo};
 use composition_node_registry::NodeRegistry;
 use craft_nurbs::color::cms;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::{mpsc, Arc, Mutex, Weak, OnceLock};
+use std::time::Instant;
 
 const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CACHE_ENTRIES: usize = 512;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NodeExecutionStats {
+    pub executions: u64,
+    pub cache_hits: u64,
+    pub inclusive_ns: u128,
+}
+
+static GLOBAL_DIAGNOSTICS: OnceLock<Mutex<HashMap<(i32, NodeId), NodeExecutionStats>>> = OnceLock::new();
+
+pub fn node_diagnostics_for_frame(frame: i32) -> HashMap<NodeId, NodeExecutionStats> {
+    GLOBAL_DIAGNOSTICS.get().map(|store| store.lock().unwrap_or_else(|error| error.into_inner()).iter().filter_map(|((found_frame, id), stats)| (*found_frame == frame).then_some((*id, *stats))).collect()).unwrap_or_default()
+}
+
+struct NodeTimer<'a> {
+    executor: &'a PacketExecutor,
+    node: NodeId,
+    frame: i32,
+    start: Instant,
+}
+
+impl Drop for NodeTimer<'_> {
+    fn drop(&mut self) {
+        self.executor.note_execution(self.frame, self.node, self.start.elapsed().as_nanos());
+    }
+}
+
 
 thread_local! {
     static ACTIVE_EVALUATIONS: RefCell<HashSet<(usize, NodeId, usize, i32)>> = RefCell::new(HashSet::new());
@@ -273,6 +301,8 @@ pub struct PacketExecutor {
     writer_epoch: Arc<AtomicU64>,
     cms: Arc<cms::Cms>,
     temporal_scopes: Arc<HashMap<NodeId, u64>>,
+    diagnostics_enabled: bool,
+    node_diagnostics: Arc<Mutex<HashMap<(i32, NodeId), NodeExecutionStats>>>,
 }
 
 impl PacketExecutor {
@@ -291,11 +321,48 @@ impl PacketExecutor {
     pub fn with_context_registry(prepared: Arc<PreparedGraph>, source: Arc<dyn ExternalSource>, context: ExecutionContext, registry: Arc<NodeRegistry>) -> Result<Self, String> {
         prepared.validate()?;
         let temporal_scopes = prepared.graph.nodes().iter().filter(|node| matches!(node.op, NodeOp::Push { .. })).map(|node| (node.id, super::push_pull::scope(&prepared.graph, node.id))).collect();
-        Ok(Self { prepared, context, registry, source, generation: Arc::new(AtomicU64::new(1)), source_generation: Arc::new(AtomicU64::new(1)), cache: Arc::new(Mutex::new(PacketCache::new(DEFAULT_CACHE_BYTES, DEFAULT_CACHE_ENTRIES))), subscriptions: Arc::new(Mutex::new(DirtyBus::default())), writer_progress: Arc::new(Mutex::new(HashMap::new())), dirty_stamps: Arc::new(Mutex::new(HashMap::new())), publication: Arc::new(Mutex::new(())), writer_job: Arc::new(Mutex::new(())), revision: Arc::new(AtomicU64::new(1)), flights: Arc::new(Mutex::new(HashMap::new())), writer_epoch: Arc::new(AtomicU64::new(0)), cms: cms::active(), temporal_scopes: Arc::new(temporal_scopes) })
+        Ok(Self { prepared, context, registry, source, generation: Arc::new(AtomicU64::new(1)), source_generation: Arc::new(AtomicU64::new(1)), cache: Arc::new(Mutex::new(PacketCache::new(DEFAULT_CACHE_BYTES, DEFAULT_CACHE_ENTRIES))), subscriptions: Arc::new(Mutex::new(DirtyBus::default())), writer_progress: Arc::new(Mutex::new(HashMap::new())), dirty_stamps: Arc::new(Mutex::new(HashMap::new())), publication: Arc::new(Mutex::new(())), writer_job: Arc::new(Mutex::new(())), revision: Arc::new(AtomicU64::new(1)), flights: Arc::new(Mutex::new(HashMap::new())), writer_epoch: Arc::new(AtomicU64::new(0)), cms: cms::active(), temporal_scopes: Arc::new(temporal_scopes), diagnostics_enabled: std::env::var("COMPOSECRAFT_NODE_DIAGNOSTICS").is_ok_and(|value| value.eq_ignore_ascii_case("ON")), node_diagnostics: Arc::new(Mutex::new(HashMap::new())) })
     }
 
     fn shared_worker(&self) -> Self {
-        Self { context: self.context, prepared: self.prepared.clone(), registry: self.registry.clone(), source: self.source.clone(), generation: self.generation.clone(), source_generation: self.source_generation.clone(), cache: self.cache.clone(), subscriptions: self.subscriptions.clone(), writer_progress: self.writer_progress.clone(), dirty_stamps: self.dirty_stamps.clone(), publication: self.publication.clone(), writer_job: self.writer_job.clone(), revision: self.revision.clone(), flights: self.flights.clone(), writer_epoch: self.writer_epoch.clone(), cms: self.cms.clone(), temporal_scopes: self.temporal_scopes.clone() }
+        Self { context: self.context, prepared: self.prepared.clone(), registry: self.registry.clone(), source: self.source.clone(), generation: self.generation.clone(), source_generation: self.source_generation.clone(), cache: self.cache.clone(), subscriptions: self.subscriptions.clone(), writer_progress: self.writer_progress.clone(), dirty_stamps: self.dirty_stamps.clone(), publication: self.publication.clone(), writer_job: self.writer_job.clone(), revision: self.revision.clone(), flights: self.flights.clone(), writer_epoch: self.writer_epoch.clone(), cms: self.cms.clone(), temporal_scopes: self.temporal_scopes.clone(), diagnostics_enabled: self.diagnostics_enabled, node_diagnostics: self.node_diagnostics.clone() }
+    }
+
+    pub fn with_node_diagnostics(mut self, enabled: bool) -> Self {
+        self.diagnostics_enabled = enabled;
+        self
+    }
+
+    pub fn node_diagnostics(&self) -> HashMap<(i32, NodeId), NodeExecutionStats> {
+        self.node_diagnostics.lock().unwrap_or_else(|error| error.into_inner()).clone()
+    }
+
+    pub fn clear_node_diagnostics(&self) {
+        self.node_diagnostics.lock().unwrap_or_else(|error| error.into_inner()).clear();
+    }
+
+    fn note_execution(&self, frame: i32, node: NodeId, elapsed_ns: u128) {
+        if !self.diagnostics_enabled { return; }
+        let mut store = self.node_diagnostics.lock().unwrap_or_else(|error| error.into_inner());
+        let entry = store.entry((frame, node)).or_default();
+        entry.executions += 1;
+        entry.inclusive_ns = entry.inclusive_ns.saturating_add(elapsed_ns);
+        if std::env::var("COMPOSECRAFT_NODE_DIAGNOSTICS").is_ok_and(|value| value.eq_ignore_ascii_case("ON")) {
+            let mut global = GLOBAL_DIAGNOSTICS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|error| error.into_inner());
+            let entry = global.entry((frame, node)).or_default();
+            entry.executions += 1;
+            entry.inclusive_ns = entry.inclusive_ns.saturating_add(elapsed_ns);
+            if global.len() > 4096 { global.retain(|(observed_frame, _), _| *observed_frame >= frame - 4); }
+        }
+    }
+
+    fn note_cache_hit(&self, frame: i32, node: NodeId) {
+        if !self.diagnostics_enabled { return; }
+        let mut store = self.node_diagnostics.lock().unwrap_or_else(|error| error.into_inner());
+        store.entry((frame, node)).or_default().cache_hits += 1;
+        if std::env::var("COMPOSECRAFT_NODE_DIAGNOSTICS").is_ok_and(|value| value.eq_ignore_ascii_case("ON")) {
+            GLOBAL_DIAGNOSTICS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|error| error.into_inner()).entry((frame, node)).or_default().cache_hits += 1;
+        }
     }
 
     fn temporal_scope(&self, node: NodeId) -> u64 {
@@ -513,11 +580,13 @@ impl PacketExecutor {
                 }
             }
         } else if matches!(&instance.op, NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::CurveRegion { .. }) {
+            let mut has_raster_input = false;
             if let Some(source) = instance.inputs.first().and_then(|value| *value) {
                 let index = instance.input_outputs.first().copied().unwrap_or(0);
                 let geometry = if index == 1 { self.geometry_description(source)? } else { None };
                 let source = match geometry { Some(description) => Some(description), None => self.output_descriptions(source)?.into_iter().nth(index) };
                 if let (Some(description), Some(source)) = (descriptions.first_mut(), source.as_ref()) {
+                    has_raster_input = source.channels.iter().any(|channel| channel.name == RASTER_CHANNEL && matches!(&channel.contract, ChannelContract::Raster(_)));
                     if let Some(source_format) = source.channels.iter().find_map(|channel| match &channel.contract {
                         ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format.clone()),
                         _ => None,
@@ -531,10 +600,27 @@ impl PacketExecutor {
                     let apply = instance.op.generator_options().is_some_and(|options| options.apply);
                     for channel in &source.channels {
                         let spline = matches!(channel.name.as_str(), "spline.width" | "spline.offset" | "spline.opacity");
-                        let inherit = !matches!(&instance.op, NodeOp::CurveRegion { .. }) && ((input_curve && spline) || (apply && !(polycurve && spline)));
+                        let inherit = !matches!(&instance.op, NodeOp::CurveRegion { .. }) && (polycurve || apply || (input_curve && spline));
                         if inherit && channel.name != DIRTY_CHANNEL && !description.channels.iter().any(|existing| existing.name == channel.name) { description.channels.push(channel.clone()); }
                     }
                     if input_curve { if let Some(aux) = descriptions.get_mut(1) { for channel in &source.channels { if channel.contract == ChannelContract::Spline && !aux.channels.iter().any(|existing| existing.name == channel.name) { aux.channels.push(channel.clone()); } } } }
+                }
+            }
+            if matches!(&instance.op, NodeOp::PolyCurve { .. }) && !has_raster_input {
+                if let Some(primary) = descriptions.first_mut() {
+                    primary.channels.retain(|channel| channel.name != RASTER_CHANNEL && channel.name != composition_node_api::RASTER_INFO_CHANNEL);
+                }
+            }
+        } else if matches!(&instance.op, NodeOp::Point { .. }) {
+            if let Some(source) = instance.inputs.first().and_then(|value| *value) {
+                let port = instance.input_outputs.first().copied().unwrap_or(0);
+                let upstream = self.output_descriptions(source)?;
+                if let (Some(primary), Some(inherited)) = (descriptions.first_mut(), upstream.get(port)) {
+                    for channel in &inherited.channels {
+                        if !primary.channels.iter().any(|existing| existing.name == channel.name) {
+                            primary.channels.push(channel.clone());
+                        }
+                    }
                 }
             }
         } else if let NodeOp::Fit { width, height, .. } = &instance.op {
@@ -717,7 +803,7 @@ impl PacketExecutor {
         }
         let request = RenderRequest { region, frame, canvas: (self.prepared.render.width, self.prepared.render.height) };
         self.validate_request(request)?;
-        let resolver = InputResolver { executor: self, node, generation, source_generation: self.source_generation.load(Ordering::Acquire) };
+        let resolver = InputResolver { executor: self, node, generation, source_generation: self.source_generation.load(Ordering::Acquire), requested: request, observed: Mutex::new(BTreeMap::new()) };
         let packet = resolver.input(0, request)?;
         let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
         if raster.region.x > region.x || raster.region.y > region.y || raster.region.x.saturating_add(raster.region.width) < region.x.saturating_add(region.width) || raster.region.y.saturating_add(raster.region.height) < region.y.saturating_add(region.height) {
@@ -770,7 +856,7 @@ impl PacketExecutor {
             width: request.canvas.0,
             height: request.canvas.1,
         };
-        let resolver = InputResolver { executor: self, node, generation, source_generation: self.source_generation.load(Ordering::Acquire) };
+        let resolver = InputResolver { executor: self, node, generation, source_generation: self.source_generation.load(Ordering::Acquire), requested: request, observed: Mutex::new(BTreeMap::new()) };
         let mut packet = BasicKernel.evaluate(&adapter, 0, request, &resolver)?;
         let info = self.output_descriptions(node)?.into_iter().next().and_then(|description| description.channels.into_iter().find_map(|channel| match channel.contract {
             ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format),
@@ -1056,13 +1142,16 @@ impl PacketExecutor {
             let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
             if self.generation.load(Ordering::Acquire) != generation { return Err("render invalidated while evaluating".into()); }
             if !matches!(&instance.op, NodeOp::Push { .. }) {
-                if let Some(hit) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) { return Ok(hit); }
+                if let Some(hit) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) { self.note_cache_hit(request.frame, node); return Ok(hit); }
             }
             (self.ensure_dirty_stamp(node, output), self.source_generation.load(Ordering::Acquire))
         };
+        let _node_timer = self.diagnostics_enabled.then(|| NodeTimer { executor: self, node, frame: request.frame, start: Instant::now() });
         if matches!(instance.op, NodeOp::Viewer) {
             return Err(format!("Viewer {node} has no output ports"));
         }
+        let mut baseline: Option<Arc<Packet>> = None;
+        let mut input_origins: Vec<(usize, Arc<Packet>)> = Vec::new();
         let result = if matches!(instance.op, NodeOp::Write { .. }) && !instance.disabled {
             let progress = self.writer_progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let raster = if let Some(state) = progress.get(&node).filter(|state| state.frame == request.frame) {
@@ -1095,8 +1184,12 @@ impl PacketExecutor {
             self.evaluate_container(instance, output, request, generation)?
         } else {
             let kernel = self.registry.get(&instance.op).ok_or_else(|| format!("node {} has no registered kernel", instance.id))?;
-            let resolver = InputResolver { executor: self, node, generation, source_generation };
-            Arc::new(kernel.evaluate(instance, output, request, &resolver)?)
+            let resolver = InputResolver { executor: self, node, generation, source_generation, requested: request, observed: Mutex::new(BTreeMap::new()) };
+            let packet = Arc::new(kernel.evaluate(instance, output, request, &resolver)?);
+            let seen = resolver.observed.lock().unwrap_or_else(|error| error.into_inner());
+            baseline = seen.get(&0).or_else(|| seen.values().next()).cloned();
+            input_origins = seen.iter().map(|(slot, packet)| (*slot, Arc::clone(packet))).collect();
+            packet
         };
         if self.generation.load(Ordering::Acquire) != generation {
             return Err("render invalidated while evaluating".into());
@@ -1127,7 +1220,53 @@ impl PacketExecutor {
             info.crop_bounds = crop;
             result.set_raster_info(info)?;
         }
+        let changed = if instance.disabled || matches!(&instance.op, NodeOp::Pull { .. } | NodeOp::Container { .. }) {
+            Vec::new()
+        } else if let NodeOp::Push { fallback_frame, .. } = &instance.op {
+            if *fallback_frame == Some(request.frame) {
+                result.channels().iter().filter_map(|(name, channel)| {
+                    (name != DIRTY_CHANNEL && matches!(channel, Channel::Raster(_) | Channel::RasterInfo(_))).then(|| name.clone())
+                }).collect()
+            } else { Vec::new() }
+        } else {
+            result.changed_channels(baseline.as_deref())
+        };
+        result.set_dirty_channels(changed);
         result.set_dirty(stamp);
+        // Creation metadata is independent from dirty/last-change status.
+        // Channel payloads stay Arc-backed; only small sidecar records are copied.
+        let created = ChannelOrigin {
+            creator_node: node,
+            frame: request.frame,
+            composition_time_seconds: self.context_node_at(request.frame)?.time(),
+            created_unix_ns: DirtyStamp::now(0).timestamp_unix_ns,
+        };
+        let channel_names: Vec<String> = result.channels().keys().cloned().collect();
+        for name in &channel_names {
+            if result.channel_origin(name).is_some() { continue; }
+            if name == DIRTY_CHANNEL {
+                result.set_channel_origin(name, created.clone())?;
+                continue;
+            }
+            let channel = result.channel(name).ok_or("channel disappeared during provenance assignment")?;
+            // The highest-indexed connected input takes precedence, just as in DataMerge.
+            let inherited = input_origins.iter().rev().find_map(|(_, parent)| {
+                parent.channel(name).filter(|candidate| candidate.same_data(channel)).and_then(|_| parent.channel_origin(name))
+            }).or_else(|| {
+                input_origins.iter().rev().find_map(|(_, parent)| parent.channel(name).and_then(|_| parent.channel_origin(name)))
+            });
+            result.set_channel_origin(name, inherited.cloned().unwrap_or_else(|| created.clone()))?;
+        }
+        let dirty_names = result.dirty_channels().unwrap_or(&[]).to_vec();
+        for name in &channel_names {
+            if dirty_names.contains(name) {
+                result.set_channel_last_modified(name, ChannelModification { node, frame: request.frame, composition_time_seconds: created.composition_time_seconds, timestamp_unix_ns: created.created_unix_ns })?;
+            } else if result.channel_last_modified(name).is_none() {
+                if let Some(inherited) = input_origins.iter().rev().find_map(|(_, parent)| parent.channel_last_modified(name)) {
+                    result.set_channel_last_modified(name, inherited.clone())?;
+                }
+            }
+        }
         let result = Arc::new(result);
         let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
         if self.generation.load(Ordering::Acquire) != generation || self.dirty_stamp(node, output).map(|s| s.revision) != Some(stamp.revision) {
@@ -1145,6 +1284,8 @@ struct InputResolver<'a> {
     node: NodeId,
     generation: u64,
     source_generation: u64,
+    requested: RenderRequest,
+    observed: Mutex<BTreeMap<usize, Arc<Packet>>>,
 }
 
 impl UpstreamRequests for InputResolver<'_> {
@@ -1152,7 +1293,9 @@ impl UpstreamRequests for InputResolver<'_> {
         let instance = self.executor.prepared.graph.node(self.node).ok_or_else(|| format!("missing node {}", self.node))?;
         let upstream = instance.inputs.get(slot).ok_or_else(|| format!("node {} has no input socket {slot}", self.node))?.ok_or_else(|| format!("node {} input socket {slot} is not connected", self.node))?;
         let output = instance.input_outputs.get(slot).copied().unwrap_or(0);
-        self.executor.evaluate(upstream, output, request, self.generation)
+        let packet = self.executor.evaluate(upstream, output, request, self.generation)?;
+        self.observed.lock().unwrap_or_else(|error| error.into_inner()).entry(slot).or_insert_with(|| Arc::clone(&packet));
+        Ok(packet)
     }
 
     fn input_curve_data(&self, slot: usize, request: RenderRequest) -> Result<Arc<Packet>, String> {
@@ -1474,6 +1617,21 @@ mod node_contract_tests {
     }
 
     #[test]
+    fn per_node_diagnostics_distinguish_execution_from_cached_request() {
+        let mut graph = Graph::new();
+        let id = graph.add(NodeOp::Background { rgba: [0.1, 0.2, 0.3, 1.0], width: 4, height: 4 }, "BG").unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(id, 4, 4)).unwrap());
+        let executor = PacketExecutor::new(prepared, Arc::new(NoRasterAccess)).unwrap().with_node_diagnostics(true);
+        let roi = Region { x: 0, y: 0, width: 4, height: 4 };
+        executor.request_frame(id, 0, 1, roi).unwrap();
+        executor.request_frame(id, 0, 1, roi).unwrap();
+        let all = executor.node_diagnostics();
+        let result = all.get(&(1, id)).unwrap();
+        assert_eq!(result.executions, 1);
+        assert_eq!(result.cache_hits, 1);
+    }
+
+    #[test]
     fn concurrent_identical_requests_share_cached_packet() {
         let mut graph = Graph::new();
         let input = graph.add(NodeOp::ImageInput, "Input").unwrap();
@@ -1533,7 +1691,7 @@ mod node_contract_tests {
         let mut target_format = RasterFormat::rgba32f(Some([4, 5]));
         target_format.sample_format = SampleFormat::Unsigned16;
         target_format.alpha_mode = AlphaMode::Straight;
-        let writer = graph.add(NodeOp::Write { filename: "output.png".into(), first_frame: 1, last_frame: 3, frame_increment: 2, format: Some(target_format), force_resolution: true, roi_rows: 2, delay: 0 , border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear }, "Write").unwrap();
+        let writer = graph.add(NodeOp::Write { filename: "output.png".into(), first_frame: 1, last_frame: 3, frame_increment: 2, format: Some(target_format), force_resolution: true, roi_rows: 2, delay: 0 , border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear , renderable: true }, "Write").unwrap();
         graph.connect(reader, viewer, 0).unwrap();
         graph.connect(reader, writer, 0).unwrap();
         let mut settings = RenderSettings::for_output(viewer, 4, 5);
@@ -1612,14 +1770,39 @@ mod node_contract_tests {
         let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(viewer, 32, 32)).unwrap());
         let executor = PacketExecutor::new(Arc::clone(&prepared), Arc::new(RegionSourceAdapter { source: Arc::new(super::super::FrameSources::default()) })).unwrap();
         let roi = Region { x:0,y:0,width:1,height:1 };
-        let curve_packet = executor.request_native_frame(curve, 0, prepared.render.frame, roi).unwrap();
+        let curve_packet = executor.request_frame(curve, 0, prepared.render.frame, roi).unwrap();
         let ramp_packet = executor.request_data_frame(ramp, 0, prepared.render.frame).unwrap();
         assert!(matches!(curve_packet.channel("curve"), Some(Channel::Curve(data)) if data.vertices.len() == 4 && data.closed && data.mode == composition_core::CurveMode::Nurbs));
         assert!(matches!(ramp_packet.channel("ramp"), Some(Channel::Ramp(data)) if data.mode == composition_core::RampMode::Linear));
-        assert!(curve_packet.raster(RASTER_CHANNEL).is_ok() && ramp_packet.raster(RASTER_CHANNEL).is_ok());
+        assert!(curve_packet.raster(RASTER_CHANNEL).is_err() && ramp_packet.raster(RASTER_CHANNEL).is_ok());
+        assert!(executor.native_raster_size(curve, 0).is_err());
+        assert!(!executor.output_descriptions(curve).unwrap()[0].channels.iter().any(|channel| channel.name == RASTER_CHANNEL));
         assert!(curve_packet.dirty().is_some() && ramp_packet.dirty().is_some());
         assert!(executor.output_descriptions(curve).unwrap()[0].channels.iter().any(|channel| channel.contract == ChannelContract::Curve));
         assert!(executor.output_descriptions(ramp).unwrap()[0].channels.iter().any(|channel| channel.contract == ChannelContract::Ramp));
+    }
+
+    fn transparent_raster_input(graph: &mut Graph, target: NodeId, width: u32, height: u32) {
+        let background = graph.add(NodeOp::Background { rgba: [0.0; 4], width, height }, "Transparent raster").unwrap();
+        graph.connect(background, target, 0).unwrap();
+    }
+
+    #[test]
+    fn data_only_polycurve_preserves_named_point_without_raster() {
+        let mut graph = Graph::new();
+        let point = graph.add(NodeOp::Point { points: vec![composition_core::NamedPoint { name: "origin".into(), position: [14.0, 9.0], rgba: [0.25, 0.5, 0.75, 1.0] }] }, "Point").unwrap();
+        let curve = graph.add(NodeOp::poly_curve_default(), "Geometry").unwrap();
+        graph.connect(point, curve, 0).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(curve, 32, 32)).unwrap());
+        let executor = PacketExecutor::new(prepared, Arc::new(RegionSourceAdapter { source: Arc::new(super::super::FrameSources::default()) })).unwrap();
+        let packet = executor.request_frame(curve, 0, 1, Region { x: 0, y: 0, width: 32, height: 32 }).unwrap();
+        assert!(matches!(packet.channel("origin"), Some(Channel::PointRgba { position, .. }) if *position == [14.0, 9.0]));
+        assert!(packet.channel("curve").is_some());
+        assert!(packet.raster(RASTER_CHANNEL).is_err());
+        assert!(executor.native_raster_size(curve, 0).is_err());
+        let channels = &executor.output_descriptions(curve).unwrap()[0].channels;
+        assert!(!channels.iter().any(|channel| channel.name == RASTER_CHANNEL));
+        assert!(channels.iter().any(|channel| channel.name == "origin"));
     }
 
     #[test]
@@ -1631,6 +1814,7 @@ mod node_contract_tests {
             let NodeOp::PolyCurve { curve, options, fill_enabled, stroke_width, join, cap, .. } = &mut op else { unreachable!() };
             options.width = 96;
             options.height = 96;
+            options.apply = false;
             curve.vertices = [[32.0, 32.0], [64.0, 64.0]].into_iter().map(PolyVertex::new).collect();
             curve.mode = mode;
             curve.closed = false;
@@ -1640,6 +1824,7 @@ mod node_contract_tests {
             *join = StrokeJoin::Bevel;
             *cap = StrokeCap::Square;
             let node = graph.add(op, "Square cap").unwrap();
+            transparent_raster_input(&mut graph, node, 96, 96);
             let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(node, 96, 96)).unwrap());
             let executor = PacketExecutor::new(prepared, Arc::new(RegionSourceAdapter { source: Arc::new(super::super::FrameSources::default()) })).unwrap();
             let full = executor.request_native_frame(node, 0, 1, Region { x: 0, y: 0, width: 96, height: 96 }).unwrap();
@@ -1760,6 +1945,7 @@ mod node_contract_tests {
         let NodeOp::PolyCurve { curve, options, fill, stroke_width, .. } = &mut op else { unreachable!() };
         options.width = 40;
         options.height = 40;
+        options.apply = false;
         curve.vertices = [[8.0, 8.0], [32.0, 8.0], [32.0, 32.0], [8.0, 32.0]].into_iter().map(PolyVertex::new).collect();
         curve.vertices[1].weight = 2.0;
         curve.vertices[1].corner = true;
@@ -1768,6 +1954,7 @@ mod node_contract_tests {
         let mut expected = curve.clone();
         expected.fill_rgba = Some(*fill);
         let node = graph.add(op, "NURBS").unwrap();
+        transparent_raster_input(&mut graph, node, 40, 40);
         let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(node, 40, 40)).unwrap());
         let executor = PacketExecutor::new(prepared, Arc::new(RegionSourceAdapter { source: Arc::new(super::super::FrameSources::default()) })).unwrap();
         let full = executor.request_native_frame(node, 0, 1, Region { x: 0, y: 0, width: 40, height: 40 }).unwrap();
@@ -1814,6 +2001,7 @@ mod node_contract_tests {
         options.height = 96;
         options.use_crop = false;
         let source = graph.add(source_op, "Imported JSON").unwrap();
+        transparent_raster_input(&mut graph, source, 128, 96);
         let mut input_op = NodeOp::poly_curve_default();
         let NodeOp::PolyCurve { curve, curve_source, primary_file, stroke_enabled, options, .. } = &mut input_op else { unreachable!() };
         *curve = proxy;
@@ -1855,6 +2043,7 @@ mod node_contract_tests {
         options.width = 48;
         options.height = 48;
         let source = graph.add(source,"Source").unwrap();
+        transparent_raster_input(&mut graph, source, 48, 48);
         let pan = graph.add(NodeOp::Pan { zoom_origin: [0.0,0.0], zoom: 1.0, zoom_neutral: 0.0, move_by: [3.0,5.0] }, "Pan").unwrap();
         graph.connect(source,pan,0).unwrap();
         let mut render = NodeOp::poly_curve_default();

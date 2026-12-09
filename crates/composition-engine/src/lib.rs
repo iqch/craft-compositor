@@ -463,7 +463,7 @@ mod tests {
 }
 
 pub mod pull;
-pub use pull::{render_prepared_pull, render_prepared_pull_with_context, CacheStats, EvaluationContext, ExecutionContext, PacketExecutor, RegionSourceAdapter};
+pub use pull::{node_diagnostics_for_frame, NodeExecutionStats, render_prepared_pull, render_prepared_pull_with_context, CacheStats, EvaluationContext, ExecutionContext, PacketExecutor, RegionSourceAdapter};
 
 mod scheduler;
 pub use scheduler::{scheduler_stats, SchedulerStats};

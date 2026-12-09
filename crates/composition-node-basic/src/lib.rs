@@ -289,7 +289,7 @@ impl NodeKernel for BasicKernel {
             _ => node.op.generator_options().map(|options| RasterFormat::rgba32f(Some([options.width, options.height]))).unwrap_or_else(|| RasterFormat::rgba32f(None)),
         };
         node.outputs.iter().enumerate().map(|(index, port)| {
-            let mut description = if matches!(&node.op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. }) { OutputDescription { name: port.name.clone(), channels: vec![composition_node_api::ChannelDescription { name: composition_node_api::PARTICLES_CHANNEL.into(), contract: ChannelContract::Particles }] } } else if index == 1 && matches!(&node.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) { OutputDescription { name: port.name.clone(), channels: Vec::new() } } else { raster_output(&port.name, format.clone()) };
+            let mut description = if matches!(&node.op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. }) { OutputDescription { name: port.name.clone(), channels: vec![composition_node_api::ChannelDescription { name: composition_node_api::PARTICLES_CHANNEL.into(), contract: ChannelContract::Particles }] } } else if matches!(&node.op, NodeOp::Point { .. }) || (index == 1 && matches!(&node.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. })) { OutputDescription { name: port.name.clone(), channels: Vec::new() } } else { raster_output(&port.name, format.clone()) };
             if matches!(&node.op, NodeOp::ParticleRender { .. }) { description.channels.push(composition_node_api::ChannelDescription { name: composition_node_api::PARTICLES_CHANNEL.into(), contract: ChannelContract::Particles }); }
             if let NodeOp::Point { points } = &node.op {
                 for point in points {

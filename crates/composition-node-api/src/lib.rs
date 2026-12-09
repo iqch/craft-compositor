@@ -211,12 +211,58 @@ pub enum Channel {
     Particles(Arc<ParticleSystem>),
     Animated(Arc<AnimatedParameter>),
     Binary(Arc<[u8]>),
-    Dirty(DirtyStamp),
+    Dirty(Arc<[String]>),
+}
+
+impl Channel {
+    pub fn same_data(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Raster(a), Self::Raster(b)) => a.region == b.region && Arc::ptr_eq(&a.pixels, &b.pixels),
+            (Self::RasterInfo(a), Self::RasterInfo(b)) => a == b,
+            (Self::Curve(a), Self::Curve(b)) => Arc::ptr_eq(a, b),
+            (Self::Curves(a), Self::Curves(b)) => Arc::ptr_eq(a, b),
+            (Self::NativeCurves(a), Self::NativeCurves(b)) => Arc::ptr_eq(a, b),
+            (Self::Spline(a), Self::Spline(b)) => Arc::ptr_eq(a, b),
+            (Self::Ramp(a), Self::Ramp(b)) => Arc::ptr_eq(a, b),
+            (Self::Static(a), Self::Static(b)) => a == b,
+            (Self::Int2(a), Self::Int2(b)) => a == b,
+            (Self::Point(a), Self::Point(b)) => a == b,
+            (Self::PointRgba { position: ap, rgba: ac }, Self::PointRgba { position: bp, rgba: bc }) => ap == bp && ac == bc,
+            (Self::Matrix(a), Self::Matrix(b)) => a == b,
+            (Self::Particles(a), Self::Particles(b)) => Arc::ptr_eq(a, b),
+            (Self::Animated(a), Self::Animated(b)) => Arc::ptr_eq(a, b),
+            (Self::Binary(a), Self::Binary(b)) => Arc::ptr_eq(a, b),
+            (Self::Dirty(a), Self::Dirty(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// Immutable creation metadata; travels with a channel without copying its payload.
+/// `frame` and `composition_time_seconds` use the scene timeline, while
+/// `created_unix_ns` records the actual wall-clock instant of evaluation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelOrigin {
+    pub creator_node: composition_core::NodeId,
+    pub frame: i32,
+    pub composition_time_seconds: f64,
+    pub created_unix_ns: u128,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelModification {
+    pub node: composition_core::NodeId,
+    pub frame: i32,
+    pub composition_time_seconds: f64,
+    pub timestamp_unix_ns: u128,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Packet {
     channels: BTreeMap<String, Channel>,
+    origins: BTreeMap<String, ChannelOrigin>,
+    modifications: BTreeMap<String, ChannelModification>,
+    dirty_stamp: Option<DirtyStamp>,
 }
 
 impl Packet {
@@ -228,6 +274,9 @@ impl Packet {
         let name = name.into();
         if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
             return Err("packet channel names must be nonempty and contain no outer whitespace or control characters".into());
+        }
+        if name == DIRTY_CHANNEL && !matches!(channel, Channel::Dirty(_)) {
+            return Err("dirty is an engine-managed list of channel names".into());
         }
         if self.channels.contains_key(&name) {
             return Err(format!("duplicate packet channel {name}"));
@@ -249,6 +298,35 @@ impl Packet {
 
     pub fn channels(&self) -> &BTreeMap<String, Channel> {
         &self.channels
+    }
+
+    /// Creator identity and both timeline and absolute creation timestamps.
+    pub fn channel_origin(&self, name: &str) -> Option<&ChannelOrigin> {
+        self.origins.get(name)
+    }
+
+    /// Metadata is kept outside Channel so Arc-backed raster/particle data stay shared.
+    pub fn set_channel_origin(&mut self, name: &str, origin: ChannelOrigin) -> Result<(), String> {
+        if !self.channels.contains_key(name) { return Err(format!("no channel {name} to set origin")); }
+        if !origin.composition_time_seconds.is_finite() { return Err("origin composition time must be finite".into()); }
+        self.origins.insert(name.to_owned(), origin);
+        Ok(())
+    }
+
+    pub fn clear_channel_origin(&mut self, name: &str) {
+        self.origins.remove(name);
+        self.modifications.remove(name);
+    }
+
+    pub fn channel_last_modified(&self, name: &str) -> Option<&ChannelModification> {
+        self.modifications.get(name)
+    }
+
+    pub fn set_channel_last_modified(&mut self, name: &str, value: ChannelModification) -> Result<(), String> {
+        if !self.channels.contains_key(name) { return Err(format!("no channel {name} to set last modification")); }
+        if !value.composition_time_seconds.is_finite() { return Err("last modification composition time must be finite".into()); }
+        self.modifications.insert(name.to_owned(), value);
+        Ok(())
     }
 
     pub fn upsert(&mut self, name: impl Into<String>, channel: Channel) -> Result<(), String> {
@@ -283,6 +361,7 @@ impl Packet {
         for (name, channel) in upstream.channels() {
             if matches!(channel, Channel::Point(_) | Channel::PointRgba { .. } | Channel::Matrix(_) | Channel::Particles(_)) && !self.channels.contains_key(name) {
                 self.insert(name.clone(), channel.clone())?;
+                if let Some(origin) = upstream.channel_origin(name) { self.set_channel_origin(name, origin.clone())?; }
             }
         }
         Ok(())
@@ -309,16 +388,51 @@ impl Packet {
         }
     }
 
-    /// Engine-managed dirty channel. This is not an ordinary user parameter.
+    /// Internal timestamp for cache invalidation and output subscriptions.
+    /// It is separate from the public dirty channel.
     pub fn set_dirty(&mut self, value: DirtyStamp) {
-        self.channels.insert(DIRTY_CHANNEL.into(), Channel::Dirty(value));
+        self.dirty_stamp = Some(value);
     }
 
     pub fn dirty(&self) -> Option<DirtyStamp> {
+        self.dirty_stamp
+    }
+
+    /// Names changed by the current node evaluation, not inherited changes.
+    pub fn dirty_channels(&self) -> Option<&[String]> {
         match self.channels.get(DIRTY_CHANNEL) {
-            Some(Channel::Dirty(stamp)) => Some(*stamp),
+            Some(Channel::Dirty(names)) => Some(names.as_ref()),
             _ => None,
         }
+    }
+
+    pub fn set_dirty_channels(&mut self, names: impl IntoIterator<Item = String>) {
+        let mut names: Vec<String> = names.into_iter().filter(|name| !name.is_empty() && name != DIRTY_CHANNEL).collect();
+        names.sort_unstable();
+        names.dedup();
+        self.channels.insert(DIRTY_CHANNEL.into(), Channel::Dirty(names.into()));
+    }
+
+    /// Compare channel values without copying raster pixels or particle arrays.
+    /// Shared immutable allocations are compared by identity.
+    pub fn changed_channels(&self, input: Option<&Packet>) -> Vec<String> {
+        let mut changed = Vec::new();
+        for (name, value) in &self.channels {
+            if name == DIRTY_CHANNEL { continue; }
+            if !input.and_then(|packet| packet.channel(name)).is_some_and(|previous| value.same_data(previous)) {
+                changed.push(name.clone());
+            }
+        }
+        if let Some(input) = input {
+            for name in input.channels.keys() {
+                if name != DIRTY_CHANNEL && !self.channels.contains_key(name) {
+                    changed.push(name.clone());
+                }
+            }
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        changed
     }
 
     pub fn bytes_estimate(&self) -> usize {
@@ -339,10 +453,10 @@ impl Packet {
                 Channel::Particles(value) => std::mem::size_of::<ParticleSystem>().saturating_add(value.name.len()).saturating_add(value.particles.len().saturating_mul(std::mem::size_of::<Particle>())).saturating_add(value.particles.iter().map(|particle| particle.name.len()).sum::<usize>()),
                 Channel::Animated(value) => value.samples.iter().map(|(_, item)| item.to_string().len() + 4).sum(),
                 Channel::Binary(value) => value.len(),
-                Channel::Dirty(_) => std::mem::size_of::<DirtyStamp>(),
+                Channel::Dirty(names) => names.iter().map(String::len).sum::<usize>(),
             };
             name.len().saturating_add(content)
-        }).sum()
+        }).sum::<usize>().saturating_add(self.origins.iter().map(|(name, _)| name.len() + std::mem::size_of::<ChannelOrigin>()).sum::<usize>()).saturating_add(self.modifications.len().saturating_mul(std::mem::size_of::<ChannelModification>()))
     }
 }
 
@@ -534,15 +648,32 @@ mod tests {
     }
 
     #[test]
-    fn dirty_is_a_named_timestamp_channel() {
+    fn dirty_lists_modified_channel_names_and_keeps_stamp_internal() {
         let stamp = DirtyStamp::now(12);
         let mut packet = Packet::new();
         packet.insert("raster", Channel::Static(Value::Null)).unwrap();
         packet.set_dirty(stamp);
+        packet.set_dirty_channels(vec!["raster".into(), "particles".into(), "raster".into()]);
         assert_eq!(packet.dirty(), Some(stamp));
-        assert!(stamp.timestamp_unix_ns > 0);
+        assert_eq!(packet.dirty_channels().unwrap(), &["particles", "raster"]);
         assert!(matches!(packet.channel(DIRTY_CHANNEL), Some(Channel::Dirty(_))));
         assert!(packet.insert(DIRTY_CHANNEL, Channel::Static(Value::Null)).is_err());
+    }
+
+    #[test]
+    fn dirty_detection_uses_shared_raster_identity_without_copying_pixels() {
+        let region = Region { x: 0, y: 0, width: 2, height: 1 };
+        let raster = Raster::new(region, vec![Pixel { rgba: [0.1; 4] }; 2]).unwrap();
+        let mut input = Packet::new();
+        input.insert("beauty", Channel::Raster(raster.clone())).unwrap();
+        input.insert("mask", Channel::Raster(raster)).unwrap();
+        input.insert("point", Channel::Point([5.0, 7.0])).unwrap();
+        let mut output = input.clone();
+        output.upsert("mask", Channel::Raster(Raster::new(region, vec![Pixel { rgba: [0.2; 4] }; 2]).unwrap())).unwrap();
+        assert_eq!(output.changed_channels(Some(&input)), vec!["mask"]);
+        output.upsert("point", Channel::Point([3.0, 4.0])).unwrap();
+        assert_eq!(output.changed_channels(Some(&input)), vec!["mask", "point"]);
+        assert_eq!(input.changed_channels(Some(&input)), Vec::<String>::new());
     }
 
     #[test]
@@ -604,4 +735,22 @@ mod particle_packet_tests {
         system.particles.push(system.particles[0].clone());
         assert!(system.validate().is_err());
     }
+
+    #[test]
+    fn creation_metadata_tracks_frame_timeline_and_instant_without_copying_raster_pixels() {
+        let mut source = Packet::new();
+        let image = Raster::new(Region { x: 0, y: 0, width: 1, height: 1 }, vec![Pixel { rgba: [0.1, 0.2, 0.3, 0.4] }]).unwrap();
+        let shared = Arc::clone(&image.pixels);
+        source.insert("beauty", Channel::Raster(image)).unwrap();
+        let created = ChannelOrigin { creator_node: 7, frame: 31, composition_time_seconds: 1.25, created_unix_ns: 1234567890 };
+        source.set_channel_origin("beauty", created.clone()).unwrap();
+        let mut forwarded = source.clone();
+        forwarded.insert("depth", Channel::Static(Value::from(3))).unwrap();
+        assert_eq!(forwarded.channel_origin("beauty"), Some(&created));
+        assert!(forwarded.channel_origin("depth").is_none());
+        assert!(Arc::ptr_eq(&forwarded.raster("beauty").unwrap().pixels, &shared));
+        forwarded.upsert("beauty", Channel::Raster(Raster::new(Region { x: 0, y: 0, width: 1, height: 1 }, vec![Pixel { rgba: [0.9; 4] }]).unwrap())).unwrap();
+        assert_eq!(forwarded.channel_origin("beauty"), Some(&created));
+    }
+
 }

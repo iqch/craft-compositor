@@ -411,7 +411,7 @@ mod tests {
         let mut graph = Graph::new();
         let input = graph.add(NodeOp::Background { rgba: [0.0, 0.0, 0.0, 1.0], width: 640, height: 360 }, "Input").unwrap();
         let pan = graph.add(NodeOp::pan_default(), "Pan").unwrap();
-        let writer = graph.add(NodeOp::Write { filename: "unused.png".into(), first_frame: 1, last_frame: 1, frame_increment: 1, format: Some(RasterFormat::rgba32f(Some([1920, 1080]))), force_resolution: true, roi_rows: 16, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear }, "Writer").unwrap();
+        let writer = graph.add(NodeOp::Write { filename: "unused.png".into(), first_frame: 1, last_frame: 1, frame_increment: 1, format: Some(RasterFormat::rgba32f(Some([1920, 1080]))), force_resolution: true, roi_rows: 16, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear , renderable: true }, "Writer").unwrap();
         graph.connect(input, pan, 0).unwrap();
         graph.connect(pan, writer, 0).unwrap();
         let settings = ProjectSettings::default();
@@ -430,7 +430,7 @@ mod tests {
         image.save(&input).unwrap();
         let mut graph = Graph::new();
         let read = graph.add(NodeOp::Read { filename: input.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, before: BoundaryMode::Hold, after: BoundaryMode::Hold }, "Read").unwrap();
-        let write = graph.add(NodeOp::Write { filename: output.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, frame_increment: 1, format: Some(RasterFormat::rgba32f(Some([4, 3]))), force_resolution: true, roi_rows: 1, delay: 0 , border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear }, "Write").unwrap();
+        let write = graph.add(NodeOp::Write { filename: output.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, frame_increment: 1, format: Some(RasterFormat::rgba32f(Some([4, 3]))), force_resolution: true, roi_rows: 1, delay: 0 , border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear , renderable: true }, "Write").unwrap();
         let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
         graph.connect(read, write, 0).unwrap();
         graph.connect(write, viewer, 0).unwrap();
@@ -473,7 +473,7 @@ mod tests {
         let read = graph.add(NodeOp::Read { filename: input.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, before: BoundaryMode::Hold, after: BoundaryMode::Hold }, "Read").unwrap();
         let invert = graph.add(NodeOp::Invert, "Invert").unwrap();
         let exposure = graph.add(NodeOp::Exposure { stops: 1.0 }, "Exposure").unwrap();
-        let write = graph.add(NodeOp::Write { filename: output.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, frame_increment: 1, format: Some(RasterFormat::rgba32f(Some([4, 3]))), force_resolution: true, roi_rows: 1, delay: 0 , border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear }, "Write").unwrap();
+        let write = graph.add(NodeOp::Write { filename: output.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, frame_increment: 1, format: Some(RasterFormat::rgba32f(Some([4, 3]))), force_resolution: true, roi_rows: 1, delay: 0 , border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear , renderable: true }, "Write").unwrap();
         let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
         graph.connect(read, invert, 0).unwrap();
         graph.connect(invert, exposure, 0).unwrap();
@@ -513,7 +513,7 @@ mod tests {
     fn writer_dimensions_override_project_and_reader_dimensions() {
         let mut graph = Graph::new();
         let read = graph.add(NodeOp::Read { filename: "image.png".into(), first_frame: 1, last_frame: 1, before: BoundaryMode::Hold, after: BoundaryMode::Hold }, "Reader").unwrap();
-        let write = graph.add(NodeOp::Write { filename: "output.jpg".into(), first_frame: 1, last_frame: 1, frame_increment: 1, format: Some(RasterFormat::rgba32f(Some([1920, 1080]))), force_resolution: true, roi_rows: 16, delay: 0 , border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear }, "Writer").unwrap();
+        let write = graph.add(NodeOp::Write { filename: "output.jpg".into(), first_frame: 1, last_frame: 1, frame_increment: 1, format: Some(RasterFormat::rgba32f(Some([1920, 1080]))), force_resolution: true, roi_rows: 16, delay: 0 , border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear , renderable: true }, "Writer").unwrap();
         let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
         graph.connect(read, write, 0).unwrap();
         graph.connect(write, viewer, 0).unwrap();
@@ -535,7 +535,7 @@ mod tests {
         let settings = ProjectSettings::default();
         let mut graph = Graph::new();
         let reader = graph.add(NodeOp::Read { filename: input.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, before: BoundaryMode::Hold, after: BoundaryMode::Hold }, "Read").unwrap();
-        let write = graph.add(NodeOp::Write { filename: output.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, frame_increment: 1, format: Some(RasterFormat::rgba32f(Some([6, 4]))), force_resolution: false, roi_rows: 1, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear }, "Write").unwrap();
+        let write = graph.add(NodeOp::Write { filename: output.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, frame_increment: 1, format: Some(RasterFormat::rgba32f(Some([6, 4]))), force_resolution: false, roi_rows: 1, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear , renderable: true }, "Write").unwrap();
         let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
         graph.connect(reader, write, 0).unwrap();
         graph.connect(write, viewer, 0).unwrap();
@@ -828,7 +828,7 @@ mod crop_tests {
         let background = graph.add(NodeOp::Background { rgba: [1.0, 0.2, 0.0, 1.0], width: 4, height: 4 }, "Background").unwrap();
         let crop = graph.add(NodeOp::Crop { x: 1, y: 1, width: 2, height: 2 }, "Crop").unwrap();
         let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
-        let writer = graph.add(NodeOp::Write { filename: path.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, frame_increment: 1, format: None, force_resolution: true, roi_rows: 1, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear }, "Write").unwrap();
+        let writer = graph.add(NodeOp::Write { filename: path.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, frame_increment: 1, format: None, force_resolution: true, roi_rows: 1, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear , renderable: true }, "Write").unwrap();
         graph.connect(background, crop, 0).unwrap();
         graph.connect(crop, viewer, 0).unwrap();
         graph.connect(crop, writer, 0).unwrap();

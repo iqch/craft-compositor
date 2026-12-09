@@ -18,7 +18,10 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
             let input = if node.inputs[0].is_some() { upstream.input(0, request)? } else { return Ok(Packet::new()); };
             let mut output = Packet::new();
             for (name, channel) in input.channels() {
-                if !excluded.iter().any(|blocked| blocked == name) { output.insert(name.clone(), channel.clone())?; }
+                if !excluded.iter().any(|blocked| blocked == name) {
+                    output.insert(name.clone(), channel.clone())?;
+                    if let Some(origin) = input.channel_origin(name) { output.set_channel_origin(name, origin.clone())?; }
+                }
             }
             Ok(output)
         }
@@ -31,7 +34,12 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
                     let target = if output.channel(name).is_some_and(|previous| channel_type(previous) != channel_type(channel)) {
                         format!("{name}::{}", channel_type(channel))
                     } else { name.clone() };
-                    output.upsert(target, channel.clone())?;
+                    output.upsert(&target, channel.clone())?;
+                    if let Some(origin) = input.channel_origin(name) {
+                        output.set_channel_origin(&target, origin.clone())?;
+                    } else {
+                        output.clear_channel_origin(&target);
+                    }
                 }
             }
             Ok(output)
@@ -96,4 +104,27 @@ mod tests {
         assert!(filtered.channel("point").is_none());
         assert!(filtered.channel("keep").is_some());
     }
+    #[test]
+    fn merge_and_filter_preserve_creator_metadata_from_actual_source() {
+        let mut graph = Graph::new();
+        let merge = graph.add(NodeOp::DataMerge { inputs: 2 }, "Merge").unwrap();
+        let left = graph.add(NodeOp::ImageInput, "A").unwrap();
+        let right = graph.add(NodeOp::ImageInput, "B").unwrap();
+        graph.connect(left, merge, 0).unwrap();
+        graph.connect(right, merge, 1).unwrap();
+        let mut a = Packet::new();
+        a.insert("a", Channel::Point([1.0, 2.0])).unwrap();
+        a.set_channel_origin("a", composition_node_api::ChannelOrigin { creator_node: left, frame: 3, composition_time_seconds: 0.125, created_unix_ns: 111 }).unwrap();
+        let mut b = Packet::new();
+        b.insert("a", Channel::Point([3.0, 4.0])).unwrap();
+        b.set_channel_origin("a", composition_node_api::ChannelOrigin { creator_node: right, frame: 7, composition_time_seconds: 0.2916666666666667, created_unix_ns: 222 }).unwrap();
+        let merged = evaluate(graph.node(merge).unwrap(), req(), &Inputs(vec![a, b])).unwrap();
+        let origin = merged.channel_origin("a").unwrap().clone();
+        assert_eq!((origin.creator_node, origin.frame, origin.created_unix_ns), (right, 7, 222));
+        let filter = graph.add(NodeOp::DataFilter { excluded: vec![] }, "Filter").unwrap();
+        graph.connect(merge, filter, 0).unwrap();
+        let filtered = evaluate(graph.node(filter).unwrap(), req(), &Inputs(vec![merged])).unwrap();
+        assert_eq!(filtered.channel_origin("a"), Some(&origin));
+    }
+
 }
