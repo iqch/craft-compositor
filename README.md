@@ -1,3 +1,31 @@
+# Craft Compositor — shared engine and independent CLI client
+
+**Current documentation baseline: R64 (2026-12-09).** Craft Compositor is a GUI-independent Rust rendering library workspace **and** hosts its own separate command-line/HTTP client package, `craft-compositor-cli`. The CLI binary is `craft-compositor_cli.exe`; it is a peer client of the libraries, not a part of `composecraft-runtime` and not a service called by ComposeCraft or AniCraft.
+
+- [Current R56–R64 architecture and change summary](docs/current-architecture.md)
+- [Standalone CLI: render, HTTP, endpoint, JSON override and Writer selection](docs/cli.md)
+- [Packet data: `dirty`, creation/last-modified provenance, zero-copy transport and PolyCurve](docs/packet-channels.md)
+- [Per-node timing and cache diagnostics](docs/node-diagnostics.md)
+- [Consumer update procedure](docs/consumer-integration.md)
+
+From the Craft Compositor repository:
+
+```powershell
+cargo test --workspace --jobs 8
+cargo build --release --workspace --jobs 8
+# target\release\craft-compositor_cli.exe is produced by the workspace build.
+# To build only this client:
+cargo build --release -p craft-compositor-cli --bin craft-compositor_cli --jobs 8
+```
+
+**Production CLI behavior:** `--render` evaluates enabled `Write` nodes with `renderable=true` (default false); `--server` exposes configurable `--bind` and `--endpoint`, reports per-node diagnostics and supports a connected Viewer preview when no Writer qualifies. Use `--override '{"NodeName":{"parameter":value}}'` for in-memory parameter changes and `--stats PATH` for a JSON report. This client is standalone; dependent applications do not import its HTTP code. [Complete usage and security notes](docs/cli.md).
+
+**Rebuild policy:** do not advance `composition-core::SOURCE_REVISION` for release labeling. Use `composecraft-runtime::SOURCE_REVISION`; consumers need a new pinned Git commit only after the engine/tests are validated. The local default `scripts\build\build.cmd` may publish changes; use `local` for a non-publishing validation run. Historical sections below describe older revisions, not the current architecture.
+
+---
+
+## Historical release notes (retained)
+
 ## R59 — Cold-history Pull replay (source candidate)
 
 Pull no longer silently drops named non-raster channels when its requested previous frame was not evaluated. The executor first reads the Push cache; on a miss with a positive offset, it reconstructs producer frames chronologically from the project start or the nearest available cached frame. Full typed packets, including particles, curve, spline, Point and raster, remain unchanged by the temporal transport. An unavailable frame before the project start or a zero-offset feedback miss continues to use the safe fallback. See [R59 progress](docs/progress/2026-12-09-r59-cold-history-replay.md). Rust verification is pending.
@@ -90,8 +118,9 @@ Shared, GUI-independent Rust composition library extracted from ComposeCraft R12
 - `composition-io-files`: file sources/sinks.
 - `composecraft-ofx`: native OpenFX host, including C sources and headers.
 - `composecraft-runtime`: library entry points for embedded FX, branch rendering, and ordinary Viewer/Writer I/O.
+- `craft-compositor-cli`: **independent binary client**, with `--render` and `--server`; never a dependency of the runtime.
 
-No GUI, egui, Python, application documents or process orchestration. ComposeCraft retains the controller, presets, UI, CLI and PhotoCraft session transport; AniCraft retains its stage, document and editor integration. Both use this same engine. Application-specific boundary names in the existing embedded compatibility adapter are preserved.
+The **shared library crates** contain no GUI, egui, Python, HTTP listeners, CLI argument parsing or application document/process orchestration; those concerns belong to independent client crates. ComposeCraft retains the controller, presets, UI and application/session integration; AniCraft retains its stage, document and editor integration. Both use this same engine. A separate `craft-compositor-cli` workspace client provides `craft-compositor_cli.exe`; its CLI/HTTP implementation is not linked into the shared runtime. Application-specific boundary names in the existing embedded compatibility adapter are preserved.
 
 ## Build and test
 

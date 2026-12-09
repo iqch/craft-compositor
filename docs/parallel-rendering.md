@@ -1,3 +1,5 @@
+> **R64 current note:** the approved historical scheduling design below predates R60 temporal full-packet reuse. R60 restored parallel independent raster stripes even for graphs with Push/Pull, while full-frame temporal feedback is evaluated/reused separately. See [R60 progress](progress/2026-12-09-r60-temporal-render-performance.md), [particle feedback](particles.md), and [node diagnostics](node-diagnostics.md).
+
 # Parallel ROI rendering — approved architecture
 
 Decision date: 2026-11-27. Baseline: craft-compositor CORE-R17 (`cc.09.zip`).

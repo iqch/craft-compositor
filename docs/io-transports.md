@@ -1,3 +1,5 @@
+> **R64 current implementation note:** the older transport/agent proposal below is retained for history and must not be treated as a description of the standalone HTTP render client. HTTP `/render` is implemented solely by the separate `craft-compositor-cli` crate; no HTTP listener or file-system override mechanism is part of the engine runtime. `Write.renderable` defaults to false and controls automatic CLI Writer selection. See [CLI](cli.md) for its exact API, limits and security caveats.
+
 # Read / Write transport plan
 
 ## Principle

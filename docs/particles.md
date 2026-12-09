@@ -1,3 +1,5 @@
+> **R64 current note:** the particle system uses typed packets and immutable `Arc` storage. R60 caches full-frame temporal packets across ROI requests (including `Push.max_frames=1`) and restores independent raster-stripe parallelism. See [packet channels](packet-channels.md), [diagnostics](node-diagnostics.md) and [R60 progress](progress/2026-12-09-r60-temporal-render-performance.md). Earlier sections below are historical implementation notes.
+
 # CORE-R45 — ParticleSystem packet contract and CPU particle nodes
 
 The shared Craft-Compositor core owns the particle data type and its evaluation. ComposeCraft is the editor; AniCraft is a possible host supplying live point/curve/raster inputs. There is no release pin to either host; consumers resolve the current `craft-compositor` GitHub `main` through Cargo and refresh their lockfiles deliberately.

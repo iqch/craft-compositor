@@ -1,3 +1,5 @@
+> **R64 current note:** this is a historical Natron-oriented catalog, not the list of currently implemented `NodeOp` variants. The current 49-operation contract inventory is in [R61 channel tracking](progress/2026-12-09-r61-channel-tracking.md), and [packet channels](packet-channels.md) explains creation, modification, pass-through and dirty semantics.
+
 # Каталог нод оригинального Natron
 
 Источник: документация оригинального Natron 2.6 из предоставленного архива, 572 описания плагинов.
