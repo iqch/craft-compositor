@@ -4,3 +4,4 @@
 *.log
 /.delta/
 /.versions/
+/scripts/
