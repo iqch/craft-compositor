@@ -444,6 +444,7 @@ impl PacketExecutor {
                     scope = None;
                 }
             }
+            if self.prepared.graph.node(current).is_some_and(|entry| matches!(&entry.op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. })) { scope = None; }
             cache.invalidate_node(current, port, frame, scope);
             if let Some(index) = port { stamps.insert((current, index), stamp); }
             notifications.push(OutputDirty { node: current, output: port, frame, region: scope, revision, timestamp_unix_ns: stamp.timestamp_unix_ns });
@@ -1134,6 +1135,7 @@ impl PacketExecutor {
         }
         let request = if !instance.disabled && output == 1 && matches!(&instance.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) { RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, canvas: (self.prepared.render.width, self.prepared.render.height), ..request } } else { request };
         let key = CacheKey { node, output, frame: request.frame, region: request.region, canvas: request.canvas };
+        let particle_data_key = matches!(&instance.op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. }).then(|| CacheKey { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..key });
         let flight = {
             let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
             if flights.len() >= DEFAULT_CACHE_ENTRIES { flights.retain(|_, value| value.strong_count() != 0); }
@@ -1147,10 +1149,19 @@ impl PacketExecutor {
         let (stamp, source_generation) = {
             let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
             if self.generation.load(Ordering::Acquire) != generation { return Err("render invalidated while evaluating".into()); }
-            if let Some(hit) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-                let valid_temporal = !matches!(&instance.op, NodeOp::Push { .. }) || super::push_pull::read((self.temporal_scope(node), node), request.frame, request.region, request.canvas).is_some();
-                if valid_temporal { self.note_cache_hit(request.frame, node); return Ok(hit); }
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(shared) = particle_data_key.filter(|shared| *shared != key).and_then(|shared| cache.get(&shared)) {
+                if !shared.channels().values().any(|channel| matches!(channel, Channel::Raster(_) | Channel::RasterInfo(_))) {
+                    drop(cache);
+                    self.note_cache_hit(request.frame, node);
+                    return Ok(shared);
+                }
             }
+            if let Some(hit) = cache.get(&key) {
+                let valid_temporal = !matches!(&instance.op, NodeOp::Push { .. }) || super::push_pull::read((self.temporal_scope(node), node), request.frame, request.region, request.canvas).is_some();
+                if valid_temporal { drop(cache); self.note_cache_hit(request.frame, node); return Ok(hit); }
+            }
+            drop(cache);
             (self.ensure_dirty_stamp(node, output), self.source_generation.load(Ordering::Acquire))
         };
         let _node_timer = self.diagnostics_enabled.then(|| NodeTimer { executor: self, node, frame: request.frame, start: Instant::now() });
@@ -1279,7 +1290,8 @@ impl PacketExecutor {
         if self.generation.load(Ordering::Acquire) != generation || self.dirty_stamp(node, output).map(|s| s.revision) != Some(stamp.revision) {
             return Err("render invalidated while evaluating".into());
         }
-        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, Arc::clone(&result));
+        let shared = particle_data_key.filter(|_| !result.channels().values().any(|channel| matches!(channel, Channel::Raster(_) | Channel::RasterInfo(_))));
+        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(shared.unwrap_or(key), Arc::clone(&result));
         Ok(result)
     }
 }
@@ -2621,6 +2633,102 @@ mod temporal_contract_tests {
         assert_eq!(report.get(&(1, rendered)).unwrap().executions, 1);
         assert_eq!(executor.render_raster_frame(viewer, 0, 2, region, false).unwrap().0.len(), 12);
         assert_eq!(executor.node_diagnostics().get(&(2, push)).unwrap().executions, 1);
+    }
+
+    #[test]
+    fn particle_data_is_computed_once_across_render_stripes() {
+        let mut graph = Graph::new();
+        let previous = graph.add(NodeOp::Pull { source: "Stripe history".into(), offset: 1 }, "Previous state").unwrap();
+        let emitter = graph.add(NodeOp::particle_emit_default(), "Emit global state").unwrap();
+        let simulate = graph.add(NodeOp::particle_simulate_default(), "Advance global state").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 2, fallback_frame: Some(1) }, "Stripe history").unwrap();
+        let merge = graph.add(NodeOp::Merge { operation: composition_core::MergeOperation::Transient, mix: 1.0, format_source: composition_core::MergeFormatSource::B, swap: false }, "Keep state").unwrap();
+        let render = graph.add(NodeOp::particle_render_default(), "Draw particles").unwrap();
+        graph.connect(previous, emitter, 0).unwrap();
+        graph.connect(emitter, simulate, 0).unwrap();
+        graph.connect(simulate, push, 0).unwrap();
+        graph.connect(simulate, merge, 0).unwrap();
+        graph.connect(push, merge, 1).unwrap();
+        graph.connect(merge, render, 0).unwrap();
+        let settings = RenderSettings::for_output(render, 10, 17);
+        let prepared = Arc::new(PreparedGraph::new(graph, settings).unwrap());
+        let runtime = PacketExecutor::new(prepared, Arc::new(composition_node_api::EmptySource)).unwrap().with_node_diagnostics(true);
+        std::thread::scope(|scope| {
+            let runtime = &runtime;
+            for y in 0..17 {
+                scope.spawn(move || {
+                    let band = Region { x: 0, y, width: 10, height: 1 };
+                    assert_eq!(runtime.request_frame(render, 0, 1, band).unwrap().raster(RASTER_CHANNEL).unwrap().region, band);
+                });
+            }
+        });
+        let stats = runtime.node_diagnostics();
+        assert_eq!(stats.get(&(1, emitter)).unwrap().executions, 1);
+        assert_eq!(stats.get(&(1, simulate)).unwrap().executions, 1);
+        assert_eq!(stats.get(&(1, push)).unwrap().executions, 1);
+        assert_eq!(stats.get(&(1, merge)).unwrap().executions, 1);
+        assert_eq!(stats.get(&(1, render)).unwrap().executions, 17);
+    }
+
+    #[test]
+    fn particle_cache_is_invalidated_by_a_local_dirty_region() {
+        let mut graph = Graph::new();
+        let emitter = graph.add(NodeOp::particle_emit_default(), "Mutable particles").unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(emitter, 12, 20)).unwrap());
+        let runtime = PacketExecutor::new(prepared, Arc::new(composition_node_api::EmptySource)).unwrap().with_node_diagnostics(true);
+        let first = Region { x: 0, y: 0, width: 12, height: 3 };
+        let modified = Region { x: 0, y: 12, width: 12, height: 3 };
+        runtime.request_frame(emitter, 0, 1, first).unwrap();
+        runtime.request_frame(emitter, 0, 1, modified).unwrap();
+        assert_eq!(runtime.node_diagnostics().get(&(1, emitter)).unwrap().executions, 1);
+        runtime.mark_output_dirty(emitter, 0, Some(1), Some(modified)).unwrap();
+        runtime.request_frame(emitter, 0, 1, first).unwrap();
+        assert_eq!(runtime.node_diagnostics().get(&(1, emitter)).unwrap().executions, 2);
+    }
+
+    #[test]
+    fn particle_render_keeps_source_raster_at_each_roi() {
+        let mut graph = Graph::new();
+        let background = graph.add(NodeOp::Background { rgba: [0.2, 0.4, 0.6, 1.0], width: 8, height: 10 }, "Background").unwrap();
+        let emitter = graph.add(NodeOp::particle_emit_default(), "Add particle channel").unwrap();
+        let simulate = graph.add(NodeOp::particle_simulate_default(), "Advance particles").unwrap();
+        let render = graph.add(NodeOp::particle_render_default(), "Draw onto background").unwrap();
+        graph.connect(background, emitter, 0).unwrap();
+        graph.connect(emitter, simulate, 0).unwrap();
+        graph.connect(simulate, render, 0).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(render, 8, 10)).unwrap());
+        let runtime = PacketExecutor::new(prepared, Arc::new(composition_node_api::EmptySource)).unwrap();
+        for y in [2, 6] {
+            let band = Region { x: 0, y, width: 8, height: 2 };
+            let rendered = runtime.request_frame(render, 0, 1, band).unwrap();
+            let raster = rendered.raster(RASTER_CHANNEL).unwrap();
+            assert_eq!(raster.region, band);
+            assert_eq!(raster.pixels.len(), 16);
+            assert_eq!(raster.pixels[7].rgba, [0.2, 0.4, 0.6, 1.0]);
+        }
+    }
+
+    #[test]
+    fn independent_background_is_rendered_per_roi_without_repeating_simulation() {
+        let mut graph = Graph::new();
+        let emitter = graph.add(NodeOp::particle_emit_default(), "Global particles").unwrap();
+        let simulate = graph.add(NodeOp::particle_simulate_default(), "One simulation").unwrap();
+        let background = graph.add(NodeOp::Background { rgba: [0.1, 0.2, 0.3, 1.0], width: 8, height: 10 }, "Independent background").unwrap();
+        let render = graph.add(NodeOp::particle_render_default(), "Render bands").unwrap();
+        graph.connect(emitter, simulate, 0).unwrap();
+        graph.connect(simulate, render, 0).unwrap();
+        graph.connect(background, render, 1).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(render, 8, 10)).unwrap());
+        let runtime = PacketExecutor::new(prepared, Arc::new(composition_node_api::EmptySource)).unwrap().with_node_diagnostics(true);
+        for y in 0..10 {
+            let band = Region { x: 0, y, width: 8, height: 1 };
+            assert_eq!(runtime.request_frame(render, 0, 1, band).unwrap().raster(RASTER_CHANNEL).unwrap().region, band);
+        }
+        let stats = runtime.node_diagnostics();
+        assert_eq!(stats.get(&(1, emitter)).unwrap().executions, 1);
+        assert_eq!(stats.get(&(1, simulate)).unwrap().executions, 1);
+        assert_eq!(stats.get(&(1, background)).unwrap().executions, 10);
+        assert_eq!(stats.get(&(1, render)).unwrap().executions, 10);
     }
 
     #[test]

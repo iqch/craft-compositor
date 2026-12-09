@@ -411,8 +411,12 @@ fn raster_at(raster: &Raster, region: Region) -> Vec<Pixel> {
 
 fn render(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
     let NodeOp::ParticleRender { mode, size_scale, velocity_scale, operation, apply_to_input, .. } = &node.op else { unreachable!() };
-    let particle_input = upstream.input(0, request)?;
+    let particle_request = RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request };
+    let particle_data = upstream.input(0, particle_request)?;
     let raster_input = if node.inputs.get(1).copied().flatten().is_some() { Some(upstream.input(1, request)?) } else { None };
+    let independent_raster = raster_input.as_deref().and_then(|packet| packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA")).ok()).is_some();
+    let need_primary_raster = *apply_to_input && !independent_raster && (particle_data.raster(RASTER_CHANNEL).is_ok() || particle_data.raster("RGBA").is_ok());
+    let particle_input = if need_primary_raster && request.region != particle_request.region { upstream.input(0, request)? } else { particle_data };
     let system = particle_input.particles().ok_or("ParticleRender requires a particles channel")?;
     let base = if *apply_to_input { raster_input.as_deref().and_then(|input| input.raster(RASTER_CHANNEL).or_else(|_| input.raster("RGBA")).ok())
         .or_else(|| particle_input.raster(RASTER_CHANNEL).or_else(|_| particle_input.raster("RGBA")).ok()) } else { None };
