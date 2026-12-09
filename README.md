@@ -1,3 +1,7 @@
+## R59 — Cold-history Pull replay (source candidate)
+
+Pull no longer silently drops named non-raster channels when its requested previous frame was not evaluated. The executor first reads the Push cache; on a miss with a positive offset, it reconstructs producer frames chronologically from the project start or the nearest available cached frame. Full typed packets, including particles, curve, spline, Point and raster, remain unchanged by the temporal transport. An unavailable frame before the project start or a zero-offset feedback miss continues to use the safe fallback. See [R59 progress](docs/progress/2026-12-09-r59-cold-history-replay.md). Rust verification is pending.
+
 ## R56 — Packet-preserving particles, DataFilter/DataMerge/Point (candidate)
 
 Particle Emit and Particle Simulate pass through all input packet channels including raster pixels and metadata; Particle Render uses the configured fallback dimensions when no raster is available. DataFilter inspects and removes selected channels, DataMerge combines multiple input packets with later inputs replacing matching name/type, and Point creates or updates named position+RGBA channels. See [R56 progress](docs/progress/2026-12-09-r56-packet-data-nodes.md). Rust/Cargo verification pending.

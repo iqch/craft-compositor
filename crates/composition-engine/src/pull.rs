@@ -12,8 +12,6 @@ use std::sync::{mpsc, Arc, Mutex, Weak};
 const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CACHE_ENTRIES: usize = 512;
 
-// Reject implicit temporal recursion before acquiring a flight mutex. In a
-// frame-feedback graph an uncached Pull may otherwise reenter the same node.
 thread_local! {
     static ACTIVE_EVALUATIONS: RefCell<HashSet<(usize, NodeId, usize, i32)>> = RefCell::new(HashSet::new());
 }
@@ -23,7 +21,7 @@ impl ActiveEvaluation {
     fn enter(key: (usize, NodeId, usize, i32)) -> Result<Self, String> {
         if !ACTIVE_EVALUATIONS.with(|active| {
             let mut active = active.borrow_mut();
-            if active.iter().any(|other| other.0 == key.0 && other.1 == key.1 && other.2 == key.2) { false }
+            if active.contains(&key) { false }
             else { active.insert(key) }
         }) {
             return Err(format!("temporal feedback cycle at node {} frame {}", key.1, key.3));
@@ -983,7 +981,7 @@ impl PacketExecutor {
     fn evaluate_pull(&self, instance: &Node, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
         let NodeOp::Pull { source, offset } = &instance.op else { unreachable!() };
         let target = request.frame.checked_sub(i32::try_from(*offset).map_err(|_| "Pull offset exceeds i32")?).ok_or("Pull target frame overflow")?;
-        let Some((push_id, fallback_frame)) = super::push_pull::lookup(&self.prepared.graph, source)? else {
+        let Some((push_id, _fallback_frame)) = super::push_pull::lookup(&self.prepared.graph, source)? else {
             return Self::temporal_blank(request);
         };
         let push = self.prepared.graph.node(push_id).ok_or_else(|| format!("missing Push {push_id}"))?;
@@ -992,8 +990,24 @@ impl PacketExecutor {
         if let Some(packet) = super::push_pull::read(owner, target, request.region, request.canvas) {
             return Ok(Arc::new(packet));
         }
-        // A missing frame must not trigger evaluation of the producer. Only
-        // its fallback input may be evaluated, avoiding inadvertent recursion.
+        if *offset > 0 && target >= self.prepared.render.first_frame && target <= self.prepared.render.last_frame {
+            let first = self.prepared.render.first_frame;
+            let mut begin = first;
+            for frame in (first..target).rev() {
+                if super::push_pull::read(owner, frame, request.region, request.canvas).is_some() {
+                    begin = frame + 1;
+                    break;
+                }
+            }
+            let mut latest = None;
+            for frame in begin..=target {
+                let earlier = RenderRequest { frame, ..request };
+                latest = Some(self.evaluate(push_id, 0, earlier, generation)?);
+            }
+            if let Some(packet) = latest {
+                return Ok(packet);
+            }
+        }
         let fallback_request = if target < self.prepared.render.first_frame || target > self.prepared.render.last_frame { request } else { requested };
         self.temporal_fallback(push, fallback_request, generation)
     }
@@ -2129,7 +2143,7 @@ mod temporal_contract_tests {
         let second = executor(graph.clone(), pull);
         assert_eq!(sample(&second, pull, 3), [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(sample(&second, pull, 2), [0.0, 1.0, 0.0, 1.0]);
-        assert_eq!(sample(&second, pull, 4), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(sample(&second, pull, 4), [1.0, 0.0, 0.0, 1.0]);
         let recreated: Graph = serde_json::from_str(&serde_json::to_string(&graph).unwrap()).unwrap();
         recreated.validate().unwrap();
         assert_eq!(sample(&executor(recreated, pull), pull, 3), [1.0, 0.0, 0.0, 1.0]);
@@ -2176,7 +2190,65 @@ mod temporal_contract_tests {
     }
 
     #[test]
-    fn pull_without_saved_forced_frame_uses_fallback_without_inventing_channels() {
+    fn uncached_pull_replays_particle_feedback_before_rendering_requested_frame() {
+        let mut graph = Graph::new();
+        let pull = graph.add(NodeOp::Pull { source: "Replay particle history".into(), offset: 1 }, "Previous particles").unwrap();
+        let mut emit_op = NodeOp::particle_emit_default();
+        if let NodeOp::ParticleEmit { rate, .. } = &mut emit_op { *rate = 2; }
+        let emit = graph.add(emit_op, "Emit particles").unwrap();
+        let simulate = graph.add(NodeOp::particle_simulate_default(), "Advance particles").unwrap();
+        let background = graph.add(NodeOp::Background { rgba: [0.25, 0.5, 0.75, 1.0], width: 3, height: 2 }, "Fallback frame").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 8, fallback_frame: Some(1) }, "Replay particle history").unwrap();
+        graph.connect(pull, emit, 0).unwrap();
+        graph.connect(emit, simulate, 0).unwrap();
+        graph.connect(simulate, push, 0).unwrap();
+        graph.connect(background, push, 1).unwrap();
+        graph.validate().unwrap();
+        let reader = executor(graph, pull);
+        let region = Region { x: 0, y: 0, width: 3, height: 2 };
+        let previous = reader.request_frame(pull, 0, 4, region).unwrap();
+        let particles = &previous.particles().expect("Pull must keep the particle system").particles;
+        assert_eq!(particles.len(), 6);
+        assert!(particles.iter().any(|p| p.born == 1.0));
+        assert!(particles.iter().any(|p| p.born == 2.0));
+        assert!(particles.iter().any(|p| p.born == 3.0));
+        assert!(previous.raster(RASTER_CHANNEL).is_ok());
+        let current = reader.request_frame(push, 0, 4, region).unwrap();
+        assert_eq!(current.particles().unwrap().particles.len(), 8);
+    }
+
+    #[test]
+    fn uncached_pull_preserves_point_and_forced_fallback_raster() {
+        let mut graph = Graph::new();
+        let point = graph.add(NodeOp::point_default(), "Point data for cold history").unwrap();
+        let background = graph.add(NodeOp::Background { rgba: [0.1, 0.2, 0.3, 1.0], width: 3, height: 2 }, "Fallback with cold data").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 2, fallback_frame: Some(3) }, "Cold full packet").unwrap();
+        let pull = graph.add(NodeOp::Pull { source: "Cold full packet".into(), offset: 1 }, "Cold previous").unwrap();
+        graph.connect(point, push, 0).unwrap();
+        graph.connect(background, push, 1).unwrap();
+        graph.validate().unwrap();
+        let reader = executor(graph, pull);
+        let packet = reader.request_frame(pull, 0, 4, Region { x: 0, y: 0, width: 3, height: 2 }).unwrap();
+        assert_eq!(packet.point("point"), Some([0.0, 0.0]));
+        assert_eq!(packet.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.1, 0.2, 0.3, 1.0]);
+    }
+
+    #[test]
+    fn same_frame_pull_miss_uses_fallback_without_recursion() {
+        let mut graph = Graph::new();
+        let pull = graph.add(NodeOp::Pull { source: "Zero delay owner".into(), offset: 0 }, "Zero delay reader").unwrap();
+        let fallback = graph.add(NodeOp::Background { rgba: [0.0, 0.25, 0.5, 1.0], width: 3, height: 2 }, "Zero delay fallback").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 8, fallback_frame: None }, "Zero delay owner").unwrap();
+        graph.connect(pull, push, 0).unwrap();
+        graph.connect(fallback, push, 1).unwrap();
+        graph.validate().unwrap();
+        let reader = executor(graph, pull);
+        let packet = reader.request_frame(pull, 0, 3, Region { x: 0, y: 0, width: 3, height: 2 }).unwrap();
+        assert_eq!(packet.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.0, 0.25, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn pull_evaluates_missing_forced_frame_and_preserves_channels() {
         let mut graph = Graph::new();
         let point = graph.add(NodeOp::point_default(), "Unrendered point").unwrap();
         let fallback = graph.add(NodeOp::Background { rgba: [0.0, 0.5, 0.0, 1.0], width: 3, height: 2 }, "Fallback image").unwrap();
@@ -2187,7 +2259,7 @@ mod temporal_contract_tests {
         graph.validate().unwrap();
         let reader = executor(graph, pull);
         let packet = reader.request_frame(pull, 0, 2, Region { x: 0, y: 0, width: 3, height: 2 }).unwrap();
-        assert!(packet.point("point").is_none());
+        assert_eq!(packet.point("point"), Some([0.0, 0.0]));
         assert_eq!(packet.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.0, 0.5, 0.0, 1.0]);
     }
 
@@ -2197,7 +2269,7 @@ mod temporal_contract_tests {
         let producer = executor(graph.clone(), push);
         for frame in [2, 3, 4] { assert_eq!(sample(&producer, push, frame), [1.0, 0.0, 0.0, 1.0]); }
         let reader = executor(graph, pull);
-        assert_eq!(sample(&reader, pull, 3), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(sample(&reader, pull, 3), [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(sample(&reader, pull, 4), [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(sample(&reader, pull, 5), [1.0, 0.0, 0.0, 1.0]);
     }
