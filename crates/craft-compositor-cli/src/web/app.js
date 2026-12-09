@@ -13,6 +13,7 @@
 	let maxFrame = frame;
 	let currentRequest = false;
 	let requestedFrame = null;
+	let reloadQueued = false;
 	let activeOutput = 0;
 	let renderSerial = 0;
 	let outputs = [];
@@ -171,7 +172,10 @@
 			clearRender(`Render failed: ${error.message}`);
 		} finally {
 			currentRequest = false;
-			if (requestedFrame !== null) {
+			if (reloadQueued) {
+				reloadQueued = false;
+				reloadScript();
+			} else if (requestedFrame !== null) {
 				const next = requestedFrame;
 				requestedFrame = null;
 				if (next !== selectedFrame) runRender(next);
@@ -182,20 +186,60 @@
 		if (currentRequest) {requestedFrame = frame;return;}
 		runRender(frame);
 	}
+	function applyConfig(config) {
+		minFrame = Number(config.first_frame);
+		maxFrame = Number(config.last_frame);
+		frameSlider.min = String(minFrame);
+		frameSlider.max = String(maxFrame);
+		frameSlider.step = '1';
+		frameInput.min = String(minFrame);
+		frameInput.max = String(maxFrame);
+		byId('frame-range').textContent = `${minFrame}–${maxFrame} · ${config.frame_rate} fps`;
+		renderTicks();
+	}
+	async function reloadScript() {
+		if (currentRequest) {
+			reloadQueued = true;
+			setStatus('Reload scheduled after current render');
+			return;
+		}
+		currentRequest = true;
+		setStatus('Reloading script…', 'busy');
+		let success = false;
+		try {
+			const response = await fetch(`${endpoint}/reload`, {method:'POST', cache:'no-store'});
+			const config = await response.json();
+			if (!response.ok) throw new Error(config.error || `HTTP ${response.status}`);
+			applyConfig(config);
+			outputs = [];
+			activeOutput = 0;
+			stats = null;
+			showResults();
+			byId('stats-rows').replaceChildren();
+			byId('stats-summary').replaceChildren();
+			byId('stats-frame').textContent = '—';
+			requestedFrame = null;
+			frame = Math.min(maxFrame, Math.max(minFrame, frame));
+			frameInput.value = String(frame);
+			frameSlider.value = String(frame);
+			setStatus('Script reloaded');
+			success = true;
+		} catch (error) {
+			setStatus(`Reload failed: ${error.message} (previous script retained)`, 'error');
+		} finally {
+			currentRequest = false;
+			if (success) queueRender();
+			else if (requestedFrame !== null) {
+				requestedFrame = null;
+				queueRender();
+			}
+		}
+	}
 	async function start() {
 		try {
 			const response = await fetch(`${endpoint}/config`, {cache:'no-store'});
 			if (!response.ok) throw new Error('Cannot load project settings');
-			const config = await response.json();
-			minFrame = Number(config.first_frame);
-			maxFrame = Number(config.last_frame);
-			frameSlider.min = String(minFrame);
-			frameSlider.max = String(maxFrame);
-			frameSlider.step = '1';
-			frameInput.min = String(minFrame);
-			frameInput.max = String(maxFrame);
-			byId('frame-range').textContent = `${minFrame}–${maxFrame} · ${config.frame_rate} fps`;
-			renderTicks();
+			applyConfig(await response.json());
 			setFrame(frame);
 		} catch (error) {setStatus(error.message, 'error');}
 	}
@@ -204,5 +248,6 @@
 	byId('prev-frame').addEventListener('click', () => setFrame(frame - 1));
 	byId('next-frame').addEventListener('click', () => setFrame(frame + 1));
 	byId('render-now').addEventListener('click', () => queueRender());
+	byId('reload-script').addEventListener('click', reloadScript);
 	start();
 })();

@@ -116,8 +116,9 @@ struct BrowserImage {
     mime: &'static str,
 }
 
-fn render_frame(options: &Options, frame: i32, overrides: &Value) -> Result<(Value, Vec<Option<BrowserImage>>), String> {
-    let (mut graph, settings) = load_graph(&options.script)?;
+fn render_frame(options: &Options, loaded_graph: &Graph, settings: &ProjectSettings, frame: i32, overrides: &Value) -> Result<(Value, Vec<Option<BrowserImage>>), String> {
+    // Render requests never touch the source script: overrides and temporary writers are local.
+    let mut graph = loaded_graph.clone();
     apply_overrides(&mut graph, overrides)?;
     let mut writers: Vec<(NodeId, String, String)> = graph.nodes().iter().filter_map(|node| match &node.op {
         NodeOp::Write { filename, renderable: true, .. } if !node.disabled => Some((node.id, node.name.clone(), filename.clone())),
@@ -139,7 +140,7 @@ fn render_frame(options: &Options, frame: i32, overrides: &Value) -> Result<(Val
     let mut previews: Vec<Option<BrowserImage>> = Vec::new();
     for (id, name, filename) in &writers {
         if filename.trim().is_empty() { return Err(format!("Writer {name} has an empty filename; provide --override")); }
-        let (prepared, source) = io_pipeline::prepare(&graph, &settings, *id, frame)?;
+        let (prepared, source) = io_pipeline::prepare(&graph, settings, *id, frame)?;
         let executor = PacketExecutor::with_context(prepared.clone(), source, ExecutionContext::DiskExport)?.with_node_diagnostics(true);
         let bands = io_pipeline::render_to_disk(&executor, &prepared, *id, frame)?;
         for ((observed_frame, node_id), stats) in executor.node_diagnostics() {
@@ -186,6 +187,20 @@ struct WebState {
     previews: Vec<Option<BrowserImage>>,
     stylesheet: String,
     settings: ProjectSettings,
+    graph: Graph,
+}
+
+fn reload_script(state: &mut WebState, path: &Path) -> Result<(), String> {
+    // Commit the replacement only when the entire script was read and validated.
+    let (graph, settings) = load_graph(path)?;
+    state.graph = graph;
+    state.settings = settings;
+    state.previews.clear();
+    Ok(())
+}
+
+fn project_config(options: &Options, settings: &ProjectSettings) -> Value {
+    json!({"first_frame":settings.first_frame,"last_frame":settings.last_frame,"frame_rate":settings.frame_rate,"width":settings.width,"height":settings.height,"script":options.script.to_string_lossy(),"engine":composecraft_runtime::SOURCE_REVISION})
 }
 
 fn stylesheet(options: &Options) -> Result<String, String> {
@@ -201,8 +216,8 @@ fn stylesheet(options: &Options) -> Result<String, String> {
 }
 
 fn serve(options: &Options) -> Result<(), String> {
-    let (_, settings) = load_graph(&options.script)?;
-    let mut state = WebState { previews: Vec::new(), stylesheet: stylesheet(options)?, settings };
+    let (graph, settings) = load_graph(&options.script)?;
+    let mut state = WebState { previews: Vec::new(), stylesheet: stylesheet(options)?, settings, graph };
     let listener = TcpListener::bind(&options.bind).map_err(|error| format!("listen {}: {error}", options.bind))?;
     println!("Craft Compositor: http://{}{endpoint}", options.bind, endpoint=options.endpoint);
     for connection in listener.incoming() {
@@ -242,7 +257,7 @@ fn handle_request(stream: &mut TcpStream, options: &Options, state: &mut WebStat
         return reply(stream, "200 OK", "application/javascript; charset=utf-8", APP_JS.as_bytes());
     }
     if method == "GET" && path == format!("{}/config", options.endpoint) {
-        let config = json!({"first_frame":state.settings.first_frame,"last_frame":state.settings.last_frame,"frame_rate":state.settings.frame_rate,"width":state.settings.width,"height":state.settings.height,"script":options.script.to_string_lossy(),"engine":composecraft_runtime::SOURCE_REVISION});
+        let config = project_config(options, &state.settings);
         return reply(stream, "200 OK", "application/json; charset=utf-8", config.to_string().as_bytes());
     }
     if method == "GET" && path.starts_with(&format!("{}/image/", options.endpoint)) {
@@ -257,6 +272,13 @@ fn handle_request(stream: &mut TcpStream, options: &Options, state: &mut WebStat
             Some(image) => reply(stream, "200 OK", image.mime, &image.bytes),
             None => reply(stream, "404 Not Found", "text/plain; charset=utf-8", b"No render image yet"),
         };
+    }
+    // Never reload on GET, file modification or a render request. Only this explicit POST.
+    if path == format!("{}/reload", options.endpoint) {
+        if method != "POST" { return reply(stream, "405 Method Not Allowed", "text/plain; charset=utf-8", b"Use POST to reload script"); }
+        reload_script(state, &options.script)?;
+        let config = project_config(options, &state.settings);
+        return reply(stream, "200 OK", "application/json; charset=utf-8", config.to_string().as_bytes());
     }
     if path != options.endpoint { return reply(stream, "404 Not Found", "text/plain; charset=utf-8", b"Unknown endpoint"); }
     match method {
@@ -274,7 +296,7 @@ fn handle_request(stream: &mut TcpStream, options: &Options, state: &mut WebStat
             let frame = request.get("frame").and_then(Value::as_i64).map(i32::try_from).transpose().map_err(|_| "frame is outside i32")?.unwrap_or(options.frame);
             let overrides = request.get("override").cloned().unwrap_or_else(|| options.overrides.clone());
             if !overrides.is_object() { return Err("override must be a JSON object".into()); }
-            let (report, previews) = render_frame(options, frame, &overrides)?;
+            let (report, previews) = render_frame(options, &state.graph, &state.settings, frame, &overrides)?;
             state.previews = previews;
             let primary = report["writers"].as_array().and_then(|writers| writers.iter().find_map(|writer| writer.get("preview_url").and_then(Value::as_str)));
             let response = json!({"image_url":primary,"results":report["writers"],"diagnostics":report});
@@ -298,7 +320,7 @@ fn form_page(options: &Options, settings: &ProjectSettings, frame: i32, override
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Craft Compositor — {title}</title><link rel="stylesheet" href="{endpoint}/style.css"></head>
 <body><div id="app" data-endpoint="{endpoint}" data-frame="{frame}">
 <header class="topbar"><div class="identity"><span class="brand-icon">C/</span><span class="brand-name">Craft Compositor</span><span class="brand-sub">RENDER CONSOLE</span></div><div class="top-status"><span class="status-dot"></span><span id="status">Ready</span></div></header>
-<section class="project-line"><span class="project-name">{title}</span><span class="project-meta">{width} × {height} · {fps} fps</span><button type="button" id="render-now" class="primary-btn">Render frame</button><details class="advanced"><summary>Overrides</summary><div class="advanced-body"><label for="override-json">JSON parameter overrides</label><textarea spellcheck="false" id="override-json">{overrides}</textarea><p>Changes apply to the next render and do not modify the project.</p></div></details></section>
+<section class="project-line"><span class="project-name">{title}</span><span class="project-meta">{width} × {height} · {fps} fps</span><button type="button" id="render-now" class="primary-btn">Render frame</button><button type="button" id="reload-script" title="Reload script from disk explicitly">Reload script</button><details class="advanced"><summary>Overrides</summary><div class="advanced-body"><label for="override-json">JSON parameter overrides</label><textarea spellcheck="false" id="override-json">{overrides}</textarea><p>Changes apply to the next render and do not modify the project.</p></div></details></section>
 <section class="timeline-panel" aria-label="Timeline"><div class="timeline-head"><div class="timeline-caption">TIMELINE <span id="frame-range"></span></div><div class="frame-controls"><button type="button" id="prev-frame" aria-label="Previous frame">◀</button><label>Frame <input type="number" id="frame-number" value="{frame}" inputmode="numeric"></label><button type="button" id="next-frame" aria-label="Next frame">▶</button></div></div><div class="timeline-track"><input id="frame-slider" aria-label="Select frame" type="range" value="{frame}"><div class="timeline-ticks" id="timeline-ticks"></div></div></section>
 <main class="workspace"><section class="preview-panel"><div class="panel-header"><span>RENDER VIEW</span><span id="render-summary">No frame rendered</span></div><div class="preview-area checker" id="preview-area"><img id="preview-image" alt="Rendered frame" hidden><div id="preview-placeholder">Select a frame to render</div></div><div class="preview-footer"><span id="preview-label">—</span><span id="preview-resolution">—</span></div></section><aside class="statistics-panel"><div class="panel-header"><span>STATISTICS</span><span id="stats-frame">—</span></div><div id="stats-summary" class="stats-summary"><span>Render a frame to inspect performance.</span></div><div class="stats-table-wrap"><table class="data-table"><thead><tr><th>Node</th><th class="num">Exec</th><th class="num">Cache</th><th class="num">Time, ms</th></tr></thead><tbody id="stats-rows"></tbody></table></div></aside></main>
 <section class="results-panel"><div class="panel-header"><span>RENDER RESULTS</span><span id="result-count">0 outputs</span></div><div class="result-tabs" role="tablist" id="result-tabs" aria-label="Render outputs"></div><div class="result-details" id="result-details">Results from every enabled Writer will appear here.</div></section>
@@ -342,7 +364,8 @@ pub fn main_entry() {
     let result = (|| {
         let options = options_from_args(&env::args().skip(1).collect::<Vec<_>>())?;
         if options.server { serve(&options) } else {
-            let (report, _) = render_frame(&options, options.frame, &options.overrides)?;
+            let (graph, settings) = load_graph(&options.script)?;
+            let (report, _) = render_frame(&options, &graph, &settings, options.frame, &options.overrides)?;
             println!("{}", serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?);
             Ok(())
         }
@@ -380,10 +403,51 @@ mod tests {
         let page = form_page(&options, &ProjectSettings::default(), 13, &json!({"Text": {"label":"<test>"}})).unwrap();
         assert!(page.contains("id=\"frame-slider\""));
         assert!(page.contains("id=\"stats-rows\""));
+        assert!(page.contains("id=\"reload-script\""));
         assert!(page.contains("id=\"result-tabs\""));
         assert!(page.contains("&lt;test&gt;"));
         assert!(DEFAULT_CSS.contains(".data-table"));
         assert!(APP_JS.contains("queueRender()"));
+    }
+
+    #[test]
+    fn server_keeps_validated_graph_until_explicit_reload_and_rejects_bad_replacement() {
+        let path = std::env::temp_dir().join(format!("compositor-cli-reload-{}-{:?}.json", std::process::id(), std::thread::current().id()));
+        let first = json!({"graph":Graph::new(), "settings":{"width":320,"height":240,"first_frame":1,"last_frame":12,"frame_rate":24.0}});
+        fs::write(&path, serde_json::to_vec(&first).unwrap()).unwrap();
+        let args = vec!["--server".to_owned(), "--script".to_owned(), path.to_string_lossy().into_owned()];
+        let options = options_from_args(&args).unwrap();
+        let (graph, settings) = load_graph(&options.script).unwrap();
+        let mut state = WebState { previews: vec![], stylesheet: String::new(), graph, settings };
+        assert_eq!(state.settings.width, 320);
+        let second = json!({"graph":Graph::new(), "settings":{"width":800,"height":600,"first_frame":10,"last_frame":90,"frame_rate":25.0}});
+        fs::write(&path, serde_json::to_vec(&second).unwrap()).unwrap();
+        // A modified script does not change the loaded graph or project settings.
+        assert_eq!(state.settings.width, 320);
+        assert_eq!(project_config(&options, &state.settings)["last_frame"], 12);
+        reload_script(&mut state, &path).unwrap();
+        assert_eq!(state.settings.width, 800);
+        assert_eq!(state.settings.first_frame, 10);
+        fs::write(&path, "not JSON").unwrap();
+        assert!(reload_script(&mut state, &path).is_err());
+        assert_eq!(state.settings.width, 800);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(state.settings.last_frame, 90);
+        // Rendering from the retained graph does not reopen the missing JSON file.
+        let error = render_frame(&options, &state.graph, &state.settings, 10, &json!({})).err().unwrap();
+        assert!(error.contains("no renderable Write"));
+    }
+
+    #[test]
+    fn per_render_override_changes_only_cloned_graph() {
+        let mut source = Graph::new();
+        let writer: NodeOp = serde_json::from_value(json!({"kind":"write","filename":"shot.png","first_frame":1,"last_frame":1,"frame_increment":1,"renderable":false,"force_resolution":false})).unwrap();
+        source.add(writer, "Writer").unwrap();
+        let original = serde_json::to_value(&source).unwrap();
+        let mut request = source.clone();
+        apply_overrides(&mut request, &json!({"Writer":{"renderable":true}})).unwrap();
+        assert_eq!(serde_json::to_value(&source).unwrap(), original);
+        assert_ne!(serde_json::to_value(&request).unwrap(), original);
     }
 
 }
