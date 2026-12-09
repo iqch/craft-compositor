@@ -960,7 +960,11 @@ impl PacketExecutor {
                     combined.insert(name.clone(), channel.clone())?;
                 }
             }
-            return Ok(Arc::new(combined));
+            let packet = Arc::new(combined);
+            if self.generation.load(Ordering::Acquire) == generation {
+                super::push_pull::save(owner, request.frame, request.region, request.canvas, Arc::clone(&packet), *max_frames);
+            }
+            return Ok(packet);
         }
         if let Some(packet) = super::push_pull::read(owner, request.frame, request.region, request.canvas) {
             return Ok(Arc::new(packet));
@@ -984,11 +988,9 @@ impl PacketExecutor {
         };
         let push = self.prepared.graph.node(push_id).ok_or_else(|| format!("missing Push {push_id}"))?;
         let requested = RenderRequest { frame: target, ..request };
-        if fallback_frame != Some(target) {
-            let owner = (super::push_pull::scope(&self.prepared.graph, push_id), push_id);
-            if let Some(packet) = super::push_pull::read(owner, target, request.region, request.canvas) {
-                return Ok(Arc::new(packet));
-            }
+        let owner = (super::push_pull::scope(&self.prepared.graph, push_id), push_id);
+        if let Some(packet) = super::push_pull::read(owner, target, request.region, request.canvas) {
+            return Ok(Arc::new(packet));
         }
         // A missing frame must not trigger evaluation of the producer. Only
         // its fallback input may be evaluated, avoiding inadvertent recursion.
@@ -2149,6 +2151,44 @@ mod temporal_contract_tests {
         assert_eq!(output.point("point"), Some([0.0, 0.0]));
         assert!(output.particles().is_some());
         assert_eq!(output.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.0, 0.5, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn pull_restores_all_channels_from_forced_fallback_frame() {
+        let mut graph = Graph::new();
+        let point = graph.add(NodeOp::point_default(), "Point data").unwrap();
+        let emit = graph.add(NodeOp::particle_emit_default(), "Particle Emit").unwrap();
+        let fallback = graph.add(NodeOp::Background { rgba: [0.0, 0.5, 0.0, 1.0], width: 3, height: 2 }, "Fallback raster").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 8, fallback_frame: Some(1) }, "Memory full packet").unwrap();
+        let pull = graph.add(NodeOp::Pull { source: "Memory full packet".into(), offset: 1 }, "Read full packet").unwrap();
+        graph.connect(point, emit, 0).unwrap();
+        graph.connect(emit, push, 0).unwrap();
+        graph.connect(fallback, push, 1).unwrap();
+        graph.validate().unwrap();
+        let producer = executor(graph.clone(), push);
+        let pushed = producer.request_frame(push, 0, 1, Region { x: 0, y: 0, width: 3, height: 2 }).unwrap();
+        assert!(pushed.particles().is_some());
+        let reader = executor(graph, pull);
+        let pulled = reader.request_frame(pull, 0, 2, Region { x: 0, y: 0, width: 3, height: 2 }).unwrap();
+        assert_eq!(pulled.point("point"), Some([0.0, 0.0]));
+        assert!(pulled.particles().is_some());
+        assert_eq!(pulled.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.0, 0.5, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn pull_without_saved_forced_frame_uses_fallback_without_inventing_channels() {
+        let mut graph = Graph::new();
+        let point = graph.add(NodeOp::point_default(), "Unrendered point").unwrap();
+        let fallback = graph.add(NodeOp::Background { rgba: [0.0, 0.5, 0.0, 1.0], width: 3, height: 2 }, "Fallback image").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 8, fallback_frame: Some(1) }, "Unsaved memory").unwrap();
+        let pull = graph.add(NodeOp::Pull { source: "Unsaved memory".into(), offset: 1 }, "Read missing").unwrap();
+        graph.connect(point, push, 0).unwrap();
+        graph.connect(fallback, push, 1).unwrap();
+        graph.validate().unwrap();
+        let reader = executor(graph, pull);
+        let packet = reader.request_frame(pull, 0, 2, Region { x: 0, y: 0, width: 3, height: 2 }).unwrap();
+        assert!(packet.point("point").is_none());
+        assert_eq!(packet.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.0, 0.5, 0.0, 1.0]);
     }
 
     #[test]
