@@ -943,7 +943,24 @@ impl PacketExecutor {
         let NodeOp::Push { max_frames, fallback_frame } = &instance.op else { unreachable!() };
         let owner = (super::push_pull::scope(&self.prepared.graph, instance.id), instance.id);
         if *fallback_frame == Some(request.frame) {
-            return self.temporal_fallback(instance, request, generation);
+            // A forced fallback selects the fallback raster, not an entirely
+            // different data packet. Preserve all unrelated source channels.
+            let fallback = self.temporal_fallback(instance, request, generation)?;
+            let Some(source) = instance.inputs.first().copied().flatten() else {
+                return Ok(fallback);
+            };
+            let port = instance.input_outputs.first().copied().unwrap_or(0);
+            let primary = self.evaluate(source, port, request, generation)?;
+            let mut combined = (*primary).clone();
+            for (name, channel) in fallback.channels() {
+                if name == DIRTY_CHANNEL { continue; }
+                if matches!(channel, Channel::Raster(_) | Channel::RasterInfo(_)) {
+                    combined.upsert(name.clone(), channel.clone())?;
+                } else if combined.channel(name).is_none() {
+                    combined.insert(name.clone(), channel.clone())?;
+                }
+            }
+            return Ok(Arc::new(combined));
         }
         if let Some(packet) = super::push_pull::read(owner, request.frame, request.region, request.canvas) {
             return Ok(Arc::new(packet));
@@ -2114,6 +2131,24 @@ mod temporal_contract_tests {
         let recreated: Graph = serde_json::from_str(&serde_json::to_string(&graph).unwrap()).unwrap();
         recreated.validate().unwrap();
         assert_eq!(sample(&executor(recreated, pull), pull, 3), [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn forced_fallback_keeps_primary_non_raster_channels() {
+        let mut graph = Graph::new();
+        let point = graph.add(NodeOp::point_default(), "Point data").unwrap();
+        let emit = graph.add(NodeOp::particle_emit_default(), "Particle Emit").unwrap();
+        let fallback = graph.add(NodeOp::Background { rgba: [0.0, 0.5, 0.0, 1.0], width: 3, height: 2 }, "Fallback raster").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 8, fallback_frame: Some(1) }, "Memory with channels").unwrap();
+        graph.connect(point, emit, 0).unwrap();
+        graph.connect(emit, push, 0).unwrap();
+        graph.connect(fallback, push, 1).unwrap();
+        graph.validate().unwrap();
+        let runtime = executor(graph, push);
+        let output = runtime.request_frame(push, 0, 1, Region { x: 0, y: 0, width: 3, height: 2 }).unwrap();
+        assert_eq!(output.point("point"), Some([0.0, 0.0]));
+        assert!(output.particles().is_some());
+        assert_eq!(output.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.0, 0.5, 0.0, 1.0]);
     }
 
     #[test]
