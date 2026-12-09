@@ -371,6 +371,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-compositor-cli"
+version = "0.3.0"
+dependencies = [
+ "composecraft-runtime",
+ "composition-core",
+ "composition-engine",
+ "composition-io-files",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-docpath"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=b0d422cf0c23baccdaca314b916458a89c0952e0#b0d422cf0c23baccdaca314b916458a89c0952e0"

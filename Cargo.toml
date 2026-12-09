@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/composition-core",
     "crates/composecraft-runtime",
+    "crates/craft-compositor-cli",
     "crates/composition-node-api",
     "crates/composition-node-basic",
     "crates/composition-node-pan",
