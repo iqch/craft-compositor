@@ -21,6 +21,7 @@ struct Options {
     server: bool,
     bind: String,
     endpoint: String,
+    css: Option<PathBuf>,
 }
 
 fn options_from_args(args: &[String]) -> Result<Options, String> {
@@ -31,12 +32,13 @@ fn options_from_args(args: &[String]) -> Result<Options, String> {
     let mut server = None;
     let mut bind = "127.0.0.1:8765".to_owned();
     let mut endpoint = "/render".to_owned();
+    let mut css = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--render" => { if server.replace(false).is_some() { return Err("choose either --render or --server".into()); } }
             "--server" => { if server.replace(true).is_some() { return Err("choose either --render or --server".into()); } }
-            "--script" | "--frame" | "--override" | "--stats" | "--bind" | "--endpoint" => {
+            "--script" | "--frame" | "--override" | "--stats" | "--bind" | "--endpoint" | "--css" => {
                 let option = args[index].as_str();
                 index += 1;
                 let value = args.get(index).ok_or_else(|| format!("{option} needs a value"))?;
@@ -47,16 +49,17 @@ fn options_from_args(args: &[String]) -> Result<Options, String> {
                     "--stats" => stats = Some(PathBuf::from(value)),
                     "--bind" => bind = value.clone(),
                     "--endpoint" => endpoint = value.clone(),
+                    "--css" => css = Some(PathBuf::from(value)),
                     _ => unreachable!(),
                 }
             }
-            _ => return Err(format!("unknown argument {}; use --render or --server, --script, --frame, --override, --stats, --bind, --endpoint", args[index])),
+            _ => return Err(format!("unknown argument {}; use --render or --server, --script, --frame, --override, --stats, --bind, --endpoint, --css", args[index])),
         }
         index += 1;
     }
     if server.is_none() { return Err("specify --render or --server".into()); }
     if !endpoint.starts_with('/') || endpoint.contains('?') || endpoint.ends_with('/') || endpoint.len() > 128 { return Err("--endpoint must be a short path beginning with /".into()); }
-    Ok(Options { script: script.ok_or("--script is required")?, frame, overrides, stats, server: server.unwrap_or(false), bind, endpoint })
+    Ok(Options { script: script.ok_or("--script is required")?, frame, overrides, stats, server: server.unwrap_or(false), bind, endpoint, css })
 }
 
 fn parse_overrides(text: &str) -> Result<Value, String> {
@@ -108,7 +111,12 @@ fn load_graph(path: &Path) -> Result<(Graph, ProjectSettings), String> {
     Ok((graph, settings))
 }
 
-fn render_frame(options: &Options, frame: i32, overrides: &Value) -> Result<(Value, Option<(Vec<u8>, String)>), String> {
+struct BrowserImage {
+    bytes: Vec<u8>,
+    mime: &'static str,
+}
+
+fn render_frame(options: &Options, frame: i32, overrides: &Value) -> Result<(Value, Vec<Option<BrowserImage>>), String> {
     let (mut graph, settings) = load_graph(&options.script)?;
     apply_overrides(&mut graph, overrides)?;
     let mut writers: Vec<(NodeId, String, String)> = graph.nodes().iter().filter_map(|node| match &node.op {
@@ -128,7 +136,7 @@ fn render_frame(options: &Options, frame: i32, overrides: &Value) -> Result<(Val
     let mut images = Vec::new();
     let mut totals: BTreeMap<NodeId, (String, u64, u64, u128)> = graph.nodes().iter().map(|node| (node.id, (node.name.clone(), 0, 0, 0))).collect();
     let started = Instant::now();
-    let mut preview = None;
+    let mut previews: Vec<Option<BrowserImage>> = Vec::new();
     for (id, name, filename) in &writers {
         if filename.trim().is_empty() { return Err(format!("Writer {name} has an empty filename; provide --override")); }
         let (prepared, source) = io_pipeline::prepare(&graph, &settings, *id, frame)?;
@@ -143,12 +151,18 @@ fn render_frame(options: &Options, frame: i32, overrides: &Value) -> Result<(Val
             }
         }
         let path = composition_io_files::source_path(filename, frame)?;
-        if preview.is_none() {
-            if let Ok(bytes) = fs::read(&path) {
-                if let Some(mime) = image_mime(&path) { preview = Some((bytes, mime.to_owned())); }
-            }
-        }
-        images.push(json!({"id": id, "node": name, "file": path.to_string_lossy(), "bands": bands}));
+        let browser_image = if options.server {
+            if let Some(mime) = image_mime(&path) {
+                match fs::metadata(&path) {
+                    Ok(meta) if meta.len() <= 64 * 1024 * 1024 => fs::read(&path).ok().map(|bytes| BrowserImage { bytes, mime }),
+                    _ => None,
+                }
+            } else { None }
+        } else { None };
+        let index = previews.len();
+        let preview_url = browser_image.as_ref().map(|_| format!("{}/image/{index}", options.endpoint));
+        previews.push(browser_image);
+        images.push(json!({"id": id, "node": name, "file": path.to_string_lossy(), "bands": bands, "preview_url": preview_url}));
     }
     let nodes: Vec<Value> = totals.into_iter().map(|(id, (name, executions, cache_hits, ns))| json!({"id":id,"name":name,"executions":executions,"cache_hits":cache_hits,"inclusive_ns":ns,"inclusive_ms":ns as f64 / 1_000_000.0})).collect();
     let report = json!({"frame":frame,"script":options.script.to_string_lossy(),"elapsed_ms":started.elapsed().as_secs_f64()*1000.0,"writers":images,"nodes":nodes,"engine":composecraft_runtime::SOURCE_REVISION});
@@ -156,7 +170,7 @@ fn render_frame(options: &Options, frame: i32, overrides: &Value) -> Result<(Val
         if let Some(folder) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) { fs::create_dir_all(folder).map_err(|error| error.to_string())?; }
         fs::write(path, serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
     }
-    Ok((report, preview))
+    Ok((report, previews))
 }
 
 fn image_mime(path: &Path) -> Option<&'static str> {
@@ -165,20 +179,44 @@ fn image_mime(path: &Path) -> Option<&'static str> {
     }
 }
 
+const DEFAULT_CSS: &str = include_str!("web/default.css");
+const APP_JS: &str = include_str!("web/app.js");
+
+struct WebState {
+    previews: Vec<Option<BrowserImage>>,
+    stylesheet: String,
+    settings: ProjectSettings,
+}
+
+fn stylesheet(options: &Options) -> Result<String, String> {
+    let mut style = DEFAULT_CSS.to_owned();
+    if let Some(path) = &options.css {
+        let metadata = fs::metadata(path).map_err(|error| format!("CSS {}: {error}", path.display()))?;
+        if metadata.len() > 256 * 1024 { return Err("--css exceeds 256 KiB".into()); }
+        let custom = fs::read_to_string(path).map_err(|error| format!("CSS {}: {error}", path.display()))?;
+        style.push_str("\n/* user stylesheet */\n");
+        style.push_str(&custom);
+    }
+    Ok(style)
+}
+
 fn serve(options: &Options) -> Result<(), String> {
+    let (_, settings) = load_graph(&options.script)?;
+    let mut state = WebState { previews: Vec::new(), stylesheet: stylesheet(options)?, settings };
     let listener = TcpListener::bind(&options.bind).map_err(|error| format!("listen {}: {error}", options.bind))?;
     println!("Craft Compositor: http://{}{endpoint}", options.bind, endpoint=options.endpoint);
-    let mut image = None;
     for connection in listener.incoming() {
         let mut stream = match connection { Ok(stream) => stream, Err(error) => { eprintln!("connection: {error}"); continue; } };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-        if let Err(error) = handle_request(&mut stream, options, &mut image) { let _ = reply(&mut stream, "500 Internal Server Error", "application/json", json!({"error":error}).to_string().as_bytes()); }
+        if let Err(error) = handle_request(&mut stream, options, &mut state) {
+            let _ = reply(&mut stream, "500 Internal Server Error", "application/json; charset=utf-8", json!({"error":error}).to_string().as_bytes());
+        }
     }
     Ok(())
 }
 
-fn handle_request(stream: &mut TcpStream, options: &Options, image: &mut Option<(Vec<u8>, String)>) -> Result<(), String> {
+fn handle_request(stream: &mut TcpStream, options: &Options, state: &mut WebState) -> Result<(), String> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
     let mut first = String::new();
     reader.read_line(&mut first).map_err(|error| error.to_string())?;
@@ -197,17 +235,37 @@ fn handle_request(stream: &mut TcpStream, options: &Options, image: &mut Option<
     }
     if length > 1024 * 1024 { return Err("request body exceeds 1 MiB".into()); }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    if method == "GET" && path == format!("{}/image", options.endpoint) {
-        return match image { Some((bytes, mime)) => reply(stream, "200 OK", mime, bytes), None => reply(stream, "404 Not Found", "text/plain", b"No render image yet") };
+    if method == "GET" && path == format!("{}/style.css", options.endpoint) {
+        return reply(stream, "200 OK", "text/css; charset=utf-8", state.stylesheet.as_bytes());
     }
-    if path != options.endpoint { return reply(stream, "404 Not Found", "text/plain", b"Unknown endpoint"); }
-    let (frame, overrides, html) = match method {
+    if method == "GET" && path == format!("{}/app.js", options.endpoint) {
+        return reply(stream, "200 OK", "application/javascript; charset=utf-8", APP_JS.as_bytes());
+    }
+    if method == "GET" && path == format!("{}/config", options.endpoint) {
+        let config = json!({"first_frame":state.settings.first_frame,"last_frame":state.settings.last_frame,"frame_rate":state.settings.frame_rate,"width":state.settings.width,"height":state.settings.height,"script":options.script.to_string_lossy(),"engine":composecraft_runtime::SOURCE_REVISION});
+        return reply(stream, "200 OK", "application/json; charset=utf-8", config.to_string().as_bytes());
+    }
+    if method == "GET" && path.starts_with(&format!("{}/image/", options.endpoint)) {
+        let id = path.rsplit('/').next().ok_or("missing image index")?.parse::<usize>().map_err(|_| "invalid image index")?;
+        return match state.previews.get(id).and_then(Option::as_ref) {
+            Some(image) => reply(stream, "200 OK", image.mime, &image.bytes),
+            None => reply(stream, "404 Not Found", "text/plain; charset=utf-8", b"Image unavailable"),
+        };
+    }
+    if method == "GET" && path == format!("{}/image", options.endpoint) {
+        return match state.previews.iter().flatten().next() {
+            Some(image) => reply(stream, "200 OK", image.mime, &image.bytes),
+            None => reply(stream, "404 Not Found", "text/plain; charset=utf-8", b"No render image yet"),
+        };
+    }
+    if path != options.endpoint { return reply(stream, "404 Not Found", "text/plain; charset=utf-8", b"Unknown endpoint"); }
+    match method {
         "GET" => {
-            if query.is_empty() { return reply(stream, "200 OK", "text/html; charset=utf-8", form_page(options).as_bytes()); }
             let fields = query_params(query)?;
             let frame = fields.get("frame").map(|value| value.parse::<i32>().map_err(|_| "frame is not i32".to_owned())).transpose()?.unwrap_or(options.frame);
             let overrides = fields.get("override").map(|value| parse_overrides(value)).transpose()?.unwrap_or_else(|| options.overrides.clone());
-            (frame, overrides, true)
+            let page = form_page(options, &state.settings, frame, &overrides)?;
+            reply(stream, "200 OK", "text/html; charset=utf-8", page.as_bytes())
         }
         "POST" => {
             let mut data = vec![0; length];
@@ -216,34 +274,41 @@ fn handle_request(stream: &mut TcpStream, options: &Options, image: &mut Option<
             let frame = request.get("frame").and_then(Value::as_i64).map(i32::try_from).transpose().map_err(|_| "frame is outside i32")?.unwrap_or(options.frame);
             let overrides = request.get("override").cloned().unwrap_or_else(|| options.overrides.clone());
             if !overrides.is_object() { return Err("override must be a JSON object".into()); }
-            (frame, overrides, false)
+            let (report, previews) = render_frame(options, frame, &overrides)?;
+            state.previews = previews;
+            let primary = report["writers"].as_array().and_then(|writers| writers.iter().find_map(|writer| writer.get("preview_url").and_then(Value::as_str)));
+            let response = json!({"image_url":primary,"results":report["writers"],"diagnostics":report});
+            reply(stream, "200 OK", "application/json; charset=utf-8", response.to_string().as_bytes())
         }
-        _ => return reply(stream, "405 Method Not Allowed", "text/plain", b"Use GET or POST"),
-    };
-    let (report, rendered_image) = render_frame(options, frame, &overrides)?;
-    *image = rendered_image;
-    if html {
-        let stats = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
-        let img = if image.is_some() { format!("<img src=\"{}/image\" alt=\"Rendered frame\" style=\"max-width:55vw;max-height:75vh\">", options.endpoint) } else { String::from("<p>No browser-displayable Writer output (PNG/JPEG/WebP/BMP).</p>") };
-        let body = format!("<!doctype html><html><meta charset=\"utf-8\"><title>Craft Compositor</title><body><h2>Frame {frame}</h2><div style=\"display:flex;gap:20px\">{img}<pre style=\"white-space:pre-wrap\">{}</pre></div></body></html>", html_escape(&stats));
-        reply(stream, "200 OK", "text/html; charset=utf-8", body.as_bytes())
-    } else {
-        let result = json!({"image_url": if image.is_some() { Some(format!("{}/image", options.endpoint)) } else { None }, "diagnostics":report});
-        reply(stream, "200 OK", "application/json", result.to_string().as_bytes())
+        _ => reply(stream, "405 Method Not Allowed", "text/plain; charset=utf-8", b"Use GET or POST"),
     }
 }
 
 fn reply(stream: &mut TcpStream, status: &str, mime: &str, data: &[u8]) -> Result<(), String> {
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", data.len()).map_err(|error| error.to_string())?;
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", data.len()).map_err(|error| error.to_string())?;
     stream.write_all(data).map_err(|error| error.to_string())
 }
 
-fn form_page(options: &Options) -> String {
-    format!("<!doctype html><html><meta charset=\"utf-8\"><title>Craft Compositor</title><body><h2>Craft Compositor</h2><form method=\"GET\" action=\"{}\"><label>Frame <input name=\"frame\" type=\"number\" value=\"{}\"></label><label>Override JSON <input name=\"override\" size=\"70\" value=\"{{}}\"></label><button type=\"submit\">Render</button></form></body></html>", options.endpoint, options.frame)
+fn form_page(options: &Options, settings: &ProjectSettings, frame: i32, overrides: &Value) -> Result<String, String> {
+    let overrides = serde_json::to_string_pretty(overrides).map_err(|error| error.to_string())?;
+    let label = options.script.file_name().and_then(|name| name.to_str()).unwrap_or("ComposeCraft project");
+    let frame = frame.clamp(settings.first_frame, settings.last_frame);
+    Ok(format!(r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Craft Compositor — {title}</title><link rel="stylesheet" href="{endpoint}/style.css"></head>
+<body><div id="app" data-endpoint="{endpoint}" data-frame="{frame}">
+<header class="topbar"><div class="identity"><span class="brand-icon">C/</span><span class="brand-name">Craft Compositor</span><span class="brand-sub">RENDER CONSOLE</span></div><div class="top-status"><span class="status-dot"></span><span id="status">Ready</span></div></header>
+<section class="project-line"><span class="project-name">{title}</span><span class="project-meta">{width} × {height} · {fps} fps</span><button type="button" id="render-now" class="primary-btn">Render frame</button><details class="advanced"><summary>Overrides</summary><div class="advanced-body"><label for="override-json">JSON parameter overrides</label><textarea spellcheck="false" id="override-json">{overrides}</textarea><p>Changes apply to the next render and do not modify the project.</p></div></details></section>
+<section class="timeline-panel" aria-label="Timeline"><div class="timeline-head"><div class="timeline-caption">TIMELINE <span id="frame-range"></span></div><div class="frame-controls"><button type="button" id="prev-frame" aria-label="Previous frame">◀</button><label>Frame <input type="number" id="frame-number" value="{frame}" inputmode="numeric"></label><button type="button" id="next-frame" aria-label="Next frame">▶</button></div></div><div class="timeline-track"><input id="frame-slider" aria-label="Select frame" type="range" value="{frame}"><div class="timeline-ticks" id="timeline-ticks"></div></div></section>
+<main class="workspace"><section class="preview-panel"><div class="panel-header"><span>RENDER VIEW</span><span id="render-summary">No frame rendered</span></div><div class="preview-area checker" id="preview-area"><img id="preview-image" alt="Rendered frame" hidden><div id="preview-placeholder">Select a frame to render</div></div><div class="preview-footer"><span id="preview-label">—</span><span id="preview-resolution">—</span></div></section><aside class="statistics-panel"><div class="panel-header"><span>STATISTICS</span><span id="stats-frame">—</span></div><div id="stats-summary" class="stats-summary"><span>Render a frame to inspect performance.</span></div><div class="stats-table-wrap"><table class="data-table"><thead><tr><th>Node</th><th class="num">Exec</th><th class="num">Cache</th><th class="num">Time, ms</th></tr></thead><tbody id="stats-rows"></tbody></table></div></aside></main>
+<section class="results-panel"><div class="panel-header"><span>RENDER RESULTS</span><span id="result-count">0 outputs</span></div><div class="result-tabs" role="tablist" id="result-tabs" aria-label="Render outputs"></div><div class="result-details" id="result-details">Results from every enabled Writer will appear here.</div></section>
+<footer class="footer"><span>Local HTTP renderer · {engine}</span><span id="footer-state">Idle</span></footer>
+</div><script src="{endpoint}/app.js"></script></body></html>"#,
+        title=html_escape(label), endpoint=html_escape(&options.endpoint), frame=frame, width=settings.width, height=settings.height, fps=settings.frame_rate, overrides=html_escape(&overrides), engine=html_escape(composecraft_runtime::SOURCE_REVISION)))
 }
 
 fn html_escape(input: &str) -> String {
-    input.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    input.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
 fn query_params(query: &str) -> Result<BTreeMap<String, String>, String> {
@@ -307,4 +372,18 @@ mod tests {
         assert_eq!(options.endpoint, "/production/render");
         assert!(parse_overrides(r#"{"Write":false}"#).is_err());
     }
+    #[test]
+    fn server_page_has_timeline_result_tabs_and_table_by_default() {
+        let args: Vec<String> = ["--server", "--script", "shot.json", "--css", "custom.css"].into_iter().map(str::to_owned).collect();
+        let options = options_from_args(&args).unwrap();
+        assert_eq!(options.css.as_deref(), Some(Path::new("custom.css")));
+        let page = form_page(&options, &ProjectSettings::default(), 13, &json!({"Text": {"label":"<test>"}})).unwrap();
+        assert!(page.contains("id=\"frame-slider\""));
+        assert!(page.contains("id=\"stats-rows\""));
+        assert!(page.contains("id=\"result-tabs\""));
+        assert!(page.contains("&lt;test&gt;"));
+        assert!(DEFAULT_CSS.contains(".data-table"));
+        assert!(APP_JS.contains("queueRender()"));
+    }
+
 }
