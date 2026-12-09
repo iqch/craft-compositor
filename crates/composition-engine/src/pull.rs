@@ -26,6 +26,12 @@ pub fn node_diagnostics_for_frame(frame: i32) -> HashMap<NodeId, NodeExecutionSt
     GLOBAL_DIAGNOSTICS.get().map(|store| store.lock().unwrap_or_else(|error| error.into_inner()).iter().filter_map(|((found_frame, id), stats)| (*found_frame == frame).then_some((*id, *stats))).collect()).unwrap_or_default()
 }
 
+pub fn clear_node_diagnostics_for_frame(frame: i32) {
+    if let Some(store) = GLOBAL_DIAGNOSTICS.get() {
+        store.lock().unwrap_or_else(|error| error.into_inner()).retain(|(observed_frame, _), _| *observed_frame != frame);
+    }
+}
+
 struct NodeTimer<'a> {
     executor: &'a PacketExecutor,
     node: NodeId,
@@ -535,8 +541,11 @@ impl PacketExecutor {
         let instance = &evaluated;
         let kernel = self.registry.get(&instance.op).ok_or_else(|| format!("node {} has no registered kernel", instance.id))?;
         let mut descriptions = kernel.output_descriptions(instance);
-        if matches!(&instance.op, NodeOp::Push { .. }) {
-            if let Some((slot, upstream)) = instance.inputs.iter().enumerate().find_map(|(slot, id)| id.map(|value| (slot, value))) {
+        if let NodeOp::Push { fallback_frame, .. } = &instance.op {
+            let no_visible_source = instance.inputs.iter().all(Option::is_none) || (*fallback_frame == Some(self.prepared.render.frame) && instance.inputs.get(1).copied().flatten().is_none());
+            if no_visible_source {
+                if let Some(output) = descriptions.first_mut() { output.channels.clear(); }
+            } else if let Some((slot, upstream)) = instance.inputs.iter().enumerate().find_map(|(slot, id)| id.map(|value| (slot, value))) {
                 let port = instance.input_outputs.get(slot).copied().unwrap_or(0);
                 if let Some(inherited) = self.output_descriptions(upstream)?.get(port) {
                     if let Some(output) = descriptions.first_mut() {
@@ -1013,11 +1022,8 @@ impl PacketExecutor {
         cms::with_active(self.cms.clone(), || self.evaluate_inner(node, output, request, generation))
     }
 
-    fn temporal_blank(request: RenderRequest) -> Result<Arc<Packet>, String> {
-        let count = (request.region.width as usize).checked_mul(request.region.height as usize).ok_or("temporal fallback exceeds address space")?;
-        let mut packet = Packet::new();
-        packet.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, vec![Pixel { rgba: [0.0; 4] }; count])?))?;
-        Ok(Arc::new(packet))
+    fn temporal_blank(_request: RenderRequest) -> Result<Arc<Packet>, String> {
+        Ok(Arc::new(Packet::new()))
     }
 
     fn temporal_fallback(&self, push: &Node, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
@@ -1033,28 +1039,29 @@ impl PacketExecutor {
         let NodeOp::Push { max_frames, fallback_frame } = &instance.op else { unreachable!() };
         let owner = (self.temporal_scope(instance.id), instance.id);
         if *fallback_frame == Some(request.frame) {
-            // A forced fallback selects the fallback raster, not an entirely
-            // different data packet. Preserve all unrelated source channels.
+            let fallback_connected = instance.inputs.get(1).copied().flatten().is_some();
             let fallback = self.temporal_fallback(instance, request, generation)?;
             let Some(source) = instance.inputs.first().copied().flatten() else {
                 return Ok(fallback);
             };
             let port = instance.input_outputs.first().copied().unwrap_or(0);
             let primary = self.evaluate(source, port, request, generation)?;
-            let mut combined = (*primary).clone();
-            for (name, channel) in fallback.channels() {
-                if name == DIRTY_CHANNEL { continue; }
-                if matches!(channel, Channel::Raster(_) | Channel::RasterInfo(_)) {
-                    combined.upsert(name.clone(), channel.clone())?;
-                } else if combined.channel(name).is_none() {
-                    combined.insert(name.clone(), channel.clone())?;
+            let history = if fallback_connected {
+                let mut combined = (*primary).clone();
+                for (name, channel) in fallback.channels() {
+                    if name == DIRTY_CHANNEL { continue; }
+                    if matches!(channel, Channel::Raster(_) | Channel::RasterInfo(_)) {
+                        combined.upsert(name.clone(), channel.clone())?;
+                    } else if combined.channel(name).is_none() {
+                        combined.insert(name.clone(), channel.clone())?;
+                    }
                 }
-            }
-            let packet = Arc::new(combined);
+                Arc::new(combined)
+            } else { Arc::clone(&primary) };
             if self.generation.load(Ordering::Acquire) == generation {
-                super::push_pull::save(owner, request.frame, request.region, request.canvas, Arc::clone(&packet), *max_frames);
+                super::push_pull::save(owner, request.frame, request.region, request.canvas, Arc::clone(&history), *max_frames);
             }
-            return Ok(packet);
+            return Ok(if fallback_connected { history } else { fallback });
         }
         if let Some(packet) = super::push_pull::read(owner, request.frame, request.region, request.canvas) {
             return Ok(Arc::new(packet));
@@ -1091,13 +1098,12 @@ impl PacketExecutor {
                     break;
                 }
             }
-            let mut latest = None;
             for frame in begin..=target {
                 let earlier = RenderRequest { frame, ..request };
-                latest = Some(self.evaluate(push_id, 0, earlier, generation)?);
+                self.evaluate(push_id, 0, earlier, generation)?;
             }
-            if let Some(packet) = latest {
-                return Ok(packet);
+            if let Some(packet) = super::push_pull::read(owner, target, request.region, request.canvas) {
+                return Ok(Arc::new(packet));
             }
         }
         let fallback_request = if target < self.prepared.render.first_frame || target > self.prepared.render.last_frame { request } else { requested };
@@ -1141,8 +1147,9 @@ impl PacketExecutor {
         let (stamp, source_generation) = {
             let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
             if self.generation.load(Ordering::Acquire) != generation { return Err("render invalidated while evaluating".into()); }
-            if !matches!(&instance.op, NodeOp::Push { .. }) {
-                if let Some(hit) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) { self.note_cache_hit(request.frame, node); return Ok(hit); }
+            if let Some(hit) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                let valid_temporal = !matches!(&instance.op, NodeOp::Push { .. }) || super::push_pull::read((self.temporal_scope(node), node), request.frame, request.region, request.canvas).is_some();
+                if valid_temporal { self.note_cache_hit(request.frame, node); return Ok(hit); }
             }
             (self.ensure_dirty_stamp(node, output), self.source_generation.load(Ordering::Acquire))
         };
@@ -1272,9 +1279,7 @@ impl PacketExecutor {
         if self.generation.load(Ordering::Acquire) != generation || self.dirty_stamp(node, output).map(|s| s.revision) != Some(stamp.revision) {
             return Err("render invalidated while evaluating".into());
         }
-        if !matches!(&instance.op, NodeOp::Push { .. }) {
-            self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, Arc::clone(&result));
-        }
+        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, Arc::clone(&result));
         Ok(result)
     }
 }
@@ -1410,6 +1415,22 @@ impl PacketExecutor {
         true
     }
 
+    fn branch_has_temporal_feedback(&self, node: NodeId) -> bool {
+        let mut pending = vec![node];
+        let mut visited = HashSet::new();
+        let mut push = false;
+        let mut pull = false;
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) { continue; }
+            let Some(instance) = self.prepared.graph.node(id) else { return false; };
+            push |= matches!(instance.op, NodeOp::Push { .. });
+            pull |= matches!(instance.op, NodeOp::Pull { .. });
+            if push && pull { return true; }
+            pending.extend(instance.inputs.iter().flatten().copied());
+        }
+        false
+    }
+
     fn branch_workers(&self, node: NodeId, writer_input: bool) -> usize {
         if self.branch_parallel(node, writer_input) { self.prepared.render.workers } else { 1 }
     }
@@ -1445,7 +1466,8 @@ impl PacketExecutor {
         let parallel = self.branch_parallel(node, false);
         let writer_epoch = self.writer_epoch.load(Ordering::Acquire);
         let stopped = || self.generation.load(Ordering::Acquire) != generation || (!parallel && self.writer_epoch.load(Ordering::Acquire) != writer_epoch);
-        let rows = if parallel { self.prepared.render.stripe_rows } else { region.height };
+        let feedback_snapshot = region.x == 0 && region.y == 0 && region.width == canvas.0 && region.height == canvas.1 && u64::from(region.width) * u64::from(region.height) <= 4_194_304 && self.branch_has_temporal_feedback(node);
+        let rows = if parallel && !feedback_snapshot { self.prepared.render.stripe_rows } else { region.height };
         let mut pixels = Vec::with_capacity(region.width as usize * region.height as usize);
         let mut metadata = None;
         let mut inconsistent = false;
@@ -2502,18 +2524,103 @@ mod temporal_contract_tests {
     }
 
     #[test]
-    fn absent_history_does_not_invent_particle_system() {
+    fn absent_history_does_not_invent_particle_system_or_raster() {
         let packet = PacketExecutor::temporal_blank(RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, frame: 1, canvas: (3, 2) }).unwrap();
         assert!(packet.particles().is_none());
-        assert_eq!(packet.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, [0.0; 4]);
+        assert!(packet.raster(RASTER_CHANNEL).is_err());
+        assert!(packet.channels().is_empty());
     }
 
     #[test]
-    fn absent_push_returns_transparent_without_implicit_evaluation() {
+    fn absent_push_returns_no_channels_without_implicit_evaluation() {
         let (mut graph, _push, pull, _) = scene(2);
         graph.set_op(pull, NodeOp::Pull { source: "Does not exist".into(), offset: 1 }).unwrap();
         let reader = executor(graph, pull);
-        assert_eq!(sample(&reader, pull, 6), [0.0; 4]);
+        let packet = reader.request_frame(pull, 0, 6, Region { x: 0, y: 0, width: 3, height: 2 }).unwrap();
+        assert!(packet.raster(RASTER_CHANNEL).is_err());
+        assert!(packet.particles().is_none());
+    }
+
+    #[test]
+    fn forced_push_without_fallback_produces_no_image_but_stores_particle_history() {
+        let mut graph = Graph::new();
+        let emitter = graph.add(NodeOp::particle_emit_default(), "Emitter").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 2, fallback_frame: Some(1) }, "Empty fallback memory").unwrap();
+        let pull = graph.add(NodeOp::Pull { source: "Empty fallback memory".into(), offset: 1 }, "Read history").unwrap();
+        graph.connect(emitter, push, 0).unwrap();
+        let runtime = executor(graph, push).with_node_diagnostics(true);
+        let roi = Region { x: 0, y: 0, width: 3, height: 2 };
+        let blank = runtime.request_frame(push, 0, 1, roi).unwrap();
+        assert!(blank.raster(RASTER_CHANNEL).is_err());
+        assert!(blank.particles().is_none());
+        let second = runtime.request_frame(push, 0, 1, roi).unwrap();
+        assert!(second.raster(RASTER_CHANNEL).is_err());
+        assert_eq!(runtime.node_diagnostics().get(&(1, push)).unwrap().executions, 1);
+        assert_eq!(runtime.node_diagnostics().get(&(1, push)).unwrap().cache_hits, 1);
+        let previous = runtime.request_frame(pull, 0, 2, roi).unwrap();
+        assert_eq!(previous.particles().unwrap().particles.len(), 16);
+        assert!(previous.raster(RASTER_CHANNEL).is_err());
+    }
+
+    #[test]
+    fn uncached_pull_replay_reads_saved_history_instead_of_empty_push_output() {
+        let mut graph = Graph::new();
+        let emitter = graph.add(NodeOp::particle_emit_default(), "Source particles").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 1, fallback_frame: Some(1) }, "History without fallback").unwrap();
+        let pull = graph.add(NodeOp::Pull { source: "History without fallback".into(), offset: 1 }, "Previous source particles").unwrap();
+        graph.connect(emitter, push, 0).unwrap();
+        let runtime = executor(graph, pull);
+        let region = Region { x: 0, y: 0, width: 3, height: 2 };
+        let output = runtime.request_frame(pull, 0, 2, region).unwrap();
+        assert_eq!(output.particles().unwrap().particles.len(), 16);
+        assert!(output.raster(RASTER_CHANNEL).is_err());
+    }
+
+    #[test]
+    fn missing_push_fallback_does_not_advertise_raster_on_first_frame() {
+        let mut graph = Graph::new();
+        let emitter = graph.add(NodeOp::particle_emit_default(), "Source data").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 2, fallback_frame: Some(1) }, "Output description").unwrap();
+        graph.connect(emitter, push, 0).unwrap();
+        let runtime = executor(graph, push);
+        let described = runtime.output_descriptions(push).unwrap();
+        assert!(described[0].channels.iter().all(|channel| !matches!(&channel.contract, ChannelContract::Raster(_) | ChannelContract::Particles)));
+    }
+
+    #[test]
+    fn feedback_renderer_evaluates_one_full_frame_instead_of_repeating_small_bands() {
+        let mut graph = Graph::new();
+        let previous = graph.add(NodeOp::Pull { source: "Frame memory".into(), offset: 1 }, "Previous").unwrap();
+        let emitter = graph.add(NodeOp::particle_emit_default(), "Emit").unwrap();
+        let simulate = graph.add(NodeOp::particle_simulate_default(), "Simulate").unwrap();
+        let push = graph.add(NodeOp::Push { max_frames: 1, fallback_frame: Some(1) }, "Frame memory").unwrap();
+        let merge = graph.add(NodeOp::Merge { operation: composition_core::MergeOperation::Transient, mix: 1.0, format_source: composition_core::MergeFormatSource::B, swap: false }, "Store").unwrap();
+        let rendered = graph.add(NodeOp::particle_render_default(), "Particles").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(previous, emitter, 0).unwrap();
+        graph.connect(emitter, simulate, 0).unwrap();
+        graph.connect(simulate, push, 0).unwrap();
+        graph.connect(simulate, merge, 0).unwrap();
+        graph.connect(push, merge, 1).unwrap();
+        graph.connect(merge, rendered, 0).unwrap();
+        graph.connect(rendered, viewer, 0).unwrap();
+        let mut render = RenderSettings::for_output(viewer, 4, 3);
+        render.first_frame = 1;
+        render.last_frame = 4;
+        render.stripe_rows = 1;
+        render.workers = 4;
+        let prepared = Arc::new(PreparedGraph::new(graph, render).unwrap());
+        let executor = PacketExecutor::new(prepared, Arc::new(composition_node_api::EmptySource)).unwrap().with_node_diagnostics(true);
+        let region = Region { x: 0, y: 0, width: 4, height: 3 };
+        assert_eq!(executor.render_raster_frame(viewer, 0, 1, region, false).unwrap().0.len(), 12);
+        let report = executor.node_diagnostics();
+        assert_eq!(report.get(&(1, emitter)).unwrap().executions, 1);
+        assert_eq!(report.get(&(1, simulate)).unwrap().executions, 1);
+        assert_eq!(report.get(&(1, push)).unwrap().executions, 1);
+        assert_eq!(report.get(&(1, merge)).unwrap().executions, 1);
+        assert_eq!(report.get(&(1, rendered)).unwrap().executions, 1);
+        assert_eq!(executor.render_raster_frame(viewer, 0, 2, region, false).unwrap().0.len(), 12);
+        assert_eq!(executor.node_diagnostics().get(&(2, push)).unwrap().executions, 1);
     }
 
     #[test]

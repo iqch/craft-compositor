@@ -47,3 +47,9 @@ Representative shape (numbers illustrative, not a measured benchmark):
 For Pull → Particle Emit → Particle Simulate → Push, inspect per-frame `executions` for each producer and `cache_hits`. The R60 temporal cache stores full packets for ROI reuse even when `Push.max_frames=1`, avoids repeated branch-scope hashing per tile, and no longer forces all independent raster stripes to run with one worker simply because the graph contains feedback. A high number of evaluations for the same node/frame remains evidence to investigate; it is not cured by labeling all channels dirty or copying raster payloads.
 
 The CLI currently does not output separate allocator metrics or per-channel pixel-copy counts. A zero-copy packet design reduces unnecessary array duplication, but performance conclusions still require measured renders on real projects.
+
+## CORE-R65 / CC-R138: feedback scheduling and GUI counter lifetime
+
+A normal 640×360 preview with `stripe_rows=16` requires 23 distinct ROI band requests. These are **not** necessarily 23 complete frame renders. For full-canvas feedback branches containing both Push and Pull and no more than 4,194,304 pixels, CORE-R65 instead evaluates a single full-image region; other branches keep their independent parallel bands. This reduces redundant work even though it may use fewer concurrent jobs at the top level for this particular branch.
+
+CC-R138 resets the shared GUI per-frame statistics when a new Viewer render job starts. Counts now usually represent the latest Viewer job, not every job ever rendered at that frame during the process lifetime. The reset does not assign an isolated per-job stats namespace; overlapping jobs for the same frame may still contribute. The independent CLI continues to use its own executor diagnostics and has no new dependency on the GUI.

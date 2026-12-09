@@ -60,3 +60,7 @@ optional Background raster input of Particle Render. Push/Pull fallback behavior
 is unchanged. This eliminates the `node 14 returned a raster which does not
 cover its requested ROI` Viewer failure seen with Pull→Emit→Simulate→Merge
 Transient→Particle Render.
+
+## CORE-R65: empty first-frame output and real history
+
+At the configured forced fallback frame, Push without a connected Fallback output is intentionally data-empty even if its primary input contains new particles. This does not lose the simulation state: the real primary particle packet is still stored in temporal history for the next Pull. A cold seek that reconstructs the past reads this saved history after replay. No temporary raster, placeholder particle system or 1920×1080 image is fabricated by Push/Pull. Particle Render can still create a raster from real particle data using its own explicitly configured output dimensions. Full-canvas feedback previews at up to 4,194,304 pixels are evaluated as one region to prevent repeated Push/Pull computation per small ROI band.
