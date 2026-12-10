@@ -20,12 +20,23 @@ fn geometry_entries(context: &composition_core::ContextNode, key: &str) -> Vec<(
 fn spatial_context(packet: &mut Packet, context: &composition_core::ContextNode) -> Result<(), String> {
     for (name, value) in geometry_entries(context, "geometry:points") {
         if name.is_empty() || name.chars().any(char::is_control) { continue; }
-        let point = value.as_array().filter(|coords| coords.len() == 2).and_then(|coords| Some([
-            coords.first()?.as_f64()? as f32, coords.get(1)?.as_f64()? as f32,
-        ])).filter(|point| point.iter().all(|v| v.is_finite())).unwrap_or([0.0, 0.0]);
+        // Legacy host snapshots use [x, y]. A tint-bearing MovieClip uses
+        // [x, y, r, g, b, a] with premultiplication *not* applied. The point
+        // channel remains compatible with position-only consumers.
+        let channel = value.as_array().and_then(|coords| {
+            if coords.len() != 2 && coords.len() != 6 { return None; }
+            let components = coords.iter().map(|value| value.as_f64().map(|value| value as f32)).collect::<Option<Vec<_>>>()?;
+            if components.iter().any(|value| !value.is_finite()) { return None; }
+            let position = [components[0], components[1]];
+            if components.len() == 6 {
+                let rgba = [components[2], components[3], components[4], components[5]];
+                if rgba.iter().any(|value| !(0.0..=1.0).contains(value)) { return None; }
+                Some(Channel::PointRgba { position, rgba })
+            } else { Some(Channel::Point(position)) }
+        }).unwrap_or(Channel::Point([0.0, 0.0]));
         let prefixed = format!("points.{name}");
-        if packet.channel(&prefixed).is_none() { packet.insert(prefixed, Channel::Point(point))?; }
-        if packet.channel(&name).is_none() { packet.insert(name, Channel::Point(point))?; }
+        if packet.channel(&prefixed).is_none() { packet.insert(prefixed, channel.clone())?; }
+        if packet.channel(&name).is_none() { packet.insert(name, channel)?; }
     }
     for (name, value) in geometry_entries(context, "geometry:frames") {
         if name.is_empty() || name.chars().any(char::is_control) { continue; }
@@ -243,6 +254,28 @@ mod tests {
         spatial_context(&mut placeholders, &standalone).unwrap();
         assert_eq!(placeholders.point("not_on_host"), Some([0.0, 0.0]));
         assert_eq!(placeholders.matrix("frames.not_on_host"), Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]));
+    }
+
+    #[test]
+    fn colored_context_point_reaches_typed_channels_without_changing_plain_points() {
+        use super::*;
+        use composition_core::ContextNode;
+        use serde_json::json;
+        let context = ContextNode::from_json(12, 12.0, &json!({
+            "geometry:points": {"OBJ.emitter": [17.0, 21.0, 0.8, 0.2, 0.1, 0.35], "plain": [4.0, 9.0]}
+        })).unwrap();
+        let mut packet = Packet::new();
+        spatial_context(&mut packet, &context).unwrap();
+        assert!(matches!(packet.channel("OBJ.emitter"), Some(Channel::PointRgba { position, rgba }) if *position == [17.0, 21.0] && *rgba == [0.8, 0.2, 0.1, 0.35]));
+        assert!(matches!(packet.channel("points.OBJ.emitter"), Some(Channel::PointRgba { .. })));
+        assert_eq!(packet.point("OBJ.emitter"), Some([17.0, 21.0]));
+        assert!(matches!(packet.channel("plain"), Some(Channel::Point(_))));
+        assert_eq!(packet.point("plain"), Some([4.0, 9.0]));
+        let malformed = ContextNode::from_json(12, 12.0, &json!({"geometry:points": {"bad": [4.0, 9.0, 1.2, 0.0, 0.0, 1.0]}})).unwrap();
+        let mut fallback = Packet::new();
+        spatial_context(&mut fallback, &malformed).unwrap();
+        assert!(matches!(fallback.channel("bad"), Some(Channel::Point(_))));
+        assert_eq!(fallback.point("bad"), Some([0.0, 0.0]));
     }
 
     #[test]

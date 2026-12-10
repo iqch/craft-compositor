@@ -1,6 +1,6 @@
 # Craft Compositor — shared engine and independent CLI client
 
-**Current feature baseline: CORE-R70; documentation revision: CORE-R72 (2026-12-10).** Craft Compositor is a GUI-independent Rust rendering library workspace **and** hosts its own separate command-line/HTTP client package, `craft-compositor-cli`. The CLI binary is `craft-compositor_cli.exe`; it is a peer client of the libraries, not a part of `composecraft-runtime` and not a service called by ComposeCraft or AniCraft.
+**Current feature baseline: CORE-R75 (R74 feature set plus canonical revision label fix; source candidate; 2026-12-11).** Craft Compositor is a GUI-independent Rust rendering library workspace **and** hosts its own separate command-line/HTTP client package, `craft-compositor-cli`. The CLI binary is `craft-compositor_cli.exe`; it is a peer client of the libraries, not a part of `composecraft-runtime` and not a service called by ComposeCraft or AniCraft.
 
 - [Documentation index — current API versus historical plans](docs/index.md)
 - [Current architecture and revisions R56–R72](docs/current-architecture.md)
@@ -37,6 +37,12 @@ The **port is the number after the colon in `--bind HOST:PORT`**; default is `12
 **Verification status:** CORE-R68 workspace checks/tests passed on the user's Windows environment, but that build stopped because Windows denied replacing a locked CLI executable. CORE-R70 passed `cargo check` but its workspace tests failed on a faulty multi-format MemoryExport test fixture; R72 corrects that test. R69–R72 do not yet have a confirmed complete Windows release build in the supplied evidence. See [acceptance checklist](docs/verification.md).
 
 **CLI behavior:** `--render` evaluates enabled `Write` nodes with `renderable=true` (default false); `--server` exposes configurable `--bind` and `--endpoint`, reports per-node diagnostics and supports a connected Viewer preview when no Writer qualifies. Use `--override '{"NodeName":{"parameter":value}}'` for in-memory parameter changes and `--stats PATH` for a JSON report. This client is standalone; dependent applications do not import its HTTP code. [Complete usage and security notes](docs/cli.md).
+
+**CORE-R73:** A host-resolved named geometry point can carry six values (`[x,y,r,g,b,a]`) and becomes a typed `PointRgba` on ExternalSource. The first two components and plain `[x,y]` snapshots are unchanged; Particle Emit uses the new color directly. [Contract](docs/geometry-context.md) · [Progress](docs/progress/2026-12-10-r73-colored-geometry-points.md). Rust build/test pending.
+
+**CORE-R74:** Particle Emit reads actual NURBS color directly from the pinned `craft-nurbs` evaluator at the birth parameter; NURBS control insertion uses the library's native color-preserving refinement. Circle linear falloff and Velocity Strokes power/peak controls are available (peak default 0.75). [Revision notes](docs/progress/2026-12-11-r74-nurbs-color-and-particle-falloff.md). Build/tests pending.
+
+**CORE-R75:** Corrects the accidentally shortened root `REVISION` used in R74 and synchronizes `composecraft-runtime::SOURCE_REVISION` with the canonical `CRAFT-COMPOSITOR-CORE-R75` label. The Windows R74 log confirmed `cargo check` successful; tests stopped at `runtime_and_core_revision_match` (`CRAFT-COMPOSITOR-CORE-R74` vs `CORE-R74`). No rendering behavior changed. [Revision notes](docs/progress/2026-12-11-r75-revision-consistency.md). Cargo tests for R75 are pending.
 
 **Rebuild policy:** advance root `REVISION` and `composecraft-runtime::SOURCE_REVISION` together (the runtime test enforces their equality), but do not advance the frozen `composition-core::SOURCE_REVISION` merely for labeling. Consumers need a new pinned Git commit only after the engine/tests are validated. The local default `scripts\build\build.cmd` may publish changes; use `local` for a non-publishing validation run. Historical sections below describe older revisions, not the current architecture.
 

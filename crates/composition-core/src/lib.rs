@@ -195,6 +195,7 @@ fn default_color_saturation() -> f32 { 1.0 }
 fn default_enabled() -> bool { true }
 fn default_particle_width() -> u32 { 1920 }
 fn default_particle_height() -> u32 { 1080 }
+fn default_streak_center() -> f32 { 0.75 }
 fn default_polycurve_blend() -> MergeOperation { MergeOperation::Over }
 
 fn default_fit_border() -> FitBorderMode { FitBorderMode::Color }
@@ -222,7 +223,7 @@ pub enum NodeOp {
     DataFilter { #[serde(default)] excluded: Vec<String> },
     DataMerge { #[serde(default = "default_data_merge_inputs")] inputs: usize },
     Point { #[serde(default)] points: Vec<NamedPoint> },
-    ParticleRender { mode: ParticleRenderMode, size_scale: f32, velocity_scale: f32, #[serde(default = "default_polycurve_blend")] operation: MergeOperation, #[serde(default = "default_enabled")] apply_to_input: bool, #[serde(default = "default_particle_width")] fallback_width: u32, #[serde(default = "default_particle_height")] fallback_height: u32 },
+    ParticleRender { mode: ParticleRenderMode, size_scale: f32, velocity_scale: f32, #[serde(default)] circle_falloff: f32, #[serde(default)] streak_falloff: f32, #[serde(default = "default_streak_center")] streak_center: f32, #[serde(default = "default_polycurve_blend")] operation: MergeOperation, #[serde(default = "default_enabled")] apply_to_input: bool, #[serde(default = "default_particle_width")] fallback_width: u32, #[serde(default = "default_particle_height")] fallback_height: u32 },
     ImageInput,
     /// Named application-host source with independent combined/raster/curve outputs.
     ExternalSource { #[serde(default, skip_serializing_if = "Vec::is_empty")] excluded: Vec<String> },
@@ -343,7 +344,7 @@ impl NodeOp {
     pub fn data_filter_default() -> Self { Self::DataFilter { excluded: Vec::new() } }
     pub fn data_merge_default() -> Self { Self::DataMerge { inputs: 2 } }
     pub fn point_default() -> Self { Self::Point { points: vec![NamedPoint { name: "point".into(), position: [0.0; 2], rgba: [1.0; 4] }] } }
-    pub fn particle_render_default() -> Self { Self::ParticleRender { mode: ParticleRenderMode::Circles, size_scale: 1.0, velocity_scale: 1.0, operation: MergeOperation::Over, apply_to_input: true, fallback_width: 1920, fallback_height: 1080 } }
+    pub fn particle_render_default() -> Self { Self::ParticleRender { mode: ParticleRenderMode::Circles, size_scale: 1.0, velocity_scale: 1.0, circle_falloff: 1.0, streak_falloff: 1.0, streak_center: 0.75, operation: MergeOperation::Over, apply_to_input: true, fallback_width: 1920, fallback_height: 1080 } }
 
 
     pub fn raster_mix_default() -> Self { Self::RasterMix { mix: 0.5, mask_channel: MaskChannel::Luma, mask_invert: false } }
@@ -471,8 +472,9 @@ impl NodeOp {
             Self::ParticleSimulate { time_step, substeps, acceleration } => {
                 if !time_step.is_finite() || *time_step < 0.0 || *time_step > 1_000.0 || !(1..=128).contains(substeps) || acceleration.iter().any(|v| !v.is_finite()) { return Err(Error::Invalid("invalid particle simulation parameters".into())); }
             }
-            Self::ParticleRender { size_scale, velocity_scale, fallback_width, fallback_height, .. } => {
+            Self::ParticleRender { size_scale, velocity_scale, circle_falloff, streak_falloff, streak_center, fallback_width, fallback_height, .. } => {
                 if !size_scale.is_finite() || !velocity_scale.is_finite() || !(0.0..=1000.0).contains(size_scale) || !(0.0..=1000.0).contains(velocity_scale) { return Err(Error::Invalid("invalid particle render scales".into())); }
+                if !circle_falloff.is_finite() || !(0.0..=1.0).contains(circle_falloff) || !streak_falloff.is_finite() || !(0.0..=16.0).contains(streak_falloff) || !streak_center.is_finite() || !(0.0..=1.0).contains(streak_center) { return Err(Error::Invalid("invalid particle falloff or velocity stroke peak".into())); }
                 if !(1..=32768).contains(fallback_width) || !(1..=32768).contains(fallback_height) { return Err(Error::Invalid("invalid particle render fallback size".into())); }
             }
             Self::ChannelShuffle { shuffle } => {

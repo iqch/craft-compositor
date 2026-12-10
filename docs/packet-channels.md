@@ -8,6 +8,8 @@ A `Packet` owns a keyed collection of `Channel` values. These include raster, ra
 
 `changed_channels` uses shared-allocation identity for large immutable channel types and value equality for small types. This is **not** an expensive per-pixel comparison. As a consequence, producing a different allocation for otherwise identical raster pixels counts as a changed channel. Zero-copy refers to unchanged payload storage, not to avoiding all lightweight `Arc`/map/metadata clones or to rendering without allocating any output pixels.
 
+**CORE-R73 host point transport.** `ExternalSource` preserves legacy named `[x,y]` JSON geometry as `Point` and converts a named `[x,y,r,g,b,a]` value to `PointRgba`, with its RGBA channels in straight `0..1` range. A `PointRgba` carries the same `point(name)` coordinates as `Point` and additionally supplies colour to consumers such as `Particle Emit` without introducing a new output socket. AniCraft AC-R217 authors this six-component form only when the named MovieClip instance uses Tint; Tint amount maps directly to point alpha. See [geometry Context contract](geometry-context.md).
+
 ## `dirty` versus invalidation
 
 - Public packet channel `dirty` (`Channel::Dirty(Arc<[String]>)`) is a sorted, deduplicated list of **channel names created, changed or removed by the currently evaluated node**. Example: `["particles", "raster"]`. The list describes that node's change, not the full history of all upstream changes.
