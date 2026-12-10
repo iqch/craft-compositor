@@ -1,3 +1,5 @@
+**Historical Natron/G’MIC reference catalog — NOT an inventory of implemented Craft Compositor node kernels.** For current packages and boundaries see [architecture](current-architecture.md), and inspect `composition-core::NodeOp` and `composition-node-registry` for supported node operations.
+
 > **R64 current note:** this is a historical Natron-oriented catalog, not the list of currently implemented `NodeOp` variants. The current 49-operation contract inventory is in [R61 channel tracking](progress/2026-12-09-r61-channel-tracking.md), and [packet channels](packet-channels.md) explains creation, modification, pass-through and dirty semantics.
 
 # Каталог нод оригинального Natron

@@ -1,3 +1,5 @@
+**Historical shader proposal.** This is not evidence that the described Natron/G’MIC/shader capabilities exist in the CORE-R70 engine. For implemented nodes inspect the current `NodeOp`/registry and [architecture](current-architecture.md).
+
 # Shaders in ComposeCraft: Natron GLSL/Shadertoy and native WGSL
 
 ## Existing Natron shaders

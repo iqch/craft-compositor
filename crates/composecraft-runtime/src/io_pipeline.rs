@@ -1,7 +1,7 @@
 use crate::ProjectSettings;
 use composition_core::{Frame, Graph, NodeId, NodeOp, PreparedGraph, RenderSettings};
 use composition_engine::{ExecutionContext, PacketExecutor};
-use composition_io_files::{FileSink, FileSource};
+use composition_io_files::{EncodedFrame, FileSink, FileSource, MemorySink};
 use composition_node_api::{ExternalSource, Region};
 #[cfg(test)]
 use composition_node_api::RASTER_CHANNEL;
@@ -214,6 +214,19 @@ pub fn display(executor: &PacketExecutor, graph: &Graph, output: NodeId, frame: 
 pub fn render_to_disk(executor: &PacketExecutor, prepared: &PreparedGraph, writer: NodeId, frame: i32) -> Result<usize, String> {
     let sink = FileSink::new(prepared);
     executor.write_frame_at(writer, frame, &sink)
+}
+
+pub struct MemoryRender {
+    pub bands: usize,
+    pub image: Option<EncodedFrame>,
+}
+
+pub fn render_to_memory(executor: &PacketExecutor, prepared: &PreparedGraph, writer: NodeId, frame: i32) -> Result<MemoryRender, String> {
+    let sink = MemorySink::new(prepared);
+    let bands = executor.write_memory_frame_at(writer, frame, &sink)?;
+    let image = sink.take(writer, frame);
+    if bands > 0 && image.is_none() { return Err(format!("memory Writer {writer} did not complete an image")); }
+    Ok(MemoryRender { bands, image })
 }
 
 #[cfg(test)]
@@ -507,6 +520,50 @@ mod tests {
         assert_resized_solid_png(&saved, [0, 255, 255]);
         std::fs::remove_file(&input).unwrap();
         std::fs::remove_file(&output).unwrap();
+    }
+
+    #[test]
+    fn memory_writer_matches_file_pixels_without_creating_an_output_path() {
+        let token = format!("compositor-memory-writer-{}-{}", std::process::id(), composition_node_api::DirtyStamp::now(0).timestamp_unix_ns);
+        let directory = std::env::temp_dir().join(token);
+        let settings = ProjectSettings::default();
+        for extension in ["png", "jpg", "tiff"] {
+            let output_directory = directory.join(extension);
+            let path = output_directory.join(format!("render.####.{extension}"));
+            let mut graph = Graph::new();
+            let input = graph.add(NodeOp::Background { rgba: [0.25, 0.5, 0.75, 1.0], width: 7, height: 5 }, "Background").unwrap();
+            let writer = graph.add(NodeOp::Write { filename: path.to_string_lossy().into_owned(), first_frame: 1, last_frame: 4, frame_increment: 1, format: Some(RasterFormat::rgba32f(Some([7, 5]))), force_resolution: true, roi_rows: 2, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear, renderable: true }, "Writer").unwrap();
+            graph.connect(input, writer, 0).unwrap();
+            let (memory_executor, prepared) = executor(&graph, &settings, writer, 2, ExecutionContext::MemoryExport).unwrap();
+            let memory = render_to_memory(memory_executor.as_ref(), prepared.as_ref(), writer, 2).unwrap();
+            assert_eq!(memory.bands, 3);
+            let image = memory.image.unwrap();
+            assert_eq!([image.width, image.height], [7, 5]);
+            assert!(!image.bytes.is_empty());
+            assert!(!output_directory.exists(), "MemoryExport must not create an output directory or a file for {extension}");
+            let (disk_executor, prepared) = executor(&graph, &settings, writer, 2, ExecutionContext::DiskExport).unwrap();
+            assert_eq!(render_to_disk(disk_executor.as_ref(), prepared.as_ref(), writer, 2).unwrap(), memory.bands);
+            let filename = output_directory.join(format!("render.0002.{extension}"));
+            let from_memory = image::load_from_memory(&image.bytes).unwrap().to_rgba8();
+            let from_disk = image::open(&filename).unwrap().to_rgba8();
+            assert_eq!(from_memory.dimensions(), from_disk.dimensions());
+            assert_eq!(from_memory.into_raw(), from_disk.into_raw());
+            std::fs::remove_file(filename).unwrap();
+            std::fs::remove_dir(output_directory).unwrap();
+        }
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn memory_writer_rejects_disk_executor_and_file_writer_rejects_memory_executor() {
+        let mut graph = Graph::new();
+        let input = graph.add(NodeOp::Background { rgba: [0.0, 0.5, 1.0, 1.0], width: 3, height: 2 }, "Background").unwrap();
+        let writer = graph.add(NodeOp::Write { filename: "virtual.png".into(), first_frame: 1, last_frame: 1, frame_increment: 1, format: Some(RasterFormat::rgba32f(Some([3, 2]))), force_resolution: true, roi_rows: 1, delay: 0, border: composition_core::FitBorderMode::Color, interpolation: composition_core::InterpolationMode::Bilinear, renderable: true }, "Writer").unwrap();
+        graph.connect(input, writer, 0).unwrap();
+        let (disk, prepared) = executor(&graph, &ProjectSettings::default(), writer, 1, ExecutionContext::DiskExport).unwrap();
+        assert!(render_to_memory(disk.as_ref(), prepared.as_ref(), writer, 1).is_err());
+        let (memory, prepared) = executor(&graph, &ProjectSettings::default(), writer, 1, ExecutionContext::MemoryExport).unwrap();
+        assert!(render_to_disk(memory.as_ref(), prepared.as_ref(), writer, 1).is_err());
     }
 
     #[test]

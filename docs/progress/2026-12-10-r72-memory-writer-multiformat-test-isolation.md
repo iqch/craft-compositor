@@ -1,0 +1,8 @@
+# CORE-R72 — isolate MemoryExport comparison formats in regression test
+
+- **Based on:** CORE-R71 (documentation and synchronized revision), with the R70 memory Writer behavior unchanged.
+- **Observed failure:** Windows release build log dated 2026-12-10 02:59:13 reports `cargo check --workspace --all-targets` succeeded; `cargo test --workspace` then failed in `composecraft-runtime::io_pipeline::tests::memory_writer_matches_file_pixels_without_creating_an_output_path`. Panic message was `MemoryExport must not create a directory or a file` at `io_pipeline.rs:542`.
+- **Cause:** the loop covered `png`, `jpg`, `tiff` using a single output directory. After checking in-memory PNG, the same iteration deliberately executed DiskExport PNG, creating the directory; removal deleted its output file but not the directory. The next iteration then incorrectly attributed the directory left by DiskExport to MemoryExport JPEG.
+- **Fix:** each extension uses a distinct nested output directory, never present before its MemoryExport comparison. After DiskExport, the test deletes both file and format directory. MemoryExport still asserts the specific format directory is absent, and decoded pixel comparisons for all three formats remain unchanged.
+- **Production impact:** none; only test fixture and revision/documentation metadata were changed. No rendering implementation, CLI endpoint, file format, or project serialization code changed.
+- **Verification:** static source and ZIP contents were inspected; Rust/Cargo test and release build not performed by the author. Run `cargo test --workspace --jobs 8` followed by `cargo build --workspace --release --jobs 8` on Windows with `craft-compositor_cli.exe` stopped; do not publish until green.

@@ -233,6 +233,7 @@ pub enum ExecutionContext {
     Preview,
     Compute,
     DiskExport,
+    MemoryExport,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -974,6 +975,11 @@ impl PacketExecutor {
     pub fn preview_write_frame_at(&self, node: NodeId, frame: i32, cancelled: &AtomicBool) -> Result<usize, String> {
         if self.context != ExecutionContext::Preview { return Err("Writer preview requires the Preview execution context".into()); }
         self.writer_bands(node, frame, None, cancelled)
+    }
+
+    pub fn write_memory_frame_at(&self, node: NodeId, frame: i32, sink: &dyn ExternalSink) -> Result<usize, String> {
+        if self.context != ExecutionContext::MemoryExport { return Err("memory Writer requires the MemoryExport execution context".into()); }
+        self.writer_bands(node, frame, Some(sink), &AtomicBool::new(false))
     }
 
     pub fn write_frame_at(&self, node: NodeId, frame: i32, sink: &dyn ExternalSink) -> Result<usize, String> {

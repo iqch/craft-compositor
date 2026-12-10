@@ -32,7 +32,7 @@ Representative shape (numbers illustrative, not a measured benchmark):
 {
   "frame": 24,
   "elapsed_ms": 250.0,
-  "engine": "CRAFT-COMPOSITOR-CORE-R64",
+  "engine": "CRAFT-COMPOSITOR-CORE-R70",
   "writers": [{"id": 11, "node": "Write", "file": "D:/renders/0024.png", "bands": 68}],
   "nodes": [
     {"id": 9, "name": "Particle Emit", "executions": 1, "cache_hits": 2, "inclusive_ns": 2500000, "inclusive_ms": 2.5}
@@ -53,3 +53,9 @@ The CLI currently does not output separate allocator metrics or per-channel pixe
 A normal 640×360 preview with `stripe_rows=16` requires 23 distinct ROI band requests. These are **not** necessarily 23 complete frame renders. For full-canvas feedback branches containing both Push and Pull and no more than 4,194,304 pixels, CORE-R65 instead evaluates a single full-image region; other branches keep their independent parallel bands. This reduces redundant work even though it may use fewer concurrent jobs at the top level for this particular branch.
 
 CC-R138 resets the shared GUI per-frame statistics when a new Viewer render job starts. Counts now usually represent the latest Viewer job, not every job ever rendered at that frame during the process lifetime. The reset does not assign an isolated per-job stats namespace; overlapping jobs for the same frame may still contribute. The independent CLI continues to use its own executor diagnostics and has no new dependency on the GUI.
+
+## CORE-R67–R70 / ComposeCraft integration (current)
+
+A Write performing 136 independent image bands may legitimately report ~136 `Particle Render` executions; rasterizing 136 different ROI regions is not a 136-fold full simulation. For **particle-only** (no raster) input packets, CORE-R67 canonicalizes Particle Render's particle-data dependency and caches Emit/Simulate output independent of the requested band. If the particle stages also carry raster, the cache must retain ROI identity for correctness. A local dirty mark invalidates that shared particle-only cache as a whole.
+
+The GUI's playback/Viewer statistic lifetime and its Diagnostics timeline dock are managed by **ComposeCraft** source revisions, not by `craft-compositor-cli`. The independent CLI always enables its own executor diagnostics and returns a report per render. It does not keep a persistent per-frame diagnostic history for all prior HTTP requests. `inclusive_ms` counts upstream time and should never be treated as exclusive cost of the named kernel.

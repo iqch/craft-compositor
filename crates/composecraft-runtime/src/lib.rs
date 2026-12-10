@@ -13,7 +13,7 @@ pub mod io_pipeline;
 pub use composition_core::{ContextFields, ContextNode};
 
 // Keep a string literal here: the local publishing script parses this declaration before Cargo runs.
-pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R69";
+pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R72";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectSettings {

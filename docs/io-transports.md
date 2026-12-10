@@ -1,4 +1,6 @@
-> **R64 current implementation note:** the older transport/agent proposal below is retained for history and must not be treated as a description of the standalone HTTP render client. HTTP `/render` is implemented solely by the separate `craft-compositor-cli` crate; no HTTP listener or file-system override mechanism is part of the engine runtime. `Write.renderable` defaults to false and controls automatic CLI Writer selection. See [CLI](cli.md) for its exact API, limits and security caveats.
+**Historical transport/agent proposal (not the current API).** This article contains superseded concepts such as `compositor-core`, `composecraft-automation`, remote socket frame streams and old image-format claims. The implemented CORE-R70 APIs are [current architecture](current-architecture.md), [memory Write](memory-write.md), and the **separate** [CLI HTTP server](cli.md). `MemoryExport` is an internal Rust execution path for encoded Writer output; it is **not** the planned authenticated socket-frame protocol.
+
+> **CORE-R64 boundary note (historical):** the older transport/agent proposal below is retained for history and must not be treated as a description of the standalone HTTP render client. HTTP `/render` is implemented solely by the separate `craft-compositor-cli` crate; no HTTP listener or file-system override mechanism is part of the engine runtime. `Write.renderable` defaults to false and controls automatic CLI Writer selection. See [CLI](cli.md) for its exact API, limits and security caveats.
 
 # Read / Write transport plan
 

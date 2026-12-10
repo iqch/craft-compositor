@@ -1,5 +1,11 @@
 > **R64 current integration note:** the shared Rust crates are GUI-independent and do not contain CLI/HTTP-server code. Craft Compositor now also contains a **separate** `craft-compositor-cli` Cargo client producing `craft-compositor_cli.exe` during an ordinary core workspace build. ComposeCraft CC-R137 has an independent *distribution* crate to build the same client beside `composecraft.exe` in its workspace, without the GUI invoking it. AniCraft remains a library-only consumer. A Cargo dependency on `composecraft-runtime` does not automatically build a dependency's binaries. Publish and test Craft Compositor first, then resolve the new Git commit in each consumer's `Cargo.lock`; neither copying files nor replacing the library source changes an already compiled executable. See [current architecture](current-architecture.md) and [CLI](cli.md).
 
+## Current integration procedure (CORE-R70)
+
+For routine updates, validate Craft Compositor first, then publish a verified commit and update the dependent Git source in each consumer's `Cargo.lock` (ComposeCraft, AniCraft as applicable). Recompile the consumer; a Git update alone does not replace its EXE. The independent `craft-compositor-cli` crate and its HTTP listener are **not** loaded by `composecraft-runtime`. ComposeCraft may arrange to distribute a copy of the CLI binary beside its GUI as a separate workspace target. For current API behavior and validation see [architecture](current-architecture.md), [memory-write](memory-write.md), [CLI](cli.md), and [release checklist](verification.md).
+
+All original extraction/pruning steps below are historical and should **not** be rerun on an already migrated consumer repository.
+
 # CORE-R19 — Context handoff
 
 See [execution context](execution-context.md). The embedded host can construct a `ContextNode` from an integer scene frame, an explicit floating-point scene time, and a JSON object, then pass it to `render_with_metadata_and_context`. Keep the existing integer render frame argument unchanged for Reader, animation and OFX. Do not write per-render values back into the saved graph. The ComposeCraft editor and AniCraft FX UI require separate host patches after core validation.

@@ -114,6 +114,7 @@ fn load_graph(path: &Path) -> Result<(Graph, ProjectSettings), String> {
 struct BrowserImage {
     bytes: Vec<u8>,
     mime: &'static str,
+    filename: String,
 }
 
 fn render_frame(options: &Options, loaded_graph: &Graph, settings: &ProjectSettings, frame: i32, overrides: &Value) -> Result<(Value, Vec<Option<BrowserImage>>), String> {
@@ -126,7 +127,7 @@ fn render_frame(options: &Options, loaded_graph: &Graph, settings: &ProjectSetti
     }).collect();
     if writers.is_empty() && options.server {
         if let Some((source, output)) = graph.nodes().iter().find(|node| matches!(node.op, NodeOp::Viewer) && node.inputs.first().copied().flatten().is_some()).and_then(|node| node.inputs.first().copied().flatten().map(|source| (source, node.input_outputs.first().copied().unwrap_or(0)))) {
-            let filename = env::temp_dir().join(format!("craft-compositor_cli-{}-{frame}.png", std::process::id())).to_string_lossy().into_owned();
+            let filename = "viewer-preview.png".to_owned();
             let temporary: NodeOp = serde_json::from_value(json!({"kind":"write","filename":filename,"first_frame":frame,"last_frame":frame,"frame_increment":1,"renderable":true,"force_resolution":false})).map_err(|error| error.to_string())?;
             let id = graph.add(temporary, "Preview Viewer").map_err(|error| error.to_string())?;
             graph.connect_output(source, output, id, 0).map_err(|error| error.to_string())?;
@@ -141,8 +142,10 @@ fn render_frame(options: &Options, loaded_graph: &Graph, settings: &ProjectSetti
     for (id, name, filename) in &writers {
         if filename.trim().is_empty() { return Err(format!("Writer {name} has an empty filename; provide --override")); }
         let (prepared, source) = io_pipeline::prepare(&graph, settings, *id, frame)?;
-        let executor = PacketExecutor::with_context(prepared.clone(), source, ExecutionContext::DiskExport)?.with_node_diagnostics(true);
-        let bands = io_pipeline::render_to_disk(&executor, &prepared, *id, frame)?;
+        let context = if options.server { ExecutionContext::MemoryExport } else { ExecutionContext::DiskExport };
+        let executor = PacketExecutor::with_context(prepared.clone(), source, context)?.with_node_diagnostics(true);
+        let memory = if options.server { Some(io_pipeline::render_to_memory(&executor, &prepared, *id, frame)?) } else { None };
+        let bands = if let Some(memory) = &memory { memory.bands } else { io_pipeline::render_to_disk(&executor, &prepared, *id, frame)? };
         for ((observed_frame, node_id), stats) in executor.node_diagnostics() {
             if observed_frame != frame { continue; }
             if let Some((_, executions, hits, ns)) = totals.get_mut(&node_id) {
@@ -151,19 +154,20 @@ fn render_frame(options: &Options, loaded_graph: &Graph, settings: &ProjectSetti
                 *ns = ns.saturating_add(stats.inclusive_ns);
             }
         }
-        let path = composition_io_files::source_path(filename, frame)?;
-        let browser_image = if options.server {
-            if let Some(mime) = image_mime(&path) {
-                match fs::metadata(&path) {
-                    Ok(meta) if meta.len() <= 64 * 1024 * 1024 => fs::read(&path).ok().map(|bytes| BrowserImage { bytes, mime }),
-                    _ => None,
-                }
-            } else { None }
-        } else { None };
         let index = previews.len();
-        let preview_url = browser_image.as_ref().map(|_| format!("{}/image/{index}", options.endpoint));
-        previews.push(browser_image);
-        images.push(json!({"id": id, "node": name, "file": path.to_string_lossy(), "bands": bands, "preview_url": preview_url}));
+        if let Some(memory) = memory {
+            let display_name = virtual_filename(filename, frame);
+            let browser_image = memory.image.map(|frame| BrowserImage { bytes: frame.bytes, mime: frame.mime_type, filename: display_name.clone() });
+            let size_bytes = browser_image.as_ref().map(|image| image.bytes.len());
+            let preview_url = browser_image.as_ref().filter(|image| browser_previewable(image.mime)).map(|_| format!("{}/image/{index}", options.endpoint));
+            let download_url = browser_image.as_ref().map(|_| format!("{}/download/{index}", options.endpoint));
+            previews.push(browser_image);
+            images.push(json!({"id":id,"node":name,"file":format!("memory://{index}/{display_name}"),"filename":display_name,"storage":"memory","bytes":size_bytes,"bands":bands,"preview_url":preview_url,"download_url":download_url}));
+        } else {
+            let path = composition_io_files::source_path(filename, frame)?;
+            images.push(json!({"id":id,"node":name,"file":path.to_string_lossy(),"storage":"disk","bands":bands,"preview_url":null,"download_url":null}));
+            previews.push(None);
+        }
     }
     let nodes: Vec<Value> = totals.into_iter().map(|(id, (name, executions, cache_hits, ns))| json!({"id":id,"name":name,"executions":executions,"cache_hits":cache_hits,"inclusive_ns":ns,"inclusive_ms":ns as f64 / 1_000_000.0})).collect();
     let report = json!({"frame":frame,"script":options.script.to_string_lossy(),"elapsed_ms":started.elapsed().as_secs_f64()*1000.0,"writers":images,"nodes":nodes,"engine":composecraft_runtime::SOURCE_REVISION});
@@ -174,10 +178,19 @@ fn render_frame(options: &Options, loaded_graph: &Graph, settings: &ProjectSetti
     Ok((report, previews))
 }
 
-fn image_mime(path: &Path) -> Option<&'static str> {
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "png" => Some("image/png"), "jpg" | "jpeg" => Some("image/jpeg"), "webp" => Some("image/webp"), "bmp" => Some("image/bmp"), _ => None,
-    }
+fn browser_previewable(mime: &str) -> bool {
+    matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/bmp")
+}
+
+fn virtual_filename(template: &str, frame: i32) -> String {
+    let source = Path::new(template).file_name().and_then(|name| name.to_str()).filter(|name| !name.is_empty()).unwrap_or("render.png");
+    let expanded = composition_io_files::source_path(source, frame).unwrap_or_else(|_| PathBuf::from(source));
+    expanded.file_name().and_then(|name| name.to_str()).unwrap_or("render.png").to_owned()
+}
+
+fn safe_attachment_name(name: &str) -> String {
+    let sanitized: String = name.chars().map(|character| if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') { character } else { '_' }).take(200).collect();
+    if sanitized.is_empty() { "render.bin".to_owned() } else { sanitized }
 }
 
 const DEFAULT_CSS: &str = include_str!("web/default.css");
@@ -267,6 +280,13 @@ fn handle_request(stream: &mut TcpStream, options: &Options, state: &mut WebStat
             None => reply(stream, "404 Not Found", "text/plain; charset=utf-8", b"Image unavailable"),
         };
     }
+    if method == "GET" && path.starts_with(&format!("{}/download/", options.endpoint)) {
+        let id = path.rsplit('/').next().ok_or("missing download index")?.parse::<usize>().map_err(|_| "invalid download index")?;
+        return match state.previews.get(id).and_then(Option::as_ref) {
+            Some(image) => reply_attachment(stream, image),
+            None => reply(stream, "404 Not Found", "text/plain; charset=utf-8", b"Memory output unavailable"),
+        };
+    }
     if method == "GET" && path == format!("{}/image", options.endpoint) {
         return match state.previews.iter().flatten().next() {
             Some(image) => reply(stream, "200 OK", image.mime, &image.bytes),
@@ -309,6 +329,12 @@ fn handle_request(stream: &mut TcpStream, options: &Options, state: &mut WebStat
 fn reply(stream: &mut TcpStream, status: &str, mime: &str, data: &[u8]) -> Result<(), String> {
     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", data.len()).map_err(|error| error.to_string())?;
     stream.write_all(data).map_err(|error| error.to_string())
+}
+
+fn reply_attachment(stream: &mut TcpStream, image: &BrowserImage) -> Result<(), String> {
+    let filename = safe_attachment_name(&image.filename);
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", image.mime, image.bytes.len(), filename).map_err(|error| error.to_string())?;
+    stream.write_all(&image.bytes).map_err(|error| error.to_string())
 }
 
 fn form_page(options: &Options, settings: &ProjectSettings, frame: i32, overrides: &Value) -> Result<String, String> {
@@ -436,6 +462,52 @@ mod tests {
         // Rendering from the retained graph does not reopen the missing JSON file.
         let error = render_frame(&options, &state.graph, &state.settings, 10, &json!({})).err().unwrap();
         assert!(error.contains("no renderable Write"));
+    }
+
+    #[test]
+    fn http_render_uses_virtual_file_and_leaves_writer_path_untouched() {
+        let token = format!("compositor-cli-memory-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let directory = std::env::temp_dir().join(token);
+        let output = directory.join("shot.####.png");
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::Background { rgba: [0.0, 0.5, 1.0, 1.0], width: 4, height: 3 }, "Source").unwrap();
+        let writer: NodeOp = serde_json::from_value(json!({"kind":"write","filename":output.to_string_lossy(),"first_frame":1,"last_frame":10,"frame_increment":1,"roi_rows":1,"renderable":true,"force_resolution":false})).unwrap();
+        let writer_id = graph.add(writer, "Writer").unwrap();
+        graph.connect(source, writer_id, 0).unwrap();
+        let args = vec!["--server".to_owned(), "--script".to_owned(), "in-memory.json".to_owned()];
+        let options = options_from_args(&args).unwrap();
+        let (report, previews) = render_frame(&options, &graph, &ProjectSettings::default(), 2, &json!({})).unwrap();
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].as_ref().unwrap().mime, "image/png");
+        assert_eq!(&previews[0].as_ref().unwrap().bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(report["writers"][0]["storage"], "memory");
+        assert_eq!(report["writers"][0]["filename"], "shot.0002.png");
+        assert_eq!(report["writers"][0]["preview_url"], "/render/image/0");
+        assert_eq!(report["writers"][0]["download_url"], "/render/download/0");
+        assert!(!directory.exists());
+        let (again, _) = render_frame(&options, &graph, &ProjectSettings::default(), 3, &json!({})).unwrap();
+        assert_eq!(again["writers"][0]["filename"], "shot.0003.png");
+        assert!(!directory.exists());
+        let disk = Options { server: false, ..options };
+        let (written, _) = render_frame(&disk, &graph, &ProjectSettings::default(), 2, &json!({})).unwrap();
+        assert_eq!(written["writers"][0]["storage"], "disk");
+        assert!(directory.join("shot.0002.png").exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn http_viewer_fallback_is_virtual_and_download_name_is_safe() {
+        let mut graph = Graph::new();
+        let source = graph.add(NodeOp::Background { rgba: [1.0, 0.0, 0.0, 1.0], width: 3, height: 2 }, "Source").unwrap();
+        let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
+        graph.connect(source, viewer, 0).unwrap();
+        let options = options_from_args(&["--server".into(), "--script".into(), "graph.json".into()]).unwrap();
+        let (report, images) = render_frame(&options, &graph, &ProjectSettings::default(), 1, &json!({})).unwrap();
+        assert_eq!(report["writers"][0]["storage"], "memory");
+        assert_eq!(report["writers"][0]["filename"], "viewer-preview.png");
+        assert!(!images[0].as_ref().unwrap().bytes.is_empty());
+        assert_eq!(safe_attachment_name("a\r\nInjected: yes.png"), "a__Injected__yes.png");
+        assert!(!browser_previewable("image/x-exr"));
     }
 
     #[test]

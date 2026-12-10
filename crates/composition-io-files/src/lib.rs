@@ -9,6 +9,7 @@ use composition_node_api::{Channel, ExternalSink, ExternalSource, Packet, Raster
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::io::Cursor;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -326,6 +327,35 @@ impl OutputFrame {
         Ok(())
     }
 
+    fn encoded(self, format: ImageFormat) -> Result<EncodedFrame, String> {
+        let width = self.width;
+        let height = self.height;
+        let image = if format == ImageFormat::OpenExr {
+            let floats = self.float_rgba.ok_or("missing floating-point Writer buffer")?;
+            let pixels: ImageBuffer<Rgba<f32>, Vec<f32>> = ImageBuffer::from_raw(width, height, floats).ok_or("EXR Writer size mismatch")?;
+            DynamicImage::ImageRgba32F(pixels)
+        } else if format == ImageFormat::Tiff {
+            let floats = self.float_rgba.ok_or("missing 16-bit TIFF Writer buffer")?;
+            let encoded = floats.chunks_exact(4).flat_map(|pixel| {
+                std::array::from_fn::<u16, 4, _>(|channel| {
+                    let linear = pixel[channel].clamp(0.0, 1.0);
+                    let value = if channel == 3 { linear } else if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
+                    (value * 65535.0).round() as u16
+                })
+            }).collect::<Vec<_>>();
+            let pixels: ImageBuffer<Rgba<u16>, Vec<u16>> = ImageBuffer::from_raw(width, height, encoded).ok_or("TIFF Writer size mismatch")?;
+            DynamicImage::ImageRgba16(pixels)
+        } else if format == ImageFormat::Jpeg {
+            let rgb = self.rgba.chunks_exact(4).flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect();
+            DynamicImage::ImageRgb8(image::RgbImage::from_raw(width, height, rgb).ok_or("JPEG Writer size mismatch")?)
+        } else {
+            DynamicImage::ImageRgba8(image::RgbaImage::from_raw(width, height, self.rgba).ok_or("Writer image size mismatch")?)
+        };
+        let mut buffer = Cursor::new(Vec::new());
+        image.write_to(&mut buffer, format).map_err(|error| format!("encode memory Writer: {error}"))?;
+        Ok(EncodedFrame { bytes: buffer.into_inner(), width, height, mime_type: memory_mime(format) })
+    }
+
     fn complete(&self) -> bool {
         self.rows_written.iter().all(|written| *written)
     }
@@ -376,30 +406,8 @@ impl ExternalSink for FileSink {
     }
 
     fn write(&self, node: NodeId, request: RenderRequest, packet: &Packet) -> Result<(), String> {
-        let writer = self.prepared.graph.resolved_operation(node, request.frame, &self.prepared.context_node_at(request.frame)?)?;
-        let NodeOp::Write { filename, format, force_resolution, .. } = &writer else { return Err(format!("node {node} is not a file Writer")); };
-        let filename = source_path(filename, request.frame)?;
-        let image_format = path_format(&filename)?;
-        let [width, height] = if *force_resolution {
-            format.as_ref().and_then(|f| f.dimensions).unwrap_or([request.canvas.0, request.canvas.1])
-        } else {
-            packet.raster_info().and_then(|info| info.format.dimensions).ok_or_else(|| format!("Writer {node} requires raster info with dimensions when Force resolution is disabled"))?
-        };
-        if request.canvas != (width, height) {
-            return Err(format!("Writer output size {width}x{height} differs from prepared canvas {}x{}", request.canvas.0, request.canvas.1));
-        }
-        let raster = packet.raster(RASTER_CHANNEL)?;
-        let mut guard = self.frames.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (node, request.frame);
-        let frame = guard.entry(key).or_insert(OutputFrame::new(width, height, matches!(image_format, ImageFormat::OpenExr | ImageFormat::Tiff))?);
-        let crop = packet.raster_info().and_then(|info| info.crop_bounds);
-        if frame.rows_written.iter().any(|written| *written) && frame.crop_bounds != crop { return Err("Writer crop bounds changed between stripes".into()); }
-        frame.crop_bounds = crop;
-        frame.add(request, raster)?;
-        if !frame.complete() {
-            return Ok(());
-        }
-        let finished = guard.remove(&key).ok_or("Writer output vanished")?.cropped()?;
+        let Some((template, image_format, finished)) = collect_writer_stripe(&self.prepared, &self.frames, node, request, packet)? else { return Ok(()); };
+        let filename = source_path(&template, request.frame)?;
         let width = finished.width;
         let height = finished.height;
         if let Some(parent) = filename.parent().filter(|dir| !dir.as_os_str().is_empty()) {
@@ -428,6 +436,89 @@ impl ExternalSink for FileSink {
         } else { (finished.rgba, image::ColorType::Rgba8) };
         image::save_buffer_with_format(&filename, &buffer, width, height, color, image_format).map_err(|error| format!("Writer {}: {error}", filename.display()))
     }
+}
+
+
+pub struct EncodedFrame {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub mime_type: &'static str,
+}
+
+fn memory_mime(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "image/png",
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::Bmp => "image/bmp",
+        ImageFormat::WebP => "image/webp",
+        ImageFormat::Tiff => "image/tiff",
+        ImageFormat::Tga => "image/x-tga",
+        ImageFormat::OpenExr => "image/x-exr",
+        _ => "application/octet-stream",
+    }
+}
+
+pub struct MemorySink {
+    prepared: PreparedGraph,
+    frames: Mutex<HashMap<FrameKey, OutputFrame>>,
+    completed: Mutex<HashMap<FrameKey, EncodedFrame>>,
+}
+
+impl MemorySink {
+    pub fn new(prepared: &PreparedGraph) -> Self {
+        Self { prepared: prepared.clone(), frames: Mutex::new(HashMap::new()), completed: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn take(&self, node: NodeId, frame: i32) -> Option<EncodedFrame> {
+        self.completed.lock().unwrap_or_else(|error| error.into_inner()).remove(&(node, frame))
+    }
+}
+
+impl ExternalSink for MemorySink {
+    fn begin_frame(&self, node: NodeId, frame: i32) -> Result<(), String> {
+        self.abort_frame(node, frame);
+        Ok(())
+    }
+
+    fn abort_frame(&self, node: NodeId, frame: i32) {
+        self.frames.lock().unwrap_or_else(|error| error.into_inner()).remove(&(node, frame));
+        self.completed.lock().unwrap_or_else(|error| error.into_inner()).remove(&(node, frame));
+    }
+
+    fn write(&self, node: NodeId, request: RenderRequest, packet: &Packet) -> Result<(), String> {
+        let finished = collect_writer_stripe(&self.prepared, &self.frames, node, request, packet)?;
+        if let Some((_, format, output)) = finished {
+            let encoded = output.encoded(format)?;
+            self.completed.lock().unwrap_or_else(|error| error.into_inner()).insert((node, request.frame), encoded);
+        }
+        Ok(())
+    }
+}
+
+fn collect_writer_stripe(prepared: &PreparedGraph, frames: &Mutex<HashMap<FrameKey, OutputFrame>>, node: NodeId, request: RenderRequest, packet: &Packet) -> Result<Option<(String, ImageFormat, OutputFrame)>, String> {
+    let writer = prepared.graph.resolved_operation(node, request.frame, &prepared.context_node_at(request.frame)?)?;
+    let NodeOp::Write { filename, format, force_resolution, .. } = &writer else { return Err(format!("node {node} is not a Writer")); };
+    let image_format = path_format(Path::new(filename))?;
+    let [width, height] = if *force_resolution {
+        format.as_ref().and_then(|value| value.dimensions).unwrap_or([request.canvas.0, request.canvas.1])
+    } else {
+        packet.raster_info().and_then(|info| info.format.dimensions).ok_or_else(|| format!("Writer {node} requires raster info with dimensions when Force resolution is disabled"))?
+    };
+    if request.canvas != (width, height) {
+        return Err(format!("Writer output size {width}x{height} differs from prepared canvas {}x{}", request.canvas.0, request.canvas.1));
+    }
+    let raster = packet.raster(RASTER_CHANNEL)?;
+    let mut guard = frames.lock().unwrap_or_else(|error| error.into_inner());
+    let key = (node, request.frame);
+    let frame = guard.entry(key).or_insert(OutputFrame::new(width, height, matches!(image_format, ImageFormat::OpenExr | ImageFormat::Tiff))?);
+    let crop = packet.raster_info().and_then(|info| info.crop_bounds);
+    if frame.rows_written.iter().any(|written| *written) && frame.crop_bounds != crop { return Err("Writer crop bounds changed between stripes".into()); }
+    frame.crop_bounds = crop;
+    frame.add(request, raster)?;
+    if !frame.complete() { return Ok(None); }
+    let finished = guard.remove(&key).ok_or("Writer output vanished")?.cropped()?;
+    Ok(Some((filename.clone(), image_format, finished)))
 }
 
 #[cfg(test)]

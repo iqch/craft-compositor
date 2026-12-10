@@ -1,4 +1,4 @@
-> **R64 current note:** the particle system uses typed packets and immutable `Arc` storage. R60 caches full-frame temporal packets across ROI requests (including `Push.max_frames=1`) and restores independent raster-stripe parallelism. See [packet channels](packet-channels.md), [diagnostics](node-diagnostics.md) and [R60 progress](progress/2026-12-09-r60-temporal-render-performance.md). Earlier sections below are historical implementation notes.
+> **R70 current note:** the particle system uses typed packets and immutable `Arc` storage. R60 caches full-frame temporal packets across ROI requests (including `Push.max_frames=1`) and restores independent raster-stripe parallelism. See [packet channels](packet-channels.md), [diagnostics](node-diagnostics.md) and [R60 progress](progress/2026-12-09-r60-temporal-render-performance.md). Earlier sections below are historical implementation notes.
 
 # CORE-R45 — ParticleSystem packet contract and CPU particle nodes
 
@@ -64,3 +64,9 @@ Transient→Particle Render.
 ## CORE-R65: empty first-frame output and real history
 
 At the configured forced fallback frame, Push without a connected Fallback output is intentionally data-empty even if its primary input contains new particles. This does not lose the simulation state: the real primary particle packet is still stored in temporal history for the next Pull. A cold seek that reconstructs the past reads this saved history after replay. No temporary raster, placeholder particle system or 1920×1080 image is fabricated by Push/Pull. Particle Render can still create a raster from real particle data using its own explicitly configured output dimensions. Full-canvas feedback previews at up to 4,194,304 pixels are evaluated as one region to prevent repeated Push/Pull computation per small ROI band.
+
+## CORE-R67–R70: particle-data cache versus raster bands
+
+The current performance contract separates **frame-global particle state** from **tile-local raster output**. For Particle Render, a stable small ROI is used to request frame-global particle data. When an upstream raster is actually needed, a separate request for the real output ROI preserves that background's pixels and dimensions. A connected dedicated background socket remains preferred. Particle Emit and Particle Simulate may share a frame-global cached packet across bands **only when** the output contains no `Raster` or `RasterInfo`. With either raster channel present, data remains per-ROI to avoid reusing wrong pixels. Local dirty notifications on particle nodes invalidate the shared frame-global entry.
+
+Consequently, a Writer can evaluate Particle Render once per band while evaluating particle-only Emit/Simulate approximately once per frame. These counts reflect different tasks; see [node diagnostics](node-diagnostics.md). CORE-R68 corrected a test fixture canvas used for ROI raster parity; it did not change the engine algorithm. See [R67 source note](progress/2026-12-10-r67-particle-frame-data-cache.md).

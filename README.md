@@ -1,11 +1,16 @@
 # Craft Compositor — shared engine and independent CLI client
 
-**Current documentation baseline: R64 (2026-12-09).** Craft Compositor is a GUI-independent Rust rendering library workspace **and** hosts its own separate command-line/HTTP client package, `craft-compositor-cli`. The CLI binary is `craft-compositor_cli.exe`; it is a peer client of the libraries, not a part of `composecraft-runtime` and not a service called by ComposeCraft or AniCraft.
+**Current feature baseline: CORE-R70; documentation revision: CORE-R72 (2026-12-10).** Craft Compositor is a GUI-independent Rust rendering library workspace **and** hosts its own separate command-line/HTTP client package, `craft-compositor-cli`. The CLI binary is `craft-compositor_cli.exe`; it is a peer client of the libraries, not a part of `composecraft-runtime` and not a service called by ComposeCraft or AniCraft.
 
-- [Current R56–R64 architecture and change summary](docs/current-architecture.md)
-- [Standalone CLI: render, HTTP, endpoint, JSON override and Writer selection](docs/cli.md)
-- [Packet data: `dirty`, creation/last-modified provenance, zero-copy transport and PolyCurve](docs/packet-channels.md)
+- [Documentation index — current API versus historical plans](docs/index.md)
+- [Current architecture and revisions R56–R72](docs/current-architecture.md)
+- [Actual `NodeOp` operations in source](docs/implemented-nodes.md)
+- [Standalone CLI: **how to set server port**, render, HTTP, explicit Reload and overrides](docs/cli.md)
+- [Internal Write-to-memory API and virtual files](docs/memory-write.md)
+- [Typed packets, provenance and zero-copy transport](docs/packet-channels.md)
+- [Particle feedback, ROI and temporal caching](docs/particles.md)
 - [Per-node timing and cache diagnostics](docs/node-diagnostics.md)
+- [Build, verification status and release acceptance](docs/verification.md)
 - [Consumer update procedure](docs/consumer-integration.md)
 
 From the Craft Compositor repository:
@@ -18,13 +23,26 @@ cargo build --release --workspace --jobs 8
 cargo build --release -p craft-compositor-cli --bin craft-compositor_cli --jobs 8
 ```
 
-**Production CLI behavior:** `--render` evaluates enabled `Write` nodes with `renderable=true` (default false); `--server` exposes configurable `--bind` and `--endpoint`, reports per-node diagnostics and supports a connected Viewer preview when no Writer qualifies. Use `--override '{"NodeName":{"parameter":value}}'` for in-memory parameter changes and `--stats PATH` for a JSON report. This client is standalone; dependent applications do not import its HTTP code. [Complete usage and security notes](docs/cli.md).
+**Server quick start / port:**
 
-**Rebuild policy:** do not advance `composition-core::SOURCE_REVISION` for release labeling. Use `composecraft-runtime::SOURCE_REVISION`; consumers need a new pinned Git commit only after the engine/tests are validated. The local default `scripts\build\build.cmd` may publish changes; use `local` for a non-publishing validation run. Historical sections below describe older revisions, not the current architecture.
+```powershell
+.\target\release\craft-compositor_cli.exe --server --script .\shot.json --bind 127.0.0.1:9000 --endpoint /render
+# Open http://127.0.0.1:9000/render in your browser.
+```
+
+The **port is the number after the colon in `--bind HOST:PORT`**; default is `127.0.0.1:8765`. `--endpoint` changes the URL path, not the port. There is **no `--port` option** in the CORE-R70 CLI. See [server port and URL](docs/cli.md#server-port-and-url) for alternatives and troubleshooting.
+
+**R69–R70:** The HTTP server holds the script JSON in memory and reloads it only via `POST /render/reload` or **Reload script**. Each server Write produces an encoded virtual file in memory; no output file or temporary preview is written. In contrast, one-shot `--render` continues to create disk files. The HTTP server has **no authentication/TLS** and holds only its latest rendered file set; keep it on loopback. See [CLI](docs/cli.md) and [memory Write](docs/memory-write.md).
+
+**Verification status:** CORE-R68 workspace checks/tests passed on the user's Windows environment, but that build stopped because Windows denied replacing a locked CLI executable. CORE-R70 passed `cargo check` but its workspace tests failed on a faulty multi-format MemoryExport test fixture; R72 corrects that test. R69–R72 do not yet have a confirmed complete Windows release build in the supplied evidence. See [acceptance checklist](docs/verification.md).
+
+**CLI behavior:** `--render` evaluates enabled `Write` nodes with `renderable=true` (default false); `--server` exposes configurable `--bind` and `--endpoint`, reports per-node diagnostics and supports a connected Viewer preview when no Writer qualifies. Use `--override '{"NodeName":{"parameter":value}}'` for in-memory parameter changes and `--stats PATH` for a JSON report. This client is standalone; dependent applications do not import its HTTP code. [Complete usage and security notes](docs/cli.md).
+
+**Rebuild policy:** advance root `REVISION` and `composecraft-runtime::SOURCE_REVISION` together (the runtime test enforces their equality), but do not advance the frozen `composition-core::SOURCE_REVISION` merely for labeling. Consumers need a new pinned Git commit only after the engine/tests are validated. The local default `scripts\build\build.cmd` may publish changes; use `local` for a non-publishing validation run. Historical sections below describe older revisions, not the current architecture.
 
 ---
 
-## Historical release notes (retained)
+## Historical release notes (retained; not the current API/verification status)
 
 ## R59 — Cold-history Pull replay (source candidate)
 

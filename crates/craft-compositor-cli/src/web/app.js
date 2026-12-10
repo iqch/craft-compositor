@@ -68,11 +68,18 @@
 		}
 		const file = document.createElement('span');
 		file.className = 'result-file';
-		file.textContent = item.file || 'No file path';
+		file.textContent = item.storage === 'memory' ? `Memory · ${item.filename || 'render'}` : (item.file || 'No file path');
 		const bands = document.createElement('span');
 		bands.className = 'result-badge';
 		bands.textContent = `${item.bands ?? '—'} bands`;
 		details.append(file, bands);
+		if (item.download_url) {
+			const download = document.createElement('a');
+			download.href = item.download_url;
+			download.textContent = `Download ${item.filename || 'render'}`;
+			download.className = 'result-download';
+			details.append(download);
+		}
 		byId('preview-label').textContent = item.node || `Output ${index + 1}`;
 		if (item.preview_url) {
 			preview.onload = () => {
@@ -83,7 +90,7 @@
 			preview.hidden = false;
 			placeholder.hidden = true;
 		} else {
-			clearRender('Rendered to disk — no browser preview for this format');
+			clearRender(item.download_url ? 'Memory output ready · download to view this format' : 'No preview for this output');
 			byId('preview-resolution').textContent = '—';
 		}
 	}

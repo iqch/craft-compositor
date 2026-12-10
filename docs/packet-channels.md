@@ -1,4 +1,4 @@
-# Packet channels, provenance and zero-copy transport (R56–R64)
+# Packet channels, provenance and zero-copy transport (R56–R70; current)
 
 This is the **current contract** for `composition-node-api::Packet` and `PacketExecutor`. The original historical design documents can describe earlier raster-only paths; the packet itself may contain many named raster and non-raster channels simultaneously.
 
@@ -46,3 +46,7 @@ For performance diagnosis use the actual node execution/cache-hit counters befor
 ## CORE-R65: absent temporal input is absence, not a transparent image
 
 On a missing Push Fallback socket (at its forced fallback frame), Push returns no user payload channels; it does **not** create a transparent or default-resolution raster. The Push node still evaluates and caches its actual primary packet as history when a primary source is connected. A subsequent Pull receives that saved history, not the empty forced-frame display output. A missing Pull history or missing Push owner likewise returns no user payload channels. A connected explicit fallback continues to preserve the existing full-packet behavior. The executor may add its internal `dirty` channel to evaluated packets; this is diagnostic metadata, not user image or particle data.
+
+## Rendering/transport separation (CORE-R70)
+
+The same packet semantics apply to `Preview`, `DiskExport` and `MemoryExport` execution contexts. A memory export **does not** add a new packet channel or reinterpret Writer JSON: the sink collects requested raster stripes and encodes an image after evaluation. Encoded bytes are a **file-format output**, not a new internal zero-copy RGBA channel; for raw pixels/geometry use typed packet APIs. CLI `--server` is a separate host of `MemoryExport`; see [memory-write](memory-write.md).

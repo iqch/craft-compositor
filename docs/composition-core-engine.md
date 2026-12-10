@@ -1,3 +1,5 @@
+**Historical extraction/GUI-separation notes.** This article may use old crate/module names. Use [current architecture](current-architecture.md) and [consumer integration](consumer-integration.md) for the current Rust workspace.
+
 > Current build update (`CC-OFX-PULL-R04`): `compositor-core`, `composecraft-core` and `composecraft-render` are no longer workspace members or dependencies. `composition-core` owns graph data; `composition-engine::PacketExecutor` owns execution, including the `composition-node-ofx` kernel. The table below records the earlier migration phase and is preserved as history.
 
 # ComposeCraft: cgui / ccore separation
