@@ -169,7 +169,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
     } else { None };
     let node = &resolved_node;
     let input_crop = input.as_ref().and_then(|p| p.raster_info()).and_then(|info| info.crop_bounds);
-    let limit = if options.use_crop { input_crop.unwrap_or(full) } else { full };
+    let limit = if options.use_crop && !matches!(&node.op, NodeOp::PolyCurve { .. }) { input_crop.unwrap_or(full) } else { full };
     let raster = input.as_ref().and_then(|p| p.channel(RASTER_CHANNEL).or_else(|| p.channel("RGBA"))).map(|channel| match channel { Channel::Raster(raster) => Ok(raster), _ => Err("input raster channel has incorrect type") }).transpose()?;
     if matches!(&node.op, NodeOp::PolyCurve { .. }) && raster.is_none() {
         let mut output = input.as_ref().map(|packet| packet.as_ref().clone()).unwrap_or_default();

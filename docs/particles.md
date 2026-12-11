@@ -1,3 +1,5 @@
+> **CORE-R76 current note:** Velocity strokes now have the particle position at their exact midpoint. Stroke length is speed × `velocity_scale`; stroke width is particle `size` × `size_scale`. The stroke uses pixel-distance coverage antialiasing, rounded caps, deterministic premultiplied-over compositing and scanline-limited evaluation on independent parallel strips. `streak_falloff` is 0–1: 0 fades opacity linearly from the particle to both ends, and 1 disables this fade. Saved `streak_center` values remain accepted but no longer affect drawing. Old saved falloff values above 1 normalize to 1 on deserialize.
+
 > **R70 current note:** the particle system uses typed packets and immutable `Arc` storage. R60 caches full-frame temporal packets across ROI requests (including `Push.max_frames=1`) and restores independent raster-stripe parallelism. See [packet channels](packet-channels.md), [diagnostics](node-diagnostics.md) and [R60 progress](progress/2026-12-09-r60-temporal-render-performance.md). Earlier sections below are historical implementation notes.
 
 # CORE-R45 — ParticleSystem packet contract and CPU particle nodes

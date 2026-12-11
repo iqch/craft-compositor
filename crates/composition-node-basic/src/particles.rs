@@ -309,12 +309,13 @@ fn draw_pixel(pixels: &mut [Pixel], region: Region, position: [i32; 2], coverage
 /// Immutable projected primitive; each output stripe gets exclusive pixel storage.
 /// Keeping per-stripe particle indices in input order preserves alpha blending.
 #[derive(Clone, Copy, Default)]
-struct ParticleFalloff { circle: f32, streak: f32, center: f32 }
+struct ParticleFalloff { circle: f32, streak: f32 }
 
 #[derive(Clone, Copy)]
 struct DrawParticle {
     center: [f32; 2],
     tail: [f32; 2],
+    head: [f32; 2],
     radius: f32,
     color: [f32; 4],
     extent: f32,
@@ -323,15 +324,20 @@ struct DrawParticle {
 fn project_particle(particle: &Particle, matrix: [[f32; 3]; 3], mode: ParticleRenderMode, size_scale: f32, velocity_scale: f32) -> Option<DrawParticle> {
     let center = transformed(matrix, particle.position);
     if !center.iter().all(|value| value.is_finite()) { return None; }
-    let tail = transformed(matrix, [particle.position[0] - particle.velocity[0] * velocity_scale, particle.position[1] - particle.velocity[1] * velocity_scale]);
-    if mode == ParticleRenderMode::Streaks && !tail.iter().all(|value| value.is_finite()) { return None; }
+    let half_velocity = [particle.velocity[0] * velocity_scale * 0.5, particle.velocity[1] * velocity_scale * 0.5];
+    let before = transformed(matrix, [particle.position[0] - half_velocity[0], particle.position[1] - half_velocity[1]]);
+    let after = transformed(matrix, [particle.position[0] + half_velocity[0], particle.position[1] + half_velocity[1]]);
+    if mode == ParticleRenderMode::Streaks && (!before.iter().all(|value| value.is_finite()) || !after.iter().all(|value| value.is_finite())) { return None; }
+    let half_span = [(after[0] - before[0]) * 0.5, (after[1] - before[1]) * 0.5];
+    let tail = [center[0] - half_span[0], center[1] - half_span[1]];
+    let head = [center[0] + half_span[0], center[1] + half_span[1]];
     let radius = (particle.size * size_scale).clamp(0.0, 4096.0);
     let extent = match mode {
         ParticleRenderMode::Points => 1.0,
         ParticleRenderMode::Circles => radius + 2.0,
-        ParticleRenderMode::Streaks => radius.max((center[0] - tail[0]).hypot(center[1] - tail[1])) + 2.0,
+        ParticleRenderMode::Streaks => (radius * 0.5).max(0.5) + (center[0] - tail[0]).hypot(center[1] - tail[1]).max((center[0] - head[0]).hypot(center[1] - head[1])) + 2.0,
     };
-    Some(DrawParticle { center, tail, radius, color: particle.color, extent })
+    Some(DrawParticle { center, tail, head, radius, color: particle.color, extent })
 }
 
 fn draw_particle(pixels: &mut [Pixel], region: Region, particle: &DrawParticle, mode: ParticleRenderMode, falloff: ParticleFalloff) {
@@ -353,12 +359,36 @@ fn draw_particle(pixels: &mut [Pixel], region: Region, particle: &DrawParticle, 
         }
         ParticleRenderMode::Streaks => {
             let tail = particle.tail;
-            let steps = (center[0] - tail[0]).hypot(center[1] - tail[1]).ceil().clamp(1.0, 4096.0) as usize;
-            for step in 0..=steps {
-                let fraction = step as f32 / steps as f32;
-                let point = [tail[0] + (center[0] - tail[0]) * fraction, tail[1] + (center[1] - tail[1]) * fraction];
-                let opacity = if falloff.streak <= 0.0 { 1.0 } else if falloff.center <= 0.0 { (1.0 - fraction).powf(falloff.streak) } else if falloff.center >= 1.0 { fraction.powf(falloff.streak) } else if fraction <= falloff.center { (fraction / falloff.center).clamp(0.0, 1.0).powf(falloff.streak) } else { ((1.0 - fraction) / (1.0 - falloff.center)).clamp(0.0, 1.0).powf(falloff.streak) };
-                if opacity > 0.0 { draw_pixel(pixels, region, [point[0].floor() as i32, point[1].floor() as i32], opacity, color); }
+            let head = particle.head;
+            let vector = [head[0] - tail[0], head[1] - tail[1]];
+            let length_squared = vector[0] * vector[0] + vector[1] * vector[1];
+            let half_width = (particle.radius * 0.5).max(0.5);
+            let padding = half_width + 1.0;
+            let start_y = ((tail[1].min(head[1]) - padding).floor() as i32).max(region.y as i32);
+            let end_y = ((tail[1].max(head[1]) + padding).ceil() as i32).min((region.y + region.height - 1) as i32);
+            let falloff = falloff.streak.clamp(0.0, 1.0);
+            for y in start_y..=end_y {
+                let scan_y = y as f32 + 0.5;
+                let (span_min, span_max) = if vector[1].abs() > 1.0e-6 {
+                    let a = ((scan_y - padding - tail[1]) / vector[1]).clamp(0.0, 1.0);
+                    let b = ((scan_y + padding - tail[1]) / vector[1]).clamp(0.0, 1.0);
+                    (tail[0] + a.min(b) * vector[0], tail[0] + a.max(b) * vector[0])
+                } else {
+                    if (scan_y - tail[1]).abs() > padding { continue; }
+                    (tail[0].min(head[0]), tail[0].max(head[0]))
+                };
+                let start_x = ((span_min.min(span_max) - padding).floor() as i32).max(region.x as i32);
+                let end_x = ((span_min.max(span_max) + padding).ceil() as i32).min((region.x + region.width - 1) as i32);
+                for x in start_x..=end_x {
+                    let delta = [x as f32 + 0.5 - tail[0], scan_y - tail[1]];
+                    let along = if length_squared > 1.0e-8 { ((delta[0] * vector[0] + delta[1] * vector[1]) / length_squared).clamp(0.0, 1.0) } else { 0.5 };
+                    let closest = [tail[0] + along * vector[0], tail[1] + along * vector[1]];
+                    let distance = (x as f32 + 0.5 - closest[0]).hypot(scan_y - closest[1]);
+                    let edge = (half_width + 0.5 - distance).clamp(0.0, 1.0);
+                    let midpoint_fade = (1.0 - (along * 2.0 - 1.0).abs()).clamp(0.0, 1.0);
+                    let coverage = edge * (falloff + (1.0 - falloff) * midpoint_fade);
+                    if coverage > 0.0 { draw_pixel(pixels, region, [x, y], coverage, color); }
+                }
             }
         }
     }
@@ -418,7 +448,7 @@ fn raster_at(raster: &Raster, region: Region) -> Vec<Pixel> {
 }
 
 fn render(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
-    let NodeOp::ParticleRender { mode, size_scale, velocity_scale, circle_falloff, streak_falloff, streak_center, operation, apply_to_input, .. } = &node.op else { unreachable!() };
+    let NodeOp::ParticleRender { mode, size_scale, velocity_scale, circle_falloff, streak_falloff, operation, apply_to_input, .. } = &node.op else { unreachable!() };
     let particle_request = RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request };
     let particle_data = upstream.input(0, particle_request)?;
     let raster_input = if node.inputs.get(1).copied().flatten().is_some() { Some(upstream.input(1, request)?) } else { None };
@@ -428,7 +458,7 @@ fn render(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) 
     let system = particle_input.particles().ok_or("ParticleRender requires a particles channel")?;
     let base = if *apply_to_input { raster_input.as_deref().and_then(|input| input.raster(RASTER_CHANNEL).or_else(|_| input.raster("RGBA")).ok())
         .or_else(|| particle_input.raster(RASTER_CHANNEL).or_else(|_| particle_input.raster("RGBA")).ok()) } else { None };
-    let foreground = render_particles(&system.particles, system.transform, request.region, *mode, *size_scale, *velocity_scale, ParticleFalloff { circle: *circle_falloff, streak: *streak_falloff, center: *streak_center }, true)?;
+    let foreground = render_particles(&system.particles, system.transform, request.region, *mode, *size_scale, *velocity_scale, ParticleFalloff { circle: *circle_falloff, streak: *streak_falloff }, true)?;
     let pixels = if let Some(raster) = base {
         let mut pixels = raster_at(raster, request.region);
         // Every output pixel is independent; the raster's premultiplied
@@ -698,18 +728,48 @@ mod tests {
     }
 
     #[test]
-    fn circle_falloff_and_velocity_stroke_peak_are_measurable() {
+    fn circle_falloff_and_velocity_stroke_are_centered_and_antialiased() {
         let particle = Particle { id: 1, name: String::new(), position: [10.0, 10.0], velocity: [8.0, 0.0], acceleration: [0.0; 2], size: 5.0, age: 0.0, born: 0.0, lifetime: 10.0, color: [1.0; 4] };
         let matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let area = Region { x: 0, y: 0, width: 20, height: 20 };
-        let circles = render_particles(&[particle.clone()], matrix, area, ParticleRenderMode::Circles, 1.0, 1.0, ParticleFalloff { circle: 1.0, streak: 0.0, center: 0.75 }, false).unwrap();
+        let circles = render_particles(&[particle.clone()], matrix, area, ParticleRenderMode::Circles, 1.0, 1.0, ParticleFalloff { circle: 1.0, streak: 0.0 }, false).unwrap();
         let alpha = |x: usize, y: usize| circles[y * 20 + x].rgba[3];
         assert!(alpha(10, 10) > alpha(13, 10));
         assert!(alpha(13, 10) > alpha(15, 10));
-        let streaks = render_particles(&[particle], matrix, area, ParticleRenderMode::Streaks, 1.0, 1.0, ParticleFalloff { circle: 0.0, streak: 1.0, center: 0.75 }, false).unwrap();
-        let alpha = |x: usize| streaks[10 * 20 + x].rgba[3];
-        assert!(alpha(8) > alpha(2));
-        assert!(alpha(8) > alpha(10));
+        let streaks = render_particles(&[particle], matrix, area, ParticleRenderMode::Streaks, 1.0, 1.0, ParticleFalloff { circle: 0.0, streak: 0.0 }, false).unwrap();
+        let alpha = |x: usize, y: usize| streaks[y * 20 + x].rgba[3];
+        assert!(alpha(10, 10) > alpha(7, 10));
+        assert!(alpha(10, 10) > alpha(13, 10));
+        assert!((alpha(7, 10) - alpha(12, 10)).abs() < 0.26);
+        let solid = render_particles(&[Particle { id: 2, name: String::new(), position: [10.5, 10.5], velocity: [8.0, 0.0], acceleration: [0.0; 2], size: 2.0, age: 0.0, born: 0.0, lifetime: 10.0, color: [1.0; 4] }], matrix, area, ParticleRenderMode::Streaks, 1.0, 1.0, ParticleFalloff { circle: 0.0, streak: 1.0 }, false).unwrap();
+        assert!(solid[10 * 20 + 10].rgba[3] > 0.99);
+        assert!(solid[10 * 20 + 7].rgba[3] > 0.99);
+        assert!(solid[9 * 20 + 10].rgba[3] > 0.0);
+        assert!(solid[8 * 20 + 10].rgba[3] < solid[9 * 20 + 10].rgba[3]);
+        let wide = render_particles(&[Particle { id: 2, name: String::new(), position: [10.5, 10.5], velocity: [8.0, 0.0], acceleration: [0.0; 2], size: 2.0, age: 0.0, born: 0.0, lifetime: 10.0, color: [1.0; 4] }], matrix, area, ParticleRenderMode::Streaks, 3.0, 1.0, ParticleFalloff { circle: 0.0, streak: 1.0 }, false).unwrap();
+        assert!(wide[8 * 20 + 10].rgba[3] > solid[8 * 20 + 10].rgba[3]);
+    }
+
+    #[test]
+    fn wide_velocity_strokes_match_between_serial_and_parallel_stripes() {
+        let matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let region = Region { x: 10, y: 20, width: 128, height: 320 };
+        let particles: Vec<Particle> = (0..640).map(|id| Particle {
+            id,
+            name: String::new(),
+            position: [10.0 + (id % 95) as f32, 20.0 + (id % 290) as f32],
+            velocity: [(id % 13) as f32 - 6.0, (id % 21) as f32 - 10.0],
+            acceleration: [0.0; 2],
+            size: 3.0,
+            age: 0.0,
+            born: 0.0,
+            lifetime: 20.0,
+            color: [0.8, 0.3, 0.2, 0.5],
+        }).collect();
+        let falloff = ParticleFalloff { circle: 0.0, streak: 0.25 };
+        let serial = render_particles(&particles, matrix, region, ParticleRenderMode::Streaks, 1.5, 2.0, falloff, false).unwrap();
+        let parallel = render_particles(&particles, matrix, region, ParticleRenderMode::Streaks, 1.5, 2.0, falloff, true).unwrap();
+        assert_eq!(serial, parallel);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Craft Compositor — shared engine and independent CLI client
 
-**Current feature baseline: CORE-R75 (R74 feature set plus canonical revision label fix; source candidate; 2026-12-11).** Craft Compositor is a GUI-independent Rust rendering library workspace **and** hosts its own separate command-line/HTTP client package, `craft-compositor-cli`. The CLI binary is `craft-compositor_cli.exe`; it is a peer client of the libraries, not a part of `composecraft-runtime` and not a service called by ComposeCraft or AniCraft.
+**Current feature baseline: CORE-R76 (centered, variable-width antialiased velocity strokes, 0–1 falloff, PolyCurve crop cleanup; source candidate; 2026-12-11).** Craft Compositor is a GUI-independent Rust rendering library workspace **and** hosts its own separate command-line/HTTP client package, `craft-compositor-cli`. The CLI binary is `craft-compositor_cli.exe`; it is a peer client of the libraries, not a part of `composecraft-runtime` and not a service called by ComposeCraft or AniCraft.
 
 - [Documentation index — current API versus historical plans](docs/index.md)
 - [Current architecture and revisions R56–R72](docs/current-architecture.md)
