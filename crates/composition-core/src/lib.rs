@@ -42,7 +42,7 @@ pub fn select_native_curves(files: &[CurveFile], excluded: &[String]) -> Vec<Cur
     files.iter().filter(|file| !excluded.iter().any(|name| name == native_curve_name(file))).cloned().collect()
 }
 
-pub use drawing::{PolyCurveLayer, parse_polycurve_bundle_json, polycurve_canvas_proxy, encode_polycurve_bundle_json, GeneratorOptions, ShapeMode, RampMode, RampVertex, RampData, PolyData, PolyVertex, CurveMode, CurveSource, SplineData, SplineDomain, ColorStroke, ColorMode, Domain, Profile, StrokeJoin, StrokeCap, gradient_color, gradient_stops, RampOutput, CurveInsertion, curve_insertion, conical_position, ramp_stops, ramp_color, seed_conical_vertices};
+pub use drawing::{PolyCurveLayer, parse_polycurve_bundle_json, polycurve_canvas_proxy, polycurve_root_matrix, encode_polycurve_bundle_json, GeneratorOptions, ShapeMode, RampMode, RampVertex, RampData, PolyData, PolyVertex, CurveMode, CurveSource, SplineData, SplineDomain, ColorStroke, ColorMode, Domain, Profile, StrokeJoin, StrokeCap, gradient_color, gradient_stops, RampOutput, CurveInsertion, curve_insertion, conical_position, ramp_stops, ramp_color, seed_conical_vertices};
 pub use color_ops::{raster_mix_pixel, channel_math_pixel, color_correct_pixel, color_correct_pixel_masked, grade_pixel, grade_pixel_masked, mask_value, merge_pixel};
 pub use raster::{AlphaMode, RasterFormat, RasterInfo, SampleFormat};
 pub use onscreen::{ofx_hidden_parameters, parse_ofx_controls, OnscreenControl, OnscreenControlKind, OnscreenGizmo, OnscreenGizmoLayer, OnscreenGizmoShape};

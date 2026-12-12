@@ -1,3 +1,5 @@
+**CRAFT-COMPOSITOR-CORE-R82 source candidate (2026-12-12):** PolyCurve coordinate/ROI fixes and GUI Timeline work range. Cargo verification pending.
+
 **CRAFT-COMPOSITOR-CORE-R81 source candidate (2026-12-12):** Deferred output Crop metadata, Writer preservation, and corrected Pan regression expectations. Cargo verification pending.
 
 **CRAFT-COMPOSITOR-CORE-R80 source candidate (2026-12-12):** First hybrid deferred coordinate renderer, projective 4Points, Solid and Gaussian Blur. Windows / Cargo verification pending. 

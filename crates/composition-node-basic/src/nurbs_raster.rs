@@ -43,6 +43,7 @@ fn mask_pixel(color: [f32; 4], alpha: u8) -> Pixel {
 
 #[derive(Clone, PartialEq)]
 struct PreparationKey {
+    view: Affine,
     curve: PolyData,
     fill: [f32; 4],
     stroke: [f32; 4],
@@ -65,7 +66,7 @@ type PreparedCache = Mutex<VecDeque<(PreparationKey, Arc<PreparedPair>)>>;
 static PREPARED_CACHE: PreparedCache = Mutex::new(VecDeque::new());
 
 fn prepare(key: &PreparationKey) -> Result<PreparedPair, String> {
-    let PreparationKey { curve, fill, stroke, stroke_width, join, cap, quality, .. } = key;
+    let PreparationKey { view, curve, fill, stroke, stroke_width, join, cap, quality, .. } = key;
     let (fill, stroke, stroke_width, join, cap, quality) = (*fill, *stroke, *stroke_width, *join, *cap, *quality);
     let colored = curve.colored.is_some();
     let draw_fill = curve.closed && curve.vertices.len() > 2 && fill[3] > 0.0;
@@ -76,8 +77,8 @@ fn prepare(key: &PreparationKey) -> Result<PreparedPair, String> {
     stroke_style.join = match join { StrokeJoin::Miter => LineJoin::Miter, StrokeJoin::Round => LineJoin::Round, StrokeJoin::Bevel => LineJoin::Bevel };
     stroke_style.cap = match cap { StrokeCap::Butt => LineCap::Butt, StrokeCap::Round => LineCap::Round, StrokeCap::Square => LineCap::Square };
     stroke_style.miter_limit = 4.0;
-    let fill_curve = Curve { path: path.clone(), xf: Affine::IDENTITY, appearance: Appearance { fill: Paint::solid(Color::WHITE), stroke: StrokeStyle::new(Paint::None, 0.0) }, colored: None, opacity: 1.0, visible: true };
-    let stroke_curve = Curve { path, xf: Affine::IDENTITY, appearance: Appearance { fill: Paint::None, stroke: stroke_style }, colored: curve.colored.clone(), opacity: 1.0, visible: true };
+    let fill_curve = Curve { path: path.clone(), xf: *view, appearance: Appearance { fill: Paint::solid(Color::WHITE), stroke: StrokeStyle::new(Paint::None, 0.0) }, colored: None, opacity: 1.0, visible: true };
+    let stroke_curve = Curve { path, xf: *view, appearance: Appearance { fill: Paint::None, stroke: stroke_style }, colored: curve.colored.clone(), opacity: 1.0, visible: true };
     let fill_prepared = if draw_fill { Some(PreparedCurve::new(&fill_curve, TOLERANCE as _, STEPS as _).map_err(|error| error.to_string())?) } else { None };
     let stroke_prepared = if draw_stroke {
         Some(match (curve.colored.is_some(), quality) {
@@ -103,13 +104,17 @@ fn cached_prepare(storage: &PreparedCache, key: PreparationKey) -> Result<Arc<Pr
 }
 
 pub(crate) fn render(curve: &PolyData, fill: [f32; 4], stroke: [f32; 4], stroke_width: f32, join: StrokeJoin, cap: StrokeCap, quality: Option<[f64; 2]>, region: Region, texture: Option<&Raster>) -> Result<Vec<Pixel>, String> {
+    render_transformed(curve,fill,stroke,stroke_width,join,cap,quality,region,texture,Affine::IDENTITY)
+}
+
+pub(crate) fn render_transformed(curve: &PolyData, fill: [f32; 4], stroke: [f32; 4], stroke_width: f32, join: StrokeJoin, cap: StrokeCap, quality: Option<[f64; 2]>, region: Region, texture: Option<&Raster>, view:Affine) -> Result<Vec<Pixel>, String> {
     let count = (region.width as usize).checked_mul(region.height as usize).ok_or("PolyCurve ROI too large")?;
     let mut pixels = vec![Pixel { rgba: [0.0; 4] }; count];
     let colored = curve.colored.is_some();
     let draw_fill = curve.closed && curve.vertices.len() > 2 && fill[3] > 0.0;
     let draw_stroke = stroke_width > 0.0 && (stroke[3] > 0.0 || colored && curve.vertices.iter().any(|vertex| vertex.rgba.is_some_and(|rgba| rgba[3] > 0.0)));
     if !draw_fill && !draw_stroke { return Ok(pixels); }
-    let prepared = cached_prepare(&PREPARED_CACHE, PreparationKey { curve: curve.clone(), fill, stroke, stroke_width, join, cap, quality: if colored { quality } else { None }, cms: craft_nurbs::color::cms::active_settings() })?;
+    let prepared = cached_prepare(&PREPARED_CACHE, PreparationKey { view, curve: curve.clone(), fill, stroke, stroke_width, join, cap, quality: if colored { quality } else { None }, cms: craft_nurbs::color::cms::active_settings() })?;
     let fill_prepared = &prepared.fill;
     let stroke_prepared = &prepared.stroke;
     let texture_map = if colored && stroke_prepared.is_some() && texture.is_some() {
@@ -263,7 +268,7 @@ mod tests {
         curve.colored = Some(composition_core::ColorStroke::default());
         for vertex in &mut curve.vertices { vertex.point[0] *= 20.0; vertex.point[1] *= 20.0; }
         curve.vertices[1].weight = 5.0;
-        let mut key = PreparationKey { curve, fill: [0.0; 4], stroke: [1.0; 4], stroke_width: 12.0, join: StrokeJoin::Round, cap: StrokeCap::Butt, quality: Some([2.0, 0.25]), cms: craft_nurbs::color::cms::active_settings() };
+        let mut key = PreparationKey { view:Affine::IDENTITY, curve, fill: [0.0; 4], stroke: [1.0; 4], stroke_width: 12.0, join: StrokeJoin::Round, cap: StrokeCap::Butt, quality: Some([2.0, 0.25]), cms: craft_nurbs::color::cms::active_settings() };
         let cache = Mutex::new(VecDeque::new());
         let fine = cached_prepare(&cache, key.clone()).unwrap();
         assert!(Arc::ptr_eq(&fine, &cached_prepare(&cache, key.clone()).unwrap()));

@@ -2080,6 +2080,14 @@ mod node_contract_tests {
         let (proxy, file) = composition_core::parse_polycurve_bundle_json(&original.to_json().unwrap()).unwrap();
         assert_eq!(proxy.vertices[0].point, [0.0, 0.0]);
         assert_eq!(file, original);
+        let matrix = composition_core::polycurve_root_matrix(Some(&file));
+        let inverse = composition_core::matrix_inverse(matrix).unwrap();
+        for point in proxy.control_points() {
+            let canvas = composition_core::matrix_point(matrix,point).unwrap();
+            let local = composition_core::matrix_point(inverse,canvas).unwrap();
+            assert!((local[0]-point[0]).abs()<1e-5 && (local[1]-point[1]).abs()<1e-5);
+        }
+        assert_eq!(composition_core::matrix_point(matrix,[10.0,20.0]),Some([50.0,40.0]));
         let canvas_proxy = composition_core::polycurve_canvas_proxy(&proxy, Some(&file), [1.0; 4]).unwrap();
         assert_eq!(canvas_proxy.control_points(), vec![[80.0, 20.0], [80.0, 40.0], [50.0, 40.0], [50.0, 20.0]]);
         let canvas_path = canvas_proxy.native_path([1.0; 4]).unwrap();

@@ -2,9 +2,25 @@ use composition_core::{merge_pixel, MergeOperation, NodeOp, Pixel, PolyData, Str
 use composition_node_api::{Raster, Region};
 use craft_nurbs::{CurveFile, DebrisBinding, DebrisDisplay, DebrisPhase, NodeId, color::{Color, Paint}, model::{Curve, StrokeStyle}, nurbs::debris::DebrisFrames, prepare::PreparedCurve, raster::Request, geom::Affine};
 
+type NativePreparationCache = std::sync::Mutex<std::collections::VecDeque<(Curve, craft_nurbs::color::cms::ColorSettings, std::sync::Arc<PreparedCurve>)>>;
+static NATIVE_PREPARATION: NativePreparationCache = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn prepare_native(curve:&Curve)->Result<std::sync::Arc<PreparedCurve>,String> {
+    let settings=craft_nurbs::color::cms::active_settings();
+    let mut cache=NATIVE_PREPARATION.lock().map_err(|_|"native curve preparation cache poisoned")?;
+    if let Some(index)=cache.iter().position(|(stored,cms,_)|stored==curve && cms==&settings) {
+        let entry=cache.remove(index).expect("valid native preparation index");
+        let prepared=std::sync::Arc::clone(&entry.2);cache.push_back(entry);return Ok(prepared);
+    }
+    let prepared=std::sync::Arc::new(PreparedCurve::new(curve,0.025,64).map_err(|error|error.to_string())?);
+    if cache.len()>=16 {cache.pop_front();}
+    cache.push_back((curve.clone(),settings,std::sync::Arc::clone(&prepared)));
+    Ok(prepared)
+}
+
 fn render_native(curve: &Curve, region: Region) -> Result<Vec<Pixel>, String> {
     if !curve.visible || curve.opacity == 0.0 { return Ok(blank(region)); }
-    let prepared = PreparedCurve::new(curve, 0.025, 64).map_err(|error| error.to_string())?;
+    let prepared = prepare_native(curve)?;
     let even_odd_fill = curve.path.has_closed_pastes();
     let mut result = blank(region);
     const TILE: u32 = 512;
@@ -140,16 +156,27 @@ fn plain_image(curve: &PolyData, fill: [f32; 4], stroke: [f32; 4], width: f32, j
 }
 
 pub(super) fn render_stack(op: &NodeOp, region: Region, texture: Option<&Raster>) -> Result<Vec<Pixel>, String> {
+    render_stack_view(op,region,texture,Affine::IDENTITY)
+}
+
+fn file_image_view(file:&CurveFile,edit:&PolyData,stroke:[f32;4],region:Region,view:Affine)->Result<Vec<Pixel>,String> {
+    if view==Affine::IDENTITY {return file_image(file,edit,stroke,region);}
+    let mut transformed=file.clone();
+    for record in &mut transformed.curves {record.curve.xf=view*record.curve.xf;}
+    file_image(&transformed,edit,stroke,region)
+}
+
+pub(crate) fn render_stack_view(op:&NodeOp,region:Region,texture:Option<&Raster>,view:Affine)->Result<Vec<Pixel>,String> {
     let NodeOp::PolyCurve { curve, extra_curves, primary_enabled, primary_file, primary_blend, fill, stroke, fill_enabled, stroke_enabled, stroke_width, join, cap, adaptive_sampling, max_segment_length_px, max_deviation_px, .. } = op else { return Err("expected PolyCurve".into()); };
     let quality = adaptive_sampling.then_some([*max_segment_length_px, *max_deviation_px]);
-    let mut result = if !*primary_enabled { blank(region) } else if let Some(file) = primary_file { file_image(file, curve, *stroke, region)? } else {
-        plain_image(curve, if *fill_enabled { *fill } else { [0.0; 4] }, *stroke, if *stroke_enabled { *stroke_width } else { 0.0 }, *join, *cap, quality, region, texture)?
+    let mut result = if !*primary_enabled { blank(region) } else if let Some(file) = primary_file { file_image_view(file, curve, *stroke, region,view)? } else {
+        crate::nurbs_raster::render_transformed(curve, if *fill_enabled { *fill } else { [0.0; 4] }, *stroke, if *stroke_enabled { *stroke_width } else { 0.0 }, *join, *cap, quality, region, texture,view)?
     };
     if *primary_blend != MergeOperation::Over { let mut background = blank(region); over(&mut background, &result, *primary_blend); result = background; }
     for block in extra_curves {
         if !block.enabled { continue; }
-        let rendered = if let Some(file) = &block.file { file_image(file, &block.curve, block.stroke, region)? } else {
-            plain_image(&block.curve, if block.fill_enabled { block.fill } else { [0.0; 4] }, block.stroke, if block.stroke_enabled { block.stroke_width } else { 0.0 }, block.join, block.cap, quality, region, texture)?
+        let rendered = if let Some(file) = &block.file { file_image_view(file, &block.curve, block.stroke, region,view)? } else {
+            crate::nurbs_raster::render_transformed(&block.curve, if block.fill_enabled { block.fill } else { [0.0; 4] }, block.stroke, if block.stroke_enabled { block.stroke_width } else { 0.0 }, block.join, block.cap, quality, region, texture,view)?
         };
         over(&mut result, &rendered, block.blend);
     }

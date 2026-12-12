@@ -2,6 +2,14 @@ use composition_core::{ramp_color, ramp_stops, conical_position, merge_pixel, Me
 use composition_node_api::{Channel, ChannelContract, Packet, Raster, RasterFormat, Region, RenderRequest, UpstreamRequests, RASTER_CHANNEL};
 
 mod curve_stack { include!("curve_stack.rs"); }
+
+pub(crate) fn render_polycurve_affine(op:&NodeOp,region:Region,forward:composition_core::Matrix3)->Result<Vec<Pixel>,String> {
+    use craft_nurbs::geom::Affine;
+    let m=forward;
+    if m[2]!=[0.0,0.0,1.0] || !m.iter().flatten().all(|v|v.is_finite()) {return Err("PolyCurve requires a finite affine transform".into());}
+    let view=Affine::new([m[0][0] as f64,m[1][0] as f64,m[0][1] as f64,m[1][1] as f64,m[0][2] as f64,m[1][2] as f64]);
+    curve_stack::render_stack_view(op,region,None,view)
+}
 type Point = [f32; 2];
 type Bounds = [u32; 4];
 

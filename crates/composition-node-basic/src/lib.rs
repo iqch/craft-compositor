@@ -9,6 +9,11 @@ use composition_node_api::{
 };
 
 mod drawing;
+
+/// Render authored PolyCurve geometry directly in the output region, with no source raster resampling.
+pub fn render_polycurve_affine(op:&NodeOp,region:composition_node_api::Region,forward:composition_core::Matrix3)->Result<Vec<Pixel>,String> {
+    drawing::render_polycurve_affine(op,region,forward)
+}
 mod curve_fields;
 mod nurbs_raster;
 mod patterns;

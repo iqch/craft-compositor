@@ -206,6 +206,18 @@ pub fn parse_polycurve_bundle_json(text: &str) -> Result<(PolyData, craft_nurbs:
     Ok((curve, file))
 }
 
+/// Matrix of the authored CurveFile root; PolyData controls remain in root-local coordinates.
+pub fn polycurve_root_matrix(source: Option<&craft_nurbs::CurveFile>) -> crate::Matrix3 {
+    let Some(root) = source.and_then(|file| file.curve(file.root)) else {
+        return [[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]];
+    };
+    use craft_nurbs::geom::Point;
+    let o = root.xf * Point::new(0.0,0.0);
+    let x = root.xf * Point::new(1.0,0.0);
+    let y = root.xf * Point::new(0.0,1.0);
+    [[(x.x-o.x) as f32,(y.x-o.x) as f32,o.x as f32],[(x.y-o.y) as f32,(y.y-o.y) as f32,o.y as f32],[0.0,0.0,1.0]]
+}
+
 pub fn polycurve_canvas_proxy(curve: &PolyData, source: Option<&craft_nurbs::CurveFile>, stroke: [f32; 4]) -> Result<PolyData, String> {
     let Some(file) = source else { return Ok(curve.clone()); };
     let root = file.curve(file.root).ok_or("CurveFile root not found")?;

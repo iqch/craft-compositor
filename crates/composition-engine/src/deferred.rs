@@ -255,7 +255,44 @@ impl Sampler<'_> {
         }
         Ok(out)
     }
+    /// Raster fallback for the legacy PolyCurve kernel. Request fixed source tiles
+    /// (with a filter halo), not a new tight rectangle for every coordinate batch.
+    fn curve_leaf(&self,node:NodeId,port:usize,size:[u32;2],points:&[Coord])->Result<Vec<Pixel>,String> {
+        const TILE:u32=512;
+        const HALO:u32=2;
+        let mut groups: std::collections::BTreeMap<(u32,u32),Vec<usize>>=std::collections::BTreeMap::new();
+        let mut result=vec![CLEAR;points.len()];
+        if size.contains(&0) {return Ok(result);}
+        for (i,p) in points.iter().copied().enumerate() {
+            if !valid(p) || p[0]< -2.0 || p[1]< -2.0 || p[0]>=size[0] as f32+2.0 || p[1]>=size[1] as f32+2.0 {continue;}
+            let x=(p[0].floor().max(0.0) as u32).min(size[0]-1)/TILE*TILE;
+            let y=(p[1].floor().max(0.0) as u32).min(size[1]-1)/TILE*TILE;
+            groups.entry((x,y)).or_default().push(i);
+        }
+        for ((x,y),ids) in groups {
+            let left=x.saturating_sub(HALO);let top=y.saturating_sub(HALO);
+            let right=x.saturating_add(TILE+HALO).min(size[0]);let bottom=y.saturating_add(TILE+HALO).min(size[1]);
+            let region=Region{x:left,y:top,width:right-left,height:bottom-top};
+            let request=RenderRequest{region,frame:self.frame,canvas:(size[0],size[1])};
+            let packet=self.executor.evaluate(node,port,request,self.generation)?;
+            let name=if packet.channel(RASTER_CHANNEL).is_some(){RASTER_CHANNEL}else{"RGBA"};
+            let matrix=packet.channel_transform(name).ok_or("PolyCurve has no raster")?;
+            if matrix!=composition_node_api::IDENTITY_MATRIX {
+                let full=Region{x:0,y:0,width:size[0],height:size[1]};
+                let raw=self.executor.evaluate(node,port,RenderRequest{region:full,..request},self.generation)?;
+                let raster=raw.raster(name)?;let crop=raw.raster_info().and_then(|i|i.crop_bounds);
+                let Some(inverse)=matrix_inverse(matrix) else {return Ok(vec![CLEAR;points.len()]);};
+                return Ok(points.iter().map(|p|raster_sample(raster,matrix_point(inverse,*p).unwrap_or([f32::NAN;2]),crop,self.interpolation)).collect());
+            }
+            let raster=packet.raster(name)?;let crop=packet.raster_info().and_then(|i|i.crop_bounds);
+            for i in ids {result[i]=raster_sample(raster,points[i],crop,self.interpolation);}
+        }
+        Ok(result)
+    }
     fn leaf(&self,node:NodeId,port:usize,size:[u32;2],points:&[Coord])->Result<Vec<Pixel>,String> {
+        if self.executor.prepared.graph.node(node).is_some_and(|n|!n.disabled && matches!(&n.op,NodeOp::PolyCurve{..})) {
+            return self.curve_leaf(node,port,size,points);
+        }
         let mut bounds:Option<[u32;4]>=None;
         for p in points.iter().copied().filter(|p|valid(*p)) {
             for (x,wx) in taps(p[0],self.interpolation) {for (y,wy) in taps(p[1],self.interpolation) {
@@ -337,6 +374,42 @@ impl PacketExecutor {
         let mut info=source.raster_info().cloned().unwrap_or(RasterInfo::new(RasterFormat::rgba32f(Some(size)),size)?);info.crop_bounds=None;packet.set_raster_info(info)?;
         Ok(Arc::new(packet))
     }
+    // Fast path for a directly transformed authored curve on a constant source.
+    // Keep the conservative coordinate sampler for textures, nonconstant inputs,
+    // projective matrices, and intervening color/other operations.
+    fn direct_curve_tile(&self,plan:&Plan,request:RenderRequest,scale:[f32;2],generation:u64)->Result<Option<Vec<Pixel>>,String> {
+        let Kind::Spatial(Some(inverse),input)=plan.kind.as_ref() else {return Ok(None);};
+        let Kind::Leaf(node,0)=input.kind.as_ref() else {return Ok(None);};
+        let graph=&self.prepared.graph;
+        let Some(instance)=graph.node(*node).filter(|n|!n.disabled && matches!(&n.op,NodeOp::PolyCurve{..})) else {return Ok(None);};
+        let context=self.context_node_at(request.frame)?;
+        let op=graph.resolved_operation(*node,request.frame,&context)?;
+        let NodeOp::PolyCurve{curve_source,options,..}=&op else {return Ok(None);};
+        if *curve_source==composition_core::CurveSource::Input || instance.inputs.get(1).copied().flatten().is_some() || (options.apply && options.operation!=MergeOperation::Over) {return Ok(None);}
+        let Some(source)=instance.inputs.first().copied().flatten() else {return Ok(None);};
+        let Some(source_node)=graph.node(source).filter(|n|!n.disabled && n.inputs.iter().all(Option::is_none)) else {return Ok(None);};
+        if instance.input_outputs.first().copied().unwrap_or(0)!=0 {return Ok(None);}
+        let background=match graph.resolved_operation(source_node.id,request.frame,&context)? {
+            NodeOp::Background{rgba,width,height} if [width,height]==input.size=>Pixel::from_straight(rgba),
+            NodeOp::Solid{rgba} if input.size==[self.prepared.render.width,self.prepared.render.height]=>Pixel::from_straight(rgba),
+            _=>return Ok(None),
+        };
+        let Some(forward)=matrix_inverse(*inverse) else {return Ok(None);};
+        if forward[2]!=[0.0,0.0,1.0] {return Ok(None);}
+        let output_matrix=matrix_multiply([[1.0/scale[0],0.0,0.0],[0.0,1.0/scale[1],0.0],[0.0,0.0,1.0]],forward);
+        let _timer=self.diagnostics_enabled.then(||NodeTimer{executor:self,node:*node,frame:request.frame,start:Instant::now()});
+        let mut pixels=composition_node_basic::render_polycurve_affine(&op,request.region,output_matrix)?;
+        let bounds=[0.0,0.0,input.size[0] as f32,input.size[1] as f32];
+        for (i,pixel) in pixels.iter_mut().enumerate() {
+            let x=request.region.x+(i%request.region.width as usize) as u32;
+            let y=request.region.y+(i/request.region.width as usize) as u32;
+            let point=[(x as f32+0.5)*scale[0],(y as f32+0.5)*scale[1]];
+            if !matrix_point(*inverse,point).is_some_and(|p|inside(p,bounds)) {*pixel=CLEAR;}
+            else if options.apply {*pixel=merge_pixel(*pixel,background,MergeOperation::Over,1.0);}
+        }
+        if self.generation.load(Ordering::Acquire)!=generation {return Err("render invalidated while rasterizing curves".into());}
+        Ok(Some(pixels))
+    }
     pub(super) fn deferred_packet(&self,node:NodeId,output:usize,request:RenderRequest,generation:u64,writer:Option<InterpolationMode>)->Result<Option<Arc<Packet>>,String> {
         if !self.registry.supports_builtin_parallelism() {return Ok(None);}
         if !self.prepared.graph.nodes().iter().any(|n|matches!(n.op,NodeOp::Pan{..}|NodeOp::Transform{..}|NodeOp::FourPoints{..}|NodeOp::Flip{..}|NodeOp::Blur{..}|NodeOp::Container{..})) {return Ok(None);}
@@ -345,13 +418,16 @@ impl PacketExecutor {
         if !plan.active {return Ok(None);}
         let sampler=Sampler{executor:self,frame:request.frame,generation,interpolation:writer.unwrap_or(InterpolationMode::Bilinear)};
         let scale=if writer.is_some(){[plan.size[0] as f32/request.canvas.0 as f32,plan.size[1] as f32/request.canvas.1 as f32]}else{[1.0,1.0]};
-        let mut pixels=Vec::with_capacity(request.region.width as usize*request.region.height as usize);
-        let mut points=Vec::with_capacity(BATCH);
-        for y in request.region.y..request.region.y+request.region.height {for x in request.region.x..request.region.x+request.region.width {
-            points.push([(x as f32+0.5)*scale[0],(y as f32+0.5)*scale[1]]);
-            if points.len()==BATCH {pixels.extend(sampler.sample(&plan,&points)?);points.clear();}
-        }}
-        if !points.is_empty(){pixels.extend(sampler.sample(&plan,&points)?);}
+        let pixels=if let Some(pixels)=self.direct_curve_tile(&plan,request,scale,generation)? {pixels} else {
+            let mut pixels=Vec::with_capacity(request.region.width as usize*request.region.height as usize);
+            let mut points=Vec::with_capacity(BATCH);
+            for y in request.region.y..request.region.y+request.region.height {for x in request.region.x..request.region.x+request.region.width {
+                points.push([(x as f32+0.5)*scale[0],(y as f32+0.5)*scale[1]]);
+                if points.len()==BATCH {pixels.extend(sampler.sample(&plan,&points)?);points.clear();}
+            }}
+            if !points.is_empty(){pixels.extend(sampler.sample(&plan,&points)?);}
+            pixels
+        };
         let mut packet=Packet::new();packet.insert(RASTER_CHANNEL,Channel::Raster(Raster::new(request.region,pixels)?))?;
         let size=if writer.is_some(){[request.canvas.0,request.canvas.1]}else{plan.size};
         let format=self.output_descriptions(node)?.get(output).and_then(|d|d.channels.iter().find_map(|c|match &c.contract{ChannelContract::Raster(f) if c.name==RASTER_CHANNEL=>Some(f.clone()),_=>None})).unwrap_or_else(||RasterFormat::rgba32f(Some(size)));
@@ -378,6 +454,50 @@ mod tests {
         PacketExecutor::new(Arc::new(PreparedGraph::new(graph,RenderSettings::for_output(output,8,4)).unwrap()),Arc::new(Stripes)).unwrap()
     }
     fn pan(x:f32)->NodeOp {let mut op=NodeOp::pan_default();if let NodeOp::Pan{move_by,..}=&mut op {move_by[0]=x;}op}
+    #[test]
+    fn affine_polycurve_renders_geometry_directly_without_background_raster() {
+        let mut graph=Graph::default();
+        let bg=graph.add(NodeOp::Background{rgba:[0.0;4],width:64,height:32},"BG").unwrap();
+        let mut op=NodeOp::poly_curve_default();
+        if let NodeOp::PolyCurve{curve,options,fill,fill_enabled,stroke_enabled,..}=&mut op {
+            *curve=composition_core::PolyData::polygon([[4.0,4.0],[12.0,4.0],[12.0,12.0],[4.0,12.0]],true);
+            *fill=[1.0,0.0,0.0,1.0];*fill_enabled=true;*stroke_enabled=false;options.width=64;options.height=32;options.apply=true;
+        }
+        let curve=graph.add(op,"Curve").unwrap();let t=graph.add(pan(20.0),"Pan").unwrap();
+        graph.connect(bg,curve,0).unwrap();graph.connect(curve,t,0).unwrap();
+        let e=PacketExecutor::new(Arc::new(PreparedGraph::new(graph,RenderSettings::for_output(t,64,32)).unwrap()),Arc::new(Stripes)).unwrap().with_node_diagnostics(true);
+        let pixels=e.rgba_region_frame(t,0,1,Region{x:0,y:0,width:64,height:32}).unwrap();
+        assert_eq!(pixels[8*64+8].rgba,[0.0;4]);assert!(pixels[8*64+28].rgba[0]>0.9);
+        assert_eq!(e.node_diagnostics().get(&(1,curve)).unwrap().executions,1);
+        assert!(e.node_diagnostics().get(&(1,bg)).is_none());
+    }
+    #[test]
+    fn polycurve_source_tiles_are_reused_and_match_full_raster_across_boundary() {
+        let mut graph=Graph::default();
+        let bg=graph.add(NodeOp::Background{rgba:[0.0;4],width:520,height:16},"BG").unwrap();
+        let mut op=NodeOp::poly_curve_default();
+        if let NodeOp::PolyCurve{curve,options,fill,fill_enabled,stroke_enabled,..}=&mut op {
+            *curve=composition_core::PolyData::polygon([[498.0,2.0],[518.0,2.0],[518.0,14.0],[498.0,14.0]],true);
+            *fill=[1.0,0.0,0.0,1.0];*fill_enabled=true;*stroke_enabled=false;
+            options.apply=false;options.width=520;options.height=16;
+        }
+        let curve=graph.add(op,"Curve").unwrap();let t=graph.add(pan(0.5),"Pan").unwrap();
+        let color=graph.add(NodeOp::Exposure{stops:0.0},"Exposure").unwrap();
+        graph.connect(bg,curve,0).unwrap();graph.connect(curve,color,0).unwrap();graph.connect(color,t,0).unwrap();
+        let e=PacketExecutor::new(Arc::new(PreparedGraph::new(graph,RenderSettings::for_output(t,520,16)).unwrap()),Arc::new(Stripes)).unwrap().with_node_diagnostics(true);
+        let first=Region{x:504,y:4,width:12,height:3};let second=Region{x:506,y:7,width:12,height:3};
+        let a=e.rgba_region_frame(t,0,1,first).unwrap();let b=e.rgba_region_frame(t,0,1,second).unwrap();
+        assert_eq!(e.node_diagnostics().get(&(1,curve)).unwrap().executions,2);
+        assert!(e.node_diagnostics().get(&(1,curve)).unwrap().cache_hits>=2);
+        let raw=e.request_native_frame(curve,0,1,Region{x:0,y:0,width:520,height:16}).unwrap();
+        let raster=raw.raster(RASTER_CHANNEL).unwrap();let crop=raw.raster_info().and_then(|i|i.crop_bounds);
+        for (region,pixels) in [(first,a),(second,b)] {
+            for y in 0..region.height {for x in 0..region.width {
+                let expected=raster_sample(raster,[(region.x+x) as f32,(region.y+y) as f32+0.5],crop,InterpolationMode::Bilinear);
+                for (v,w) in pixels[(y*region.width+x) as usize].rgba.into_iter().zip(expected.rgba) {assert!((v-w).abs()<0.02);}
+            }}
+        }
+    }
     #[test] fn opposing_subpixel_transforms_do_not_resample_across_exposure(){
         let mut graph=Graph::default();let source=graph.add(NodeOp::ImageInput,"Source").unwrap();let a=graph.add(pan(0.5),"A").unwrap();let grade=graph.add(NodeOp::Exposure{stops:1.0},"Exposure").unwrap();let b=graph.add(pan(-0.5),"B").unwrap();
         graph.connect(source,a,0).unwrap();graph.connect(a,grade,0).unwrap();graph.connect(grade,b,0).unwrap();let e=executor(graph,b);
