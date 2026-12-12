@@ -323,6 +323,22 @@ impl NodeKernel for BasicKernel {
             NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } => drawing::evaluate(node, request, upstream),
             NodeOp::Pattern { .. } | NodeOp::VectorField { .. } => patterns::render(node, request),
             NodeOp::Displace { .. } => patterns::displace(node, request, upstream),
+            NodeOp::Blur { radius } => {
+                let size = upstream.input_output_description(0)?.and_then(|d|d.channels.into_iter().find_map(|c|match c.contract {ChannelContract::Raster(f) if c.name==RASTER_CHANNEL=>f.dimensions,_=>None})).unwrap_or([request.canvas.0,request.canvas.1]);
+                let n=radius.ceil() as u32;let sigma=(*radius/3.0).max(0.1);
+                let region=composition_node_api::Region{x:request.region.x.saturating_sub(n),y:request.region.y.saturating_sub(n),width:0,height:0};
+                let region=composition_node_api::Region{width:request.region.x.saturating_add(request.region.width).saturating_add(n).min(size[0]).saturating_sub(region.x),height:request.region.y.saturating_add(request.region.height).saturating_add(n).min(size[1]).saturating_sub(region.y),..region};
+                let source=upstream.input_image(0,RenderRequest{region,canvas:(size[0],size[1]),..request})?;
+                let raster=source.raster(RASTER_CHANNEL).or_else(|_|source.raster("RGBA"))?;
+                let crop=source.raster_info().and_then(|i|i.crop_bounds);
+                let clear=Pixel{rgba:[0.0;4]};
+                let sample=|x:i64,y:i64|{if x<0||y<0{return clear;}let (x,y)=(x as u32,y as u32);if crop.is_some_and(|b|x<b[0]||y<b[1]||x>=b[2]||y>=b[3])||x<raster.region.x||y<raster.region.y||x>=raster.region.x+raster.region.width||y>=raster.region.y+raster.region.height{return clear;}raster.pixels[((y-raster.region.y)*raster.region.width+x-raster.region.x) as usize]};
+                let n=n as i64;let mut weights:Vec<f32>=(-n..=n).map(|i|(-0.5*(i as f32/sigma).powi(2)).exp()).collect();let sum:f32=weights.iter().sum();for w in &mut weights{*w/=sum;}
+                let mut horizontal=Vec::new();let rows=request.region.height as usize+2*n as usize;let width=request.region.width as usize;
+                for y in 0..rows {for x in 0..width{let mut p=clear;for (i,w) in weights.iter().enumerate(){let q=sample(request.region.x as i64+x as i64+i as i64-n,request.region.y as i64+y as i64-n);for k in 0..4{p.rgba[k]+=q.rgba[k]*w;}}horizontal.push(p);}}
+                let mut pixels=Vec::with_capacity(count);for y in 0..request.region.height as usize{for x in 0..width{let mut p=clear;for (i,w) in weights.iter().enumerate(){let q=horizontal[(y+i)*width+x];for k in 0..4{p.rgba[k]+=q.rgba[k]*w;}}pixels.push(p);}}
+                let mut packet=(*source).clone();packet.upsert(RASTER_CHANNEL,Channel::Raster(Raster::new(request.region,pixels)?))?;let mut info=source.raster_info().cloned().unwrap_or(make_crop_info(size)?);info.crop_bounds=None;packet.set_raster_info(info)?;Ok(packet)
+            },
             NodeOp::Crop { x, y, width, height } => {
                 let source = upstream.input(0, request)?;
                 let mut packet = (*source).clone();

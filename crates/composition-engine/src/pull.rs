@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak, OnceLock};
 use std::time::Instant;
 
+#[path = "deferred.rs"]
+mod deferred;
+
 const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CACHE_ENTRIES: usize = 512;
 
@@ -495,7 +498,7 @@ impl PacketExecutor {
             let NodeOp::ContainerInput { index } = &node.op else { continue; };
             let pixels = if let Some(upstream) = instance.inputs.get(*index).copied().flatten() {
                 let source_output = instance.input_outputs.get(*index).copied().unwrap_or(0);
-                let upstream_packet = self.evaluate(upstream, source_output, RenderRequest { region: canvas_region, ..request }, generation)?;
+                let upstream_packet = self.image_packet(upstream, source_output, RenderRequest { region: canvas_region, ..request }, generation)?;
                 let raster = upstream_packet.raster(RASTER_CHANNEL).or_else(|_| upstream_packet.raster("RGBA"))?;
                 pixels_for_region(raster, canvas_region)?
             } else {
@@ -661,7 +664,7 @@ impl PacketExecutor {
                     }
                 }
             }
-        } else if matches!(&instance.op, NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. }) {
+        } else if matches!(&instance.op, NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. }) {
             let selected = if instance.inputs.first().copied().flatten().is_some() { 0 } else { 1 };
             let source = instance.inputs.get(selected).copied().flatten().ok_or_else(|| format!("Raster FX {} has no required raster input", instance.id))?;
             let index = instance.input_outputs.get(selected).copied().unwrap_or(0);
@@ -724,7 +727,7 @@ impl PacketExecutor {
             descriptions = instance.outputs.iter().map(|port| raster_output(&port.name, format.clone())).collect();
         } else if matches!(&instance.op, NodeOp::Container { .. }) {
             descriptions = instance.outputs.iter().map(|port| raster_output(&port.name, RasterFormat::rgba32f(Some([self.prepared.render.width, self.prepared.render.height])))).collect();
-        } else if matches!(&instance.op, NodeOp::Write { .. } | NodeOp::Output | NodeOp::ContainerOutput { .. } | NodeOp::Placeholder { .. } | NodeOp::Displace { .. } | NodeOp::Exposure { .. } | NodeOp::Invert | NodeOp::Pan { .. } | NodeOp::Transform { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. }) {
+        } else if matches!(&instance.op, NodeOp::Write { .. } | NodeOp::Output | NodeOp::ContainerOutput { .. } | NodeOp::Placeholder { .. } | NodeOp::Displace { .. } | NodeOp::Exposure { .. } | NodeOp::Invert | NodeOp::Pan { .. } | NodeOp::Transform { .. } | NodeOp::FourPoints { .. } | NodeOp::Blur { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. }) {
             let mut upstream_raster = None;
             if let Some(source) = instance.inputs.first().and_then(|value| *value) {
                 let upstream_output = instance.input_outputs.first().copied().unwrap_or(0);
@@ -800,7 +803,26 @@ impl PacketExecutor {
         let request = RenderRequest { region, frame: context.frame, canvas: (render.width, render.height) };
         self.validate_request(request)?;
         let generation = self.generation.load(Ordering::Acquire);
-        self.evaluate(node, output, request, generation)
+        if self.prepared.graph.node(node).is_some_and(|n| matches!(n.op,NodeOp::Output | NodeOp::ContainerOutput { .. })) { self.image_packet(node,output,request,generation) }
+        else { self.evaluate(node, output, request, generation) }
+    }
+
+    fn image_packet(&self, node: NodeId, output: usize, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
+        if let Some(packet) = self.deferred_packet(node, output, request, generation, None)? { return Ok(packet); }
+        self.materialize_pending(node, output, request, generation)
+    }
+
+    fn boundary_packet(&self, node: NodeId, output: usize, request: RenderRequest, generation: u64, preserve_data: bool) -> Result<Arc<Packet>, String> {
+        let Some(image) = self.deferred_packet(node,output,request,generation,None)? else { return self.materialize_pending(node,output,request,generation); };
+        if !preserve_data { return Ok(image); }
+        let auxiliary = self.output_descriptions(node)?.get(output).is_some_and(|d| d.channels.iter().any(|c| !matches!(c.contract,ChannelContract::Raster(_) | ChannelContract::RasterInfo | ChannelContract::Dirty) && c.name != composition_node_api::SIZE_CHANNEL));
+        if !auxiliary { return Ok(image); }
+        let raw = self.evaluate(node,output,RenderRequest { region:Region{x:0,y:0,width:1,height:1},..request },generation)?;
+        let mut packet = (*image).clone();
+        for (name, channel) in raw.channels() {
+            if !matches!(channel,Channel::Raster(_) | Channel::RasterInfo(_) | Channel::Dirty(_)) && packet.channel(name).is_none() { packet.copy_channel_from(name,&raw,name)?; }
+        }
+        Ok(Arc::new(packet))
     }
 
     fn viewer_input(&self, node: NodeId, frame: i32, region: Region) -> Result<Arc<Packet>, String> {
@@ -814,8 +836,9 @@ impl PacketExecutor {
         }
         let request = RenderRequest { region, frame, canvas: (self.prepared.render.width, self.prepared.render.height) };
         self.validate_request(request)?;
-        let resolver = InputResolver { executor: self, node, generation, source_generation: self.source_generation.load(Ordering::Acquire), requested: request, observed: Mutex::new(BTreeMap::new()) };
-        let packet = resolver.input(0, request)?;
+        let source = instance.inputs.first().copied().flatten().ok_or_else(||format!("Viewer {node} has no input"))?;
+        let port = instance.input_outputs.first().copied().unwrap_or(0);
+        let packet = self.image_packet(source,port,request,generation)?;
         let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
         if raster.region.x > region.x || raster.region.y > region.y || raster.region.x.saturating_add(raster.region.width) < region.x.saturating_add(region.width) || raster.region.y.saturating_add(raster.region.height) < region.y.saturating_add(region.height) {
             return Err(format!("Viewer {node} input raster does not cover requested ROI"));
@@ -857,6 +880,20 @@ impl PacketExecutor {
         let NodeOp::Write { border, interpolation, .. } = &evaluated else {
             return Err(format!("node {node} is not a Writer"));
         };
+        if *border == composition_core::FitBorderMode::Color {
+            if let Some(source) = instance.inputs.first().copied().flatten() {
+                let port=instance.input_outputs.first().copied().unwrap_or(0);
+                if let Some(rendered)=self.deferred_packet(source,port,request,generation,Some(*interpolation))? {
+                    let mut packet=(*rendered).clone();
+                    let format=self.output_descriptions(node)?.into_iter().next().and_then(|d|d.channels.into_iter().find_map(|c|match c.contract {ChannelContract::Raster(f) if c.name==RASTER_CHANNEL=>Some(f),_=>None})).unwrap_or_else(||RasterFormat::rgba32f(Some([request.canvas.0,request.canvas.1])));
+                    let crop=packet.raster_info().and_then(|info|info.crop_bounds);
+                    let mut info=RasterInfo::new(format,[request.canvas.0,request.canvas.1])?;
+                    info.crop_bounds=crop;
+                    packet.set_raster_info(info)?;
+                    return Ok(packet);
+                }
+            }
+        }
         let mut adapter = instance.clone();
         adapter.op = NodeOp::Fit {
             mode: FitMode::Fill,
@@ -1036,7 +1073,7 @@ impl PacketExecutor {
     fn temporal_fallback(&self, push: &Node, request: RenderRequest, generation: u64) -> Result<Arc<Packet>, String> {
         if let Some(source) = push.inputs.get(1).copied().flatten() {
             let port = push.input_outputs.get(1).copied().unwrap_or(0);
-            self.evaluate(source, port, request, generation)
+            self.boundary_packet(source,port,request,generation,true)
         } else {
             Self::temporal_blank(request)
         }
@@ -1052,7 +1089,7 @@ impl PacketExecutor {
                 return Ok(fallback);
             };
             let port = instance.input_outputs.first().copied().unwrap_or(0);
-            let primary = self.evaluate(source, port, request, generation)?;
+            let primary = self.boundary_packet(source,port,request,generation,true)?;
             let history = if fallback_connected {
                 let mut combined = (*primary).clone();
                 for (name, channel) in fallback.channels() {
@@ -1077,7 +1114,7 @@ impl PacketExecutor {
             return self.temporal_fallback(instance, request, generation);
         };
         let port = instance.input_outputs.first().copied().unwrap_or(0);
-        let packet = self.evaluate(source, port, request, generation)?;
+        let packet = self.boundary_packet(source,port,request,generation,true)?;
         if self.generation.load(Ordering::Acquire) == generation {
             super::push_pull::save(owner, request.frame, request.region, request.canvas, Arc::clone(&packet), *max_frames);
         }
@@ -1201,6 +1238,17 @@ impl PacketExecutor {
                 packet.insert(RASTER_CHANNEL, composition_node_api::Channel::Raster(composition_node_api::Raster::new(request.region, vec![Pixel::from_straight([0.0, 0.0, 0.0, 1.0]); count])?))?;
                 Arc::new(packet)
             }
+        } else if matches!(&instance.op, NodeOp::Blur { .. }) && self.registry.supports_builtin_parallelism() {
+            let mut packet=(*self.deferred_packet(node,output,request,generation,None)?.ok_or("Blur has no raster input")?).clone();
+            let source=instance.inputs.first().copied().flatten().ok_or("Blur requires input")?;
+            let port=instance.input_outputs.first().copied().unwrap_or(0);
+            let auxiliary=self.output_descriptions(source)?.get(port).is_some_and(|d|d.channels.iter().any(|c|!matches!(c.contract,ChannelContract::Raster(_) | ChannelContract::RasterInfo | ChannelContract::Dirty) && c.name != composition_node_api::SIZE_CHANNEL));
+            if auxiliary {
+                let raw=self.evaluate(source,port,RenderRequest{region:Region{x:0,y:0,width:1,height:1},..request},generation)?;
+                for (name,channel) in raw.channels() { if !matches!(channel,Channel::Raster(_) | Channel::RasterInfo(_) | Channel::Dirty(_)) && packet.channel(name).is_none() { packet.copy_channel_from(name,&raw,name)?; } }
+                baseline=Some(raw);
+            }
+            Arc::new(packet)
         } else if matches!(&instance.op, NodeOp::Push { .. }) {
             self.evaluate_push(instance, request, generation)?
         } else if matches!(&instance.op, NodeOp::Pull { .. }) {
@@ -1317,8 +1365,19 @@ impl UpstreamRequests for InputResolver<'_> {
         let instance = self.executor.prepared.graph.node(self.node).ok_or_else(|| format!("missing node {}", self.node))?;
         let upstream = instance.inputs.get(slot).ok_or_else(|| format!("node {} has no input socket {slot}", self.node))?.ok_or_else(|| format!("node {} input socket {slot} is not connected", self.node))?;
         let output = instance.input_outputs.get(slot).copied().unwrap_or(0);
-        let packet = self.executor.evaluate(upstream, output, request, self.generation)?;
+        let pixel_boundary = matches!(&instance.op, NodeOp::Ofx { .. } | NodeOp::Fit { .. } | NodeOp::Write { .. } | NodeOp::Displace { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::CurveRegion { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Merge { .. } | NodeOp::Over | NodeOp::Flip { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Exposure { .. } | NodeOp::Invert | NodeOp::AlphaMult { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelMath { .. }) || (matches!(&instance.op,NodeOp::ParticleRender { .. }) && slot == 1);
+        let packet = if pixel_boundary { self.executor.boundary_packet(upstream,output,request,self.generation,!matches!(&instance.op,NodeOp::Ofx { .. }))? }
+            else { self.executor.evaluate(upstream, output, request, self.generation)? };
         self.observed.lock().unwrap_or_else(|error| error.into_inner()).entry(slot).or_insert_with(|| Arc::clone(&packet));
+        Ok(packet)
+    }
+
+    fn input_image(&self, slot:usize, request:RenderRequest)->Result<Arc<Packet>,String> {
+        let instance=self.executor.prepared.graph.node(self.node).ok_or("missing raster consumer")?;
+        let source=instance.inputs.get(slot).copied().flatten().ok_or("missing image input")?;
+        let port=instance.input_outputs.get(slot).copied().unwrap_or(0);
+        let packet=self.executor.boundary_packet(source,port,request,self.generation,true)?;
+        self.observed.lock().unwrap_or_else(|e|e.into_inner()).entry(slot).or_insert_with(||packet.clone());
         Ok(packet)
     }
 
@@ -1458,7 +1517,7 @@ impl PacketExecutor {
         let packet = if self.prepared.graph.node(node).is_some_and(|n| matches!(n.op, NodeOp::Viewer)) {
             self.viewer_input_at(node, frame, region, generation)?
         } else {
-            self.evaluate(node, output, RenderRequest { region, frame, canvas }, generation)?
+            self.image_packet(node, output, RenderRequest { region, frame, canvas }, generation)?
         };
         let crop = packet.raster_info().and_then(|info| info.crop_bounds);
         let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
@@ -1513,7 +1572,9 @@ impl PacketExecutor {
     }
 
     pub fn rgba_region_frame(&self, node: NodeId, output: usize, frame: i32, region: Region) -> Result<Vec<Pixel>, String> {
-        let packet = self.request_frame(node, output, frame, region)?;
+        let request = RenderRequest { region, frame, canvas:(self.prepared.render.width,self.prepared.render.height) };
+        self.validate_request(request)?;
+        let packet = self.image_packet(node, output, request, self.generation.load(Ordering::Acquire))?;
         let raster = packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA"))?;
         pixels_for_region(raster, region)
     }

@@ -61,7 +61,7 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
                     _ => Err(format!("Pull source '{source}' refers to multiple enabled Push nodes")),
                 }
             },
-            NodeOp::Invert | NodeOp::Exposure { .. } | NodeOp::Pan { .. } | NodeOp::Transform { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Displace { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
+            NodeOp::Blur { .. } | NodeOp::Invert | NodeOp::Exposure { .. } | NodeOp::Pan { .. } | NodeOp::Transform { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Displace { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } => node.inputs.first().copied().flatten().or_else(|| node.inputs.get(1).copied().flatten()).ok_or_else(|| format!("ChannelMath {node_id} has neither A nor B input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::Merge { operation: composition_core::MergeOperation::Transient, .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("Merge {node_id} Transient has no input A")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::Merge { format_source, swap, .. } => node.inputs.get(format_source.input_index() ^ (*swap as usize)).copied().flatten().ok_or_else(|| format!("Merge {node_id} has no selected format source input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
@@ -698,7 +698,9 @@ mod tests {
         let (image, area) = display_with_area(executor.as_ref(), &graph, viewer, 1, prepared.as_ref()).unwrap();
         assert_eq!(area, [0, 0, 3, 2]);
         assert_eq!((image.width, image.height), (3, 2));
-        assert_eq!(image.pixels[0].rgba, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(image.pixels[0].rgba, [0.0; 4]);
+        assert_eq!(image.pixels[1].rgba, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(image.pixels[2].rgba, [0.0; 4]);
         let packet = executor.request_native_frame(pan, 0, 1, Region { x: 1, y: 0, width: 1, height: 1 }).unwrap();
         assert_eq!(packet.raster(RASTER_CHANNEL).unwrap().pixels.len(), 1);
         assert_eq!(packet.raster_info().unwrap().format.dimensions, Some([3, 2]));
@@ -875,6 +877,25 @@ mod tests {
 #[cfg(test)]
 mod crop_tests {
     use super::*;
+
+    #[test]
+    fn deferred_pan_crop_writer_preserves_output_extent() {
+        let path = std::env::temp_dir().join(format!("composecraft-deferred-crop-{}-{}.png", std::process::id(), composition_node_api::DirtyStamp::now(0).timestamp_unix_ns));
+        let mut graph=Graph::new();
+        let background=graph.add(NodeOp::Background{rgba:[1.0,0.0,0.0,1.0],width:4,height:4},"Background").unwrap();
+        let pan=graph.add(NodeOp::Pan{zoom_origin:[0.0,0.0],zoom:1.0,zoom_neutral:1.0,move_by:[1.0,0.0],targets:composition_core::TransformTargets::default()},"Pan").unwrap();
+        let crop=graph.add(NodeOp::Crop{x:1,y:1,width:2,height:2},"Crop").unwrap();
+        let writer=graph.add(NodeOp::Write{filename:path.to_string_lossy().into_owned(),first_frame:1,last_frame:1,frame_increment:1,format:None,force_resolution:true,roi_rows:1,delay:0,border:composition_core::FitBorderMode::Color,interpolation:composition_core::InterpolationMode::Bilinear,renderable:true},"Write").unwrap();
+        graph.connect(background,pan,0).unwrap();graph.connect(pan,crop,0).unwrap();graph.connect(crop,writer,0).unwrap();
+        let settings=ProjectSettings{width:4,height:4,..ProjectSettings::default()};
+        let (exec,prepared)=executor(&graph,&settings,writer,1,ExecutionContext::DiskExport).unwrap();
+        let sink=FileSink::new(prepared.as_ref());
+        assert_eq!(exec.write_frame_at(writer,1,&sink).unwrap(),4);
+        let image=image::open(&path).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(),(2,2));
+        assert!(image.pixels().all(|p|p.0==[255,0,0,255]));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn crop_is_metadata_until_viewer_or_writer_consumes_it() {

@@ -8,6 +8,7 @@ const MAX_NODES: usize = 1_024;
 
 pub type NodeId = u64;
 
+pub fn default_blur_radius() -> f32 { 2.0 }
 pub fn default_writer_roi_rows() -> u32 { 16 }
 pub fn default_writer_force_resolution() -> bool { true }
 pub fn default_generator_width() -> u32 { 1920 }
@@ -25,7 +26,7 @@ pub use binding::{AnimSpline, CurveExtrapolation, bindable, context_value, coerc
 mod raster;
 mod onscreen;
 mod spatial;
-pub use spatial::{TransformTargets, Matrix3, matrix_multiply, matrix_from_basis, pan_matrix, transform_drag, TransformDragMode};
+pub use spatial::{TransformTargets, Matrix3, matrix_multiply, matrix_from_basis, pan_matrix, matrix_inverse, matrix_point, four_points_matrix, transform_drag, TransformDragMode};
 mod color_ops;
 mod drawing;
 mod patterns;
@@ -226,6 +227,7 @@ fn default_fit_interpolation() -> InterpolationMode { InterpolationMode::Bilinea
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NodeOp {
     Solid { rgba: [f32; 4] },
+    Blur { #[serde(default = "default_blur_radius")] radius: f32 },
     Background { rgba: [f32; 4], #[serde(default = "default_generator_width")] width: u32, #[serde(default = "default_generator_height")] height: u32 },
     Checkerboard { color_a: [f32; 4], color_b: [f32; 4], #[serde(default = "default_checkerboard_cell_size")] cell_size: f32, #[serde(default = "default_generator_width")] width: u32, #[serde(default = "default_generator_height")] height: u32 },
     Pattern { #[serde(flatten)] settings: PatternSettings },
@@ -536,6 +538,7 @@ impl NodeOp {
             Self::PolyCurve { curve, extra_curves, primary_file, fill, stroke, stroke_width, max_segment_length_px, max_deviation_px, .. } => { if extra_curves.len() > 1023 { return Err(Error::Invalid("too many PolyCurve blocks".into())); } for block in extra_curves { block.validate().map_err(Error::Invalid)?; } if let Some(file) = primary_file { file.validate().map_err(|e| Error::Invalid(e.to_string()))?; } craft_nurbs::SamplingOptions { max_segment_length_px: *max_segment_length_px, max_deviation_px: *max_deviation_px }.validate().map_err(|error| Error::Invalid(error.to_string()))?; curve.validate().map_err(Error::Invalid)?; drawing::validate_color(*fill).map_err(Error::Invalid)?; drawing::validate_color(*stroke).map_err(Error::Invalid)?; if !stroke_width.is_finite() || !(0.0..=32768.0).contains(stroke_width) { return Err(Error::Invalid("invalid PolyCurve stroke width".into())); } }
             Self::CurveRegion { rgba, feather, .. } => { drawing::validate_color(*rgba).map_err(Error::Invalid)?; if !feather.valid(0.0, 1.0) { return Err(Error::Invalid("invalid Region feather profile".into())); } }
             Self::SdfMeta { inputs, weights, radius, threshold, detail, .. } => { if !(1..=64).contains(inputs) || weights.len() != *inputs || weights.iter().any(|w| !w.is_finite() || w.abs() > 16.0) || !(0.01..=1e6).contains(radius) || !(0.01..=16.0).contains(threshold) || !(32..=256).contains(detail) { return Err(Error::Invalid("invalid SDF Meta inputs, weights, radius, threshold or detail".into())); } }
+            Self::Blur { radius } => { if !radius.is_finite() || !(0.0..=32.0).contains(radius) { return Err(Error::Invalid("Blur radius must be between 0 and 32 pixels".into())); } }
             Self::Solid { rgba } => {
                 if rgba.iter().any(|v| !v.is_finite()) || !(0.0..=1.0).contains(&rgba[3]) {
                     return Err(Error::Invalid("solid RGBA must be finite and alpha in [0, 1]".into()));
@@ -967,7 +970,7 @@ impl Graph {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).ok_or_else(|| Error::Invalid("node ID overflow".into()))?;
         let mut outputs = default_output_ports();
-        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Transform { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } | NodeOp::Push { .. } | NodeOp::Pull { .. }) {
+        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Blur { .. } | NodeOp::Pan { .. } | NodeOp::Transform { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } | NodeOp::Push { .. } | NodeOp::Pull { .. }) {
             outputs[0].name = "raster".into();
         }
         // Viewer is a terminal consumer, not a source of output ports.
@@ -1008,7 +1011,7 @@ impl Graph {
         if let NodeOp::Container { outputs, content, .. } = &op {
             node.outputs = Self::container_output_ports(content, *outputs);
         }
-        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Transform { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } | NodeOp::Push { .. } | NodeOp::Pull { .. }) {
+        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Blur { .. } | NodeOp::Pan { .. } | NodeOp::Transform { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } | NodeOp::Push { .. } | NodeOp::Pull { .. }) {
             node.outputs[0].name = "raster".into();
         }
         ensure_drawing_output(&op, &mut node.outputs);

@@ -13,7 +13,7 @@ pub mod io_pipeline;
 pub use composition_core::{ContextFields, ContextNode};
 
 // Keep a string literal here: the local publishing script parses this declaration before Cargo runs.
-pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R79";
+pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R81";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectSettings {
@@ -625,6 +625,9 @@ mod tests {
         let native = render_branch(&prepared.graph, viewer, 8, 6, 7, &input).unwrap();
         assert_eq!([native.image.width,native.image.height], [5,4]);
         let (shown, area) = crop_for_viewer(native).unwrap();
+        assert_eq!(area, [1,1,4,3]);
+        assert_eq!([shown.width,shown.height],[3,2]);
+        assert!(shown.pixels.iter().any(|pixel|pixel.rgba[0]>0.0));
         let embedded = render_with_metadata(&script,8,6,7,&input).unwrap();
         assert_eq!(embedded.crop_bounds, Some(area));
         for y in 0..shown.height { for x in 0..shown.width {

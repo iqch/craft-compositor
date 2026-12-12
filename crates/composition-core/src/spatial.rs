@@ -118,3 +118,64 @@ mod tests {
         assert!((rotate[0]-0.5).abs() < 1e-6); assert!((scale[1]-0.7).abs() < 1e-6);
     }
 }
+
+pub fn matrix_inverse(m: Matrix3) -> Option<Matrix3> {
+    let a = m.map(|row| row.map(f64::from));
+    let [[x,y,z],[u,v,w],[p,q,r]] = a;
+    let cof = [[v*r-w*q,z*q-y*r,y*w-z*v],[w*p-u*r,x*r-z*p,z*u-x*w],[u*q-v*p,y*p-x*q,x*v-y*u]];
+    let det = x*cof[0][0]+y*cof[1][0]+z*cof[2][0];
+    if !det.is_finite() || det == 0.0 { return None; }
+    let result = cof.map(|row| row.map(|value| (value/det) as f32));
+    result.iter().flatten().all(|v| v.is_finite()).then_some(result)
+}
+
+pub fn matrix_point(m: Matrix3, p: [f32; 2]) -> Option<[f32; 2]> {
+    let x = f64::from(p[0]); let y = f64::from(p[1]);
+    let dot = |row: usize| f64::from(m[row][0])*x+f64::from(m[row][1])*y+f64::from(m[row][2]);
+    let w = dot(2);
+    if !w.is_finite() || w.abs() < 1e-12 { return None; }
+    let result = [(dot(0)/w) as f32,(dot(1)/w) as f32];
+    result.iter().all(|v| v.is_finite()).then_some(result)
+}
+
+pub fn four_points_matrix(corners: [[f32; 2]; 4], size: [u32; 2]) -> Option<Matrix3> {
+    if size.contains(&0) || corners.iter().flatten().any(|v| !v.is_finite()) { return None; }
+    let src = [[0.0_f64,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]];
+    let mut rows = [[0.0_f64; 9]; 8];
+    for i in 0..4 {
+        let [x,y] = src[i]; let [u,v] = corners[i].map(f64::from);
+        rows[2*i] = [x,y,1.0,0.0,0.0,0.0,-u*x,-u*y,u];
+        rows[2*i+1] = [0.0,0.0,0.0,x,y,1.0,-v*x,-v*y,v];
+    }
+    for i in 0..8 {
+        let pivot = (i..8).max_by(|a,b| rows[*a][i].abs().total_cmp(&rows[*b][i].abs()))?;
+        if rows[pivot][i].abs() < 1e-12 { return None; }
+        rows.swap(i,pivot);
+        let scale = rows[i][i];
+        for j in i..9 { rows[i][j] /= scale; }
+        let row = rows[i];
+        for k in 0..8 { if k != i { let factor = rows[k][i]; for j in i..9 { rows[k][j] -= factor*row[j]; } } }
+    }
+    let h: [f32;8] = std::array::from_fn(|i| rows[i][8] as f32);
+    let [w,hgt] = size.map(|v| v as f32);
+    let m = [[h[0],h[1]*w/hgt,h[2]*w],[h[3]*hgt/w,h[4],h[5]*hgt],[h[6]/w,h[7]/hgt,1.0]];
+    matrix_inverse(m).map(|_| m)
+}
+
+#[cfg(test)]
+mod projective_tests {
+    use super::*;
+    #[test] fn projective_corners_and_inverse() {
+        let corners = [[0.1,0.2],[0.9,0.0],[0.8,0.8],[0.2,1.0]];
+        let size = [400,200];
+        let matrix = four_points_matrix(corners,size).unwrap();
+        let inverse = matrix_inverse(matrix).unwrap();
+        for (p,q) in [[0.0,0.0],[400.0,0.0],[400.0,200.0],[0.0,200.0]].into_iter().zip(corners) {
+            let mapped = matrix_point(matrix,p).unwrap();
+            assert!((mapped[0]-400.0*q[0]).abs()<0.001 && (mapped[1]-200.0*q[1]).abs()<0.001);
+            let original = matrix_point(inverse,mapped).unwrap();
+            assert!((original[0]-p[0]).abs()<0.001 && (original[1]-p[1]).abs()<0.001);
+        }
+        assert!(four_points_matrix([[0.0;2];4],size).is_none());
+    }
+}

@@ -1,3 +1,7 @@
+**CRAFT-COMPOSITOR-CORE-R81 source candidate (2026-12-12):** Deferred output Crop metadata, Writer preservation, and corrected Pan regression expectations. Cargo verification pending.
+
+**CRAFT-COMPOSITOR-CORE-R80 source candidate (2026-12-12):** First hybrid deferred coordinate renderer, projective 4Points, Solid and Gaussian Blur. Windows / Cargo verification pending. 
+
 **CORE-R79 source candidate (2026-12-12):** Particle Modify samples a raster and updates particle attributes; mass influences force acceleration.
 
 **CORE-R78 source candidate (2026-12-12):** Per-channel 3×3 spatial matrices in Packet, Transform and metadata-only Pan nodes; unchanged raster buffers and source coordinates.

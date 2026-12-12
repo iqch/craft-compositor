@@ -1,4 +1,4 @@
-use composition_core::{merge_pixel, CurveMode, Node, NodeOp, ParticleDensity, ParticleEmitterSource, ParticleRenderMode, ParticleAttribute, ParticleSampleChannel, ParticleModifyOperation, Pixel, PolyData};
+use composition_core::{merge_pixel, MergeOperation, CurveMode, Node, NodeOp, ParticleDensity, ParticleEmitterSource, ParticleRenderMode, ParticleAttribute, ParticleSampleChannel, ParticleModifyOperation, Pixel, PolyData};
 use composition_node_api::{Channel, Packet, Particle, ParticleSystem, Raster, RasterFormat, RasterInfo, Region, RenderRequest, UpstreamRequests, PARTICLES_CHANNEL, RASTER_CHANNEL};
 use std::sync::Arc;
 use rayon::prelude::*;
@@ -555,19 +555,32 @@ fn raster_at(raster: &Raster, region: Region) -> Vec<Pixel> {
 fn render(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequests) -> Result<Packet, String> {
     let NodeOp::ParticleRender { mode, size_scale, velocity_scale, circle_falloff, streak_falloff, streak_center, operation, apply_to_input, .. } = &node.op else { unreachable!() };
     let particle_request = RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request };
-    let particle_data = upstream.input(0, particle_request)?;
-    let raster_input = if node.inputs.get(1).copied().flatten().is_some() { Some(upstream.input(1, request)?) } else { None };
-    let independent_raster = raster_input.as_deref().and_then(|packet| packet.raster(RASTER_CHANNEL).or_else(|_| packet.raster("RGBA")).ok()).is_some();
-    let need_primary_raster = *apply_to_input && !independent_raster && (particle_data.raster(RASTER_CHANNEL).is_ok() || particle_data.raster("RGBA").is_ok());
-    let particle_input = if need_primary_raster && request.region != particle_request.region { upstream.input(0, request)? } else { particle_data };
+    let particle_input = upstream.input(0, particle_request)?;
     let system = particle_input.particles().ok_or("ParticleRender requires a particles channel")?;
-    let base = if *apply_to_input { raster_input.as_deref().and_then(|input| input.raster(RASTER_CHANNEL).or_else(|_| input.raster("RGBA")).ok())
-        .or_else(|| particle_input.raster(RASTER_CHANNEL).or_else(|_| particle_input.raster("RGBA")).ok()) } else { None };
     let foreground = render_particles(&system.particles, system.transform, request.region, *mode, *size_scale, *velocity_scale, ParticleFalloff { circle: *circle_falloff, streak: *streak_falloff, center: *streak_center }, true)?;
+    let wanted = if !*apply_to_input { None } else if *operation != MergeOperation::Over { Some(request.region) } else {
+        let mut bounds: Option<[u32;4]> = None;
+        for (i,pixel) in foreground.iter().enumerate() {
+            if pixel.rgba[3] >= 1.0 { continue; }
+            let x=request.region.x + (i % request.region.width as usize) as u32;
+            let y=request.region.y + (i / request.region.width as usize) as u32;
+            bounds=Some(match bounds { Some(b)=>[b[0].min(x),b[1].min(y),b[2].max(x+1),b[3].max(y+1)],None=>[x,y,x+1,y+1] });
+        }
+        bounds.map(|b|Region{x:b[0],y:b[1],width:b[2]-b[0],height:b[3]-b[1]})
+    };
+    let mut raster_input = None;
+    if let Some(region)=wanted {
+        let background_request=RenderRequest{region,..request};
+        if node.inputs.get(1).copied().flatten().is_some() {
+            raster_input=Some(upstream.input_image(1,background_request)?);
+        }
+        if !raster_input.as_ref().is_some_and(|p|p.raster(RASTER_CHANNEL).is_ok() || p.raster("RGBA").is_ok()) && (particle_input.raster(RASTER_CHANNEL).is_ok() || particle_input.raster("RGBA").is_ok()) {
+            raster_input=Some(upstream.input_image(0,background_request)?);
+        }
+    }
+    let base=raster_input.as_deref().and_then(|p|p.raster(RASTER_CHANNEL).or_else(|_|p.raster("RGBA")).ok());
     let pixels = if let Some(raster) = base {
         let mut pixels = raster_at(raster, request.region);
-        // Every output pixel is independent; the raster's premultiplied
-        // color is combined with the particles using ordinary node blending.
         pixels.par_iter_mut().zip(foreground.par_iter()).for_each(|(background, particle)| *background = merge_pixel(*particle, *background, *operation, 1.0));
         pixels
     } else { foreground };

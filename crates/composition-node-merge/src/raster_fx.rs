@@ -45,6 +45,7 @@ fn alpha_pixel(pixel: Pixel, mode: AlphaMultiplyMode) -> Pixel {
     Pixel { rgba }
 }
 
+#[cfg(test)]
 fn solve_homography(dst: [[f32; 2]; 4]) -> Option<[f64; 8]> {
     let src = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let mut rows = [[0.0_f64; 9]; 8];
@@ -69,6 +70,7 @@ fn solve_homography(dst: [[f32; 2]; 4]) -> Option<[f64; 8]> {
     Some(std::array::from_fn(|i| rows[i][8]))
 }
 
+#[cfg(test)]
 fn mapped_homography(h: [f64; 8], uv: [f32; 2], dimensions: [u32; 2]) -> Option<[f32; 2]> {
     let (x, y) = (uv[0] as f64, uv[1] as f64);
     let denominator = h[6]*x + h[7]*y + 1.0;
@@ -174,7 +176,22 @@ impl NodeKernel for RasterFxKernel {
         let format = input_format(upstream, 0)?.ok_or_else(|| format!("Raster FX node {} requires a raster source", node.id))?;
         let dimensions = format.dimensions.unwrap_or([request.canvas.0, request.canvas.1]);
         request.region.validate((dimensions[0], dimensions[1]))?;
-        let needs_full = matches!(node.op, NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. });
+        if let NodeOp::FourPoints { corners, corner_names } = &node.op {
+            let source = upstream.input(0, request)?;
+            let mapped = std::array::from_fn(|i| {
+                let name = &corner_names[i];
+                if name.is_empty() { return corners[i]; }
+                source.point(name).and_then(|point| composition_core::matrix_point(source.channel_transform(name)?, point))
+                    .map(|p| [p[0]/dimensions[0] as f32,p[1]/dimensions[1] as f32])
+                    .filter(|p| p.iter().all(|v| v.is_finite() && v.abs()<=64.0)).unwrap_or(corners[i])
+            });
+            let matrix = composition_core::four_points_matrix(mapped, dimensions).ok_or("4Points requires a non-degenerate quadrilateral")?;
+            let mut result = (*source).clone();
+            let name = if source.channel(RASTER_CHANNEL).is_some() { RASTER_CHANNEL } else { "RGBA" };
+            result.append_channel_transform(name,matrix)?;
+            return Ok(result);
+        }
+        let needs_full = matches!(node.op, NodeOp::Symmetry { .. });
         let region = if needs_full { Region { x: 0, y: 0, width: dimensions[0], height: dimensions[1] } }
             else if let NodeOp::Flip { horizontal, vertical } = &node.op {
                 Region {
@@ -188,10 +205,6 @@ impl NodeKernel for RasterFxKernel {
         let raster = source.channel(RASTER_CHANNEL).or_else(|| source.channel("RGBA")).and_then(|v| if let Channel::Raster(r) = v { Some(r) } else { None }).ok_or("Raster FX input has no raster channel")?;
         let info = source.raster_info();
         let crop = info.and_then(|i| i.crop_bounds);
-        let mapped_corners = if let NodeOp::FourPoints { corners, corner_names } = &node.op {
-            Some(std::array::from_fn(|i| resolved_point(&source, &corner_names[i], corners[i], [1.0 / dimensions[0] as f32, 1.0 / dimensions[1] as f32], 64.0)))
-        } else { None };
-        let homography = mapped_corners.map(|corners| solve_homography(corners).ok_or("4Points requires a non-degenerate quadrilateral")).transpose()?;
         let symmetry_points = if let NodeOp::Symmetry { center, center_name, axis, axis_name, .. } = &node.op {
             Some((resolved_point(&source, center_name, *center, [1.0 / dimensions[0] as f32, 1.0 / dimensions[1] as f32], 64.0), resolved_point(&source, axis_name, *axis, [1.0 / dimensions[0] as f32, 1.0 / dimensions[1] as f32], 64.0)))
         } else { None };
@@ -202,7 +215,6 @@ impl NodeKernel for RasterFxKernel {
         let mut pixels = Vec::with_capacity(count);
         for y in request.region.y..request.region.y+request.region.height {
             for x in request.region.x..request.region.x+request.region.width {
-                let uv = [(x as f32+0.5)/dimensions[0] as f32, (y as f32+0.5)/dimensions[1] as f32];
                 let at = [x as f32+0.5, y as f32+0.5];
                 let transformed = match &node.op {
                     NodeOp::Flip { horizontal, vertical } => {
@@ -210,7 +222,6 @@ impl NodeKernel for RasterFxKernel {
                         let sy = if *vertical { dimensions[1]-1-y } else { y };
                         sample(Some(raster), sx, sy, crop)
                     }
-                    NodeOp::FourPoints { .. } => mapped_homography(homography.expect("computed"), uv, dimensions).map(|p| bilinear(raster, p, crop)).unwrap_or(Pixel { rgba: [0.0; 4] }),
                     NodeOp::Symmetry { mode, sides, sway, source_left, .. } => {
                         let (center, axis) = symmetry_points.expect("resolved Symmetry points");
                         let pt = symmetry_point(at, dimensions, center, axis, *mode, *sides, *sway, *source_left);

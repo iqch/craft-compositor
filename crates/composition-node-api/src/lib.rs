@@ -574,6 +574,7 @@ pub fn upsert_size_channel(packet: &mut Packet, size: [u32; 2]) -> Result<(), St
 
 pub trait UpstreamRequests {
     fn input(&self, slot: usize, request: RenderRequest) -> Result<Arc<Packet>, String>;
+    fn input_image(&self, slot: usize, request: RenderRequest) -> Result<Arc<Packet>, String> { self.input(slot,request) }
     fn input_curve_data(&self, slot: usize, request: RenderRequest) -> Result<Arc<Packet>, String> { self.input(slot, RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..request }) }
     fn external(&self, node: NodeId, request: RenderRequest) -> Result<Option<Arc<Packet>>, String>;
     /// Metadata-only path, avoiding raster ROI/blocking when Curves output is requested.
