@@ -724,7 +724,7 @@ impl PacketExecutor {
             descriptions = instance.outputs.iter().map(|port| raster_output(&port.name, format.clone())).collect();
         } else if matches!(&instance.op, NodeOp::Container { .. }) {
             descriptions = instance.outputs.iter().map(|port| raster_output(&port.name, RasterFormat::rgba32f(Some([self.prepared.render.width, self.prepared.render.height])))).collect();
-        } else if matches!(&instance.op, NodeOp::Write { .. } | NodeOp::Output | NodeOp::ContainerOutput { .. } | NodeOp::Placeholder { .. } | NodeOp::Displace { .. } | NodeOp::Exposure { .. } | NodeOp::Invert | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. }) {
+        } else if matches!(&instance.op, NodeOp::Write { .. } | NodeOp::Output | NodeOp::ContainerOutput { .. } | NodeOp::Placeholder { .. } | NodeOp::Displace { .. } | NodeOp::Exposure { .. } | NodeOp::Invert | NodeOp::Pan { .. } | NodeOp::Transform { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. }) {
             let mut upstream_raster = None;
             if let Some(source) = instance.inputs.first().and_then(|value| *value) {
                 let upstream_output = instance.input_outputs.first().copied().unwrap_or(0);
@@ -1058,9 +1058,9 @@ impl PacketExecutor {
                 for (name, channel) in fallback.channels() {
                     if name == DIRTY_CHANNEL { continue; }
                     if matches!(channel, Channel::Raster(_) | Channel::RasterInfo(_)) {
-                        combined.upsert(name.clone(), channel.clone())?;
+                        combined.copy_channel_from(name, &fallback, name)?;
                     } else if combined.channel(name).is_none() {
-                        combined.insert(name.clone(), channel.clone())?;
+                        combined.copy_channel_from(name, &fallback, name)?;
                     }
                 }
                 Arc::new(combined)
@@ -2084,7 +2084,7 @@ mod node_contract_tests {
         options.height = 48;
         let source = graph.add(source,"Source").unwrap();
         transparent_raster_input(&mut graph, source, 48, 48);
-        let pan = graph.add(NodeOp::Pan { zoom_origin: [0.0,0.0], zoom: 1.0, zoom_neutral: 0.0, move_by: [3.0,5.0] }, "Pan").unwrap();
+        let pan = graph.add(NodeOp::Pan { zoom_origin: [0.0,0.0], zoom: 1.0, zoom_neutral: 0.0, move_by: [3.0,5.0], targets: composition_core::TransformTargets::default() }, "Pan").unwrap();
         graph.connect(source,pan,0).unwrap();
         let mut render = NodeOp::poly_curve_default();
         let NodeOp::PolyCurve { curve_source, options, stroke_enabled, .. } = &mut render else { unreachable!() };
@@ -2096,10 +2096,11 @@ mod node_contract_tests {
         let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(render,48,48)).unwrap());
         let executor = PacketExecutor::new(prepared,Arc::new(RegionSourceAdapter { source: Arc::new(super::super::FrameSources::default()) })).unwrap();
         let data = executor.request_data_frame(pan,0,1).unwrap();
-        assert!(matches!(data.channel("curve"),Some(Channel::Curve(c)) if c.name == "source geometry" && c.vertices[0].point == [11.0,13.0]));
+        assert!(matches!(data.channel("curve"),Some(Channel::Curve(c)) if c.name == "source geometry" && c.vertices[0].point == [4.0,4.0]));
+        assert_eq!(data.channel_transform("curve").unwrap()[0][2],3.0);
         assert!(matches!(data.channel("spline.opacity"),Some(Channel::Spline(_))));
         let packet = executor.request_native_frame(render,0,1,Region { x:0,y:0,width:48,height:48 }).unwrap();
-        assert!(matches!(packet.channel("curve"),Some(Channel::Curve(c)) if c.name == "source geometry" && c.vertices[0].point == [11.0,13.0]));
+        assert!(matches!(packet.channel("curve"),Some(Channel::Curve(c)) if c.name == "source geometry" && c.vertices[0].point == [4.0,4.0]));
         assert!(matches!(packet.channel("spline.width"),Some(Channel::Spline(_))));
         assert!(executor.output_descriptions(render).unwrap()[0].channels.iter().any(|channel| channel.contract == ChannelContract::Spline));
         assert!(packet.raster(RASTER_CHANNEL).unwrap().pixels.iter().any(|pixel| pixel.rgba[3] > 0.5));

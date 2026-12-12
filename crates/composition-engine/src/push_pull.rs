@@ -116,8 +116,9 @@ pub(super) fn subset(parts: &[Arc<Packet>], target: Region) -> Option<Packet> {
             }
             if filled.iter().any(|value| !*value) { return None; }
             result.insert(name.clone(), Channel::Raster(Raster::new(target, samples).ok()?)).ok()?;
+            result.copy_transform_from(name, prototype, name).ok()?;
         } else if name != composition_node_api::DIRTY_CHANNEL {
-            result.insert(name.clone(), channel.clone()).ok()?;
+            result.copy_channel_from(name, prototype, name).ok()?;
         }
     }
     Some(result)

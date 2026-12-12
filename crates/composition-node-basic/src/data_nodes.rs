@@ -19,8 +19,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
             let mut output = Packet::new();
             for (name, channel) in input.channels() {
                 if !excluded.iter().any(|blocked| blocked == name) {
-                    output.insert(name.clone(), channel.clone())?;
-                    if let Some(origin) = input.channel_origin(name) { output.set_channel_origin(name, origin.clone())?; }
+                    output.copy_channel_from(name, &input, name)?;
                 }
             }
             Ok(output)
@@ -34,12 +33,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
                     let target = if output.channel(name).is_some_and(|previous| channel_type(previous) != channel_type(channel)) {
                         format!("{name}::{}", channel_type(channel))
                     } else { name.clone() };
-                    output.upsert(&target, channel.clone())?;
-                    if let Some(origin) = input.channel_origin(name) {
-                        output.set_channel_origin(&target, origin.clone())?;
-                    } else {
-                        output.clear_channel_origin(&target);
-                    }
+                    output.copy_channel_from(&target, &input, name)?;
                 }
             }
             Ok(output)

@@ -61,7 +61,7 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
                     _ => Err(format!("Pull source '{source}' refers to multiple enabled Push nodes")),
                 }
             },
-            NodeOp::Invert | NodeOp::Exposure { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Displace { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
+            NodeOp::Invert | NodeOp::Exposure { .. } | NodeOp::Pan { .. } | NodeOp::Transform { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Displace { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("node {node_id} has no input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } => node.inputs.first().copied().flatten().or_else(|| node.inputs.get(1).copied().flatten()).ok_or_else(|| format!("ChannelMath {node_id} has neither A nor B input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::Merge { operation: composition_core::MergeOperation::Transient, .. } => node.inputs.first().copied().flatten().ok_or_else(|| format!("Merge {node_id} Transient has no input A")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
             NodeOp::Merge { format_source, swap, .. } => node.inputs.get(format_source.input_index() ^ (*swap as usize)).copied().flatten().ok_or_else(|| format!("Merge {node_id} has no selected format source input")).and_then(|upstream| node_output_size(graph, upstream, describe_reader, project, frame, context, seen)),
@@ -681,7 +681,7 @@ mod tests {
         pixels.save(&filename).unwrap();
         let mut graph = Graph::new();
         let reader = graph.add(NodeOp::Read { filename: filename.to_string_lossy().into_owned(), first_frame: 1, last_frame: 1, before: BoundaryMode::Hold, after: BoundaryMode::Hold }, "Read").unwrap();
-        let pan = graph.add(NodeOp::Pan { zoom_origin: [0.0, 0.0], zoom: 1.0, zoom_neutral: 1.0, move_by: [1.0, 0.0] }, "Pan").unwrap();
+        let pan = graph.add(NodeOp::Pan { zoom_origin: [0.0, 0.0], zoom: 1.0, zoom_neutral: 1.0, move_by: [1.0, 0.0], targets: composition_core::TransformTargets::default() }, "Pan").unwrap();
         let viewer = graph.add(NodeOp::Viewer, "Viewer").unwrap();
         graph.connect(reader, pan, 0).unwrap();
         graph.connect(pan, viewer, 0).unwrap();
@@ -691,20 +691,18 @@ mod tests {
         let full = executor.request_native_frame(pan, 0, 1, Region { x: 0, y: 0, width: 3, height: 2 }).unwrap();
         let info = full.raster_info().unwrap();
         assert_eq!(info.format.dimensions, Some([3, 2]));
-        assert_eq!(info.crop_bounds, Some([1, 0, 3, 2]));
+        assert_eq!(info.crop_bounds, None);
+        assert_eq!(full.channel_transform(RASTER_CHANNEL).unwrap()[0][2], 1.0);
         let raster = full.raster(RASTER_CHANNEL).unwrap();
-        assert_eq!(raster.pixels.iter().map(|pixel| pixel.rgba).collect::<Vec<_>>(), vec![[0.0; 4], [1.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]]);
-
+        assert_eq!(raster.pixels[0].rgba, [1.0, 0.0, 0.0, 1.0]);
         let (image, area) = display_with_area(executor.as_ref(), &graph, viewer, 1, prepared.as_ref()).unwrap();
-        assert_eq!(area, [1, 0, 3, 2]);
-        assert_eq!((image.width, image.height), (2, 2));
-        assert_eq!(image.pixels.iter().map(|pixel| pixel.rgba).collect::<Vec<_>>(), vec![[1.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4], [0.0; 4]]);
-
+        assert_eq!(area, [0, 0, 3, 2]);
+        assert_eq!((image.width, image.height), (3, 2));
+        assert_eq!(image.pixels[0].rgba, [1.0, 0.0, 0.0, 1.0]);
         let packet = executor.request_native_frame(pan, 0, 1, Region { x: 1, y: 0, width: 1, height: 1 }).unwrap();
         assert_eq!(packet.raster(RASTER_CHANNEL).unwrap().pixels.len(), 1);
-        assert_eq!(packet.raster(RASTER_CHANNEL).unwrap().pixels[0].rgba, raster.pixels[1].rgba);
         assert_eq!(packet.raster_info().unwrap().format.dimensions, Some([3, 2]));
-        assert_eq!(packet.raster_info().unwrap().crop_bounds, Some(area));
+        assert_eq!(packet.channel_transform(RASTER_CHANNEL).unwrap()[0][2], 1.0);
         std::fs::remove_file(filename).unwrap();
     }
 

@@ -1,3 +1,5 @@
+**CORE-R78 source candidate (2026-12-12):** Per-channel 3×3 spatial matrices in Packet, Transform and metadata-only Pan nodes; unchanged raster buffers and source coordinates.
+
 # Craft Compositor — shared engine and independent CLI client
 
 **Current feature baseline: CORE-R77 (adjustable velocity-stroke particle anchor and asymmetric end falloff, variable width with antialiasing; source candidate; 2026-12-11).** Craft Compositor is a GUI-independent Rust rendering library workspace **and** hosts its own separate command-line/HTTP client package, `craft-compositor-cli`. The CLI binary is `craft-compositor_cli.exe`; it is a peer client of the libraries, not a part of `composecraft-runtime` and not a service called by ComposeCraft or AniCraft.

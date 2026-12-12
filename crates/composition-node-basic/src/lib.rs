@@ -54,7 +54,7 @@ fn copy_metadata_from(source: &Packet, target: &mut Packet) -> Result<(), String
             continue;
         }
         if target.channel(name).is_none() {
-            target.insert(name.clone(), value.clone())?;
+            target.copy_channel_from(name, source, name)?;
         }
     }
     Ok(())

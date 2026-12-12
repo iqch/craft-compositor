@@ -5,7 +5,7 @@ use composition_node_api::{NodeKernel, OutputDescription, RasterFormat, raster_o
 use composition_core::Node;
 use composition_node_io::{ReadKernel, ExternalSourceKernel, CurveSelectKernel, ViewerKernel, WriteKernel};
 use composition_node_basic::BasicKernel;
-use composition_node_pan::PanKernel;
+use composition_node_pan::{PanKernel, TransformKernel};
 use composition_node_grade::GradeKernel;
 use composition_node_color_correct::ColorCorrectKernel;
 use composition_node_merge::{ChannelMathKernel, MergeKernel, RasterMixKernel, RasterFxKernel};
@@ -53,6 +53,7 @@ impl NodeRegistry {
         registry.register("push", Arc::clone(&temporal));
         registry.register("pull", temporal);
         registry.register("pan", Arc::new(PanKernel));
+        registry.register("transform", Arc::new(TransformKernel));
         registry.register("viewer", Arc::new(ViewerKernel));
         registry.register("write", Arc::new(WriteKernel));
         registry.register("output", Arc::new(WriteKernel));
@@ -104,6 +105,7 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::Displace { .. } => "displace",
         NodeOp::Fit { .. } => "fit",
         NodeOp::Pan { .. } => "pan",
+        NodeOp::Transform { .. } => "transform",
         NodeOp::Crop { .. } => "crop",
         NodeOp::Shape { .. } => "shape",
         NodeOp::Ramp { .. } => "ramp",

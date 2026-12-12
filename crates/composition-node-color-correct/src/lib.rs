@@ -37,9 +37,11 @@ impl NodeKernel for ColorCorrectKernel {
         }).collect();
         let mut result = Packet::new();
         result.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
-        for (channel_name, channel) in incoming.channels() {
+        let raster_name = if incoming.channel(RASTER_CHANNEL).is_some() { RASTER_CHANNEL } else { "RGBA" };
+        result.copy_transform_from(RASTER_CHANNEL, &incoming, raster_name)?;
+        for channel_name in incoming.channels().keys() {
             if channel_name != RASTER_CHANNEL && channel_name != "RGBA" && channel_name != DIRTY_CHANNEL {
-                result.insert(channel_name.clone(), channel.clone())?;
+                result.copy_channel_from(channel_name, &incoming, channel_name)?;
             }
         }
         Ok(result)

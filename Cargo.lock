@@ -494,7 +494,7 @@ dependencies = [
 [[package]]
 name = "craft-patterns"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-patterns.git?branch=main#a8e13be6c1928e68bde43ca48b2f4682ee696ff7"
+source = "git+https://github.com/iqch/craft-patterns.git?branch=main#a625ec027fc3133411cca71fb9ef2945ef501f2b"
 
 [[package]]
 name = "craft-platform"

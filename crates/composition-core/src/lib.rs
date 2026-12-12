@@ -24,6 +24,8 @@ mod binding;
 pub use binding::{AnimSpline, CurveExtrapolation, bindable, context_value, coerce_parameter};
 mod raster;
 mod onscreen;
+mod spatial;
+pub use spatial::{TransformTargets, Matrix3, matrix_multiply, matrix_from_basis, pan_matrix, transform_drag, TransformDragMode};
 mod color_ops;
 mod drawing;
 mod patterns;
@@ -114,6 +116,8 @@ pub enum SymmetryMode { #[default] Mirror, Central }
 fn default_shuffle() -> String { "RGBA".into() }
 fn default_push_max_frames() -> usize { 8 }
 fn default_pull_offset() -> u32 { 1 }
+fn default_transform_basis() -> [[f32; 2]; 3] { [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]] }
+fn default_transform_pivot() -> [f32; 2] { [0.5, 0.5] }
 fn default_four_points() -> [[f32; 2]; 4] { [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] }
 fn valid_point_selector(name: &str) -> bool {
     name.len() <= 256 && name.trim() == name && !name.chars().any(char::is_control)
@@ -222,7 +226,8 @@ pub enum NodeOp {
     PolyCurve { curve: PolyData, #[serde(default)] extra_curves: Vec<PolyCurveLayer>, #[serde(default = "default_enabled")] primary_enabled: bool, #[serde(default)] primary_file_path: String, #[serde(default)] primary_file: Option<craft_nurbs::CurveFile>, #[serde(default = "default_polycurve_blend")] primary_blend: MergeOperation, #[serde(default)] curve_source: CurveSource, #[serde(default = "default_enabled")] fill_enabled: bool, #[serde(default = "default_enabled")] stroke_enabled: bool, fill: [f32; 4], stroke: [f32; 4], stroke_width: f32, join: StrokeJoin, #[serde(default)] cap: StrokeCap, #[serde(default = "default_enabled")] adaptive_sampling: bool, #[serde(default = "default_curve_segment_length_px")] max_segment_length_px: f64, #[serde(default = "default_curve_deviation_px")] max_deviation_px: f64, #[serde(flatten)] options: GeneratorOptions },
     CurveRegion { rgba: [f32; 4], feather: Profile, #[serde(flatten)] options: GeneratorOptions },
     SdfMeta { inputs: usize, weights: Vec<f64>, radius: f64, threshold: f64, detail: u16, #[serde(flatten)] options: GeneratorOptions },
-    Pan { #[serde(default)] zoom_origin: [f32; 2], #[serde(default)] zoom: f32, #[serde(default)] zoom_neutral: f32, #[serde(default, rename = "move")] move_by: [f32; 2] },
+    Pan { #[serde(default)] zoom_origin: [f32; 2], #[serde(default)] zoom: f32, #[serde(default)] zoom_neutral: f32, #[serde(default, rename = "move")] move_by: [f32; 2], #[serde(default)] targets: TransformTargets },
+    Transform { #[serde(default = "default_transform_basis")] basis: [[f32; 2]; 3], #[serde(default = "default_transform_pivot")] rotate_pivot: [f32; 2], #[serde(default = "default_transform_pivot")] scale_pivot: [f32; 2], #[serde(default)] targets: TransformTargets },
     ParticleEmit { source: ParticleEmitterSource, source_name: String, #[serde(default)] system_name: String, rate: u32, seed: u64, speed: f32, direction: f32, spread: f32, lifetime: f32, size: f32, acceleration: [f32; 2], color: [f32; 4], transform: [[f32; 3]; 3], region: [u32; 4], density: ParticleDensity },
     ParticleSimulate { time_step: f32, substeps: u32, acceleration: [f32; 2] },
     DataFilter { #[serde(default)] excluded: Vec<String> },
@@ -407,8 +412,10 @@ impl NodeOp {
     }
 
     pub fn pan_default() -> Self {
-        Self::Pan { zoom_origin: [0.0, 0.0], zoom: 1.0, zoom_neutral: 1.0, move_by: [0.0, 0.0] }
+        Self::Pan { zoom_origin: [0.0, 0.0], zoom: 1.0, zoom_neutral: 1.0, move_by: [0.0, 0.0], targets: TransformTargets::default() }
     }
+
+    pub fn transform_default() -> Self { Self::Transform { basis: default_transform_basis(), rotate_pivot: default_transform_pivot(), scale_pivot: default_transform_pivot(), targets: TransformTargets::default() } }
 
     pub fn onscreen_controls(&self) -> Vec<OnscreenControl> {
         match self {
@@ -428,6 +435,7 @@ impl NodeOp {
                 parameter: parameter.into(), label: (*label).into(), kind: OnscreenControlKind::Point,
                 default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Circle, layer: OnscreenGizmoLayer::Above }),
             }).collect(),
+            Self::Transform { .. } => ["Point 0", "Point X1", "Point Y2", "Rotate pivot", "Scale pivot"].iter().zip(["point_0", "point_1", "point_2", "rotate_pivot", "scale_pivot"]).map(|(label, parameter)| OnscreenControl { parameter: parameter.into(), label: (*label).into(), kind: OnscreenControlKind::Point, default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Crosshair, layer: OnscreenGizmoLayer::Above }) }).collect(),
             Self::Pan { .. } => vec![
                 OnscreenControl { parameter: "zoom_origin".into(), label: "Zoom Origin".into(), kind: OnscreenControlKind::Point, default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Crosshair, layer: OnscreenGizmoLayer::Above }) },
                 OnscreenControl { parameter: "move".into(), label: "Move".into(), kind: OnscreenControlKind::Point, default_position: None, gizmo: Some(OnscreenGizmo { shape: OnscreenGizmoShape::Crosshair, layer: OnscreenGizmoLayer::Above }) },
@@ -535,8 +543,11 @@ impl NodeOp {
             Self::Crop { x, y, width, height } if *x > 32768 || *y > 32768 || *width > 32768 || *height > 32768 => {
                 return Err(Error::Invalid("Crop coordinates and sizes must be within 0..32768".into()));
             }
-            Self::Pan { zoom_origin, zoom, zoom_neutral, move_by } => {
-                if !(-10.0..=10.0).contains(zoom) || ![0.0, 1.0].contains(zoom_neutral) || !zoom.is_finite() || zoom_origin.iter().chain(move_by.iter()).any(|value| !value.is_finite()) {
+            Self::Transform { basis, rotate_pivot, scale_pivot, targets } => {
+                if basis.iter().flatten().chain(rotate_pivot).chain(scale_pivot).any(|v| !v.is_finite() || v.abs() > 64.0) || !targets.valid() { return Err(Error::Invalid("Transform requires finite normalized controls and valid channel selection".into())); }
+            }
+            Self::Pan { zoom_origin, zoom, zoom_neutral, move_by, targets } => {
+                if !targets.valid() || !(-10.0..=10.0).contains(zoom) || ![0.0, 1.0].contains(zoom_neutral) || !zoom.is_finite() || zoom_origin.iter().chain(move_by.iter()).any(|value| !value.is_finite()) {
                     return Err(Error::Invalid("Pan requires finite coordinates, zoom within [-10, 10], and a supported zoom neutral".into()));
                 }
             }
@@ -940,7 +951,7 @@ impl Graph {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).ok_or_else(|| Error::Invalid("node ID overflow".into()))?;
         let mut outputs = default_output_ports();
-        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } | NodeOp::Push { .. } | NodeOp::Pull { .. }) {
+        if matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Transform { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } | NodeOp::Push { .. } | NodeOp::Pull { .. }) {
             outputs[0].name = "raster".into();
         }
         // Viewer is a terminal consumer, not a source of output ports.
@@ -981,7 +992,7 @@ impl Graph {
         if let NodeOp::Container { outputs, content, .. } = &op {
             node.outputs = Self::container_output_ports(content, *outputs);
         }
-        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } | NodeOp::Push { .. } | NodeOp::Pull { .. }) {
+        if !node.outputs.is_empty() && matches!(&op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::Write { .. } | NodeOp::Background { .. } | NodeOp::Checkerboard { .. } | NodeOp::Pattern { .. } | NodeOp::VectorField { .. } | NodeOp::Displace { .. } | NodeOp::Shape { .. } | NodeOp::Ramp { .. } | NodeOp::PolyCurve { .. } | NodeOp::Fit { .. } | NodeOp::Pan { .. } | NodeOp::Transform { .. } | NodeOp::Crop { .. } | NodeOp::Grade { .. } | NodeOp::ColorCorrect { .. } | NodeOp::Merge { .. } | NodeOp::ChannelMath { .. } | NodeOp::RasterMix { .. } | NodeOp::ChannelShuffle { .. } | NodeOp::AlphaMult { .. } | NodeOp::Flip { .. } | NodeOp::FourPoints { .. } | NodeOp::Symmetry { .. } | NodeOp::Line { .. } | NodeOp::Push { .. } | NodeOp::Pull { .. }) {
             node.outputs[0].name = "raster".into();
         }
         ensure_drawing_output(&op, &mut node.outputs);

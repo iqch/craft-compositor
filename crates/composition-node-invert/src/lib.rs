@@ -25,9 +25,11 @@ impl NodeKernel for InvertKernel {
         }).collect();
         let mut result = Packet::new();
         result.insert(RASTER_CHANNEL, Channel::Raster(Raster::new(request.region, pixels)?))?;
+        let spatial_raster = if incoming.channel(RASTER_CHANNEL).is_some() { RASTER_CHANNEL } else { "RGBA" };
+        result.copy_transform_from(RASTER_CHANNEL, &incoming, spatial_raster)?;
         for (name, channel) in incoming.channels() {
             if name != RASTER_CHANNEL && name != "RGBA" && name != DIRTY_CHANNEL {
-                result.insert(name.clone(), channel.clone())?;
+                result.copy_channel_from(name, &incoming, name)?;
             }
         }
         Ok(result)

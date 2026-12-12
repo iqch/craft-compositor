@@ -131,6 +131,16 @@ impl NodeKernel for CurveSelectKernel {
         let Some(Channel::NativeCurves(files)) = source.channel(NATIVE_CURVES_CHANNEL) else { return Err("CurveSelect needs native.curves input".into()); };
         let mut packet = Packet::new();
         packet.insert(NATIVE_CURVES_CHANNEL, Channel::NativeCurves(std::sync::Arc::new(composition_core::select_native_curves(files, excluded))))?;
+        if let Some(matrix) = source.channel_transform(NATIVE_CURVES_CHANNEL) { packet.set_channel_transform(NATIVE_CURVES_CHANNEL, matrix)?; }
+        let mut output_index = 0;
+        for (index, file) in files.iter().enumerate() {
+            let name = composition_core::native_curve_name(file);
+            if excluded.iter().any(|item| item == name) { continue; }
+            let old_key = if name.is_empty() { format!("#{index}") } else { name.to_owned() };
+            let new_key = if name.is_empty() { format!("#{output_index}") } else { name.to_owned() };
+            if let Some(matrix) = source.object_transform(NATIVE_CURVES_CHANNEL, &old_key) { packet.set_object_transform(NATIVE_CURVES_CHANNEL, &new_key, matrix)?; }
+            output_index += 1;
+        }
         Ok(packet)
     }
 }

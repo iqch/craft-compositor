@@ -17,6 +17,9 @@ pub const DIRTY_CHANNEL: &str = "dirty";
 pub const SIZE_CHANNEL: &str = "size";
 pub const RASTER_INFO_CHANNEL: &str = "raster info";
 
+pub use composition_core::{Matrix3, matrix_multiply};
+pub const IDENTITY_MATRIX: Matrix3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
 /// A timestamp for a change to one named output. The wall-clock timestamp
 /// records when the event occurred; revision breaks ties and handles clock
 /// corrections. The timestamp is Unix time in nanoseconds.
@@ -260,6 +263,8 @@ pub struct ChannelModification {
 #[derive(Clone, Debug, Default)]
 pub struct Packet {
     channels: BTreeMap<String, Channel>,
+    spatial_transforms: BTreeMap<String, Matrix3>,
+    object_transforms: BTreeMap<String, BTreeMap<String, Matrix3>>,
     origins: BTreeMap<String, ChannelOrigin>,
     modifications: BTreeMap<String, ChannelModification>,
     dirty_stamp: Option<DirtyStamp>,
@@ -289,6 +294,59 @@ impl Packet {
             _ => {},
         }
         self.channels.insert(name, channel);
+        Ok(())
+    }
+
+    pub fn channel_transform(&self, name: &str) -> Option<Matrix3> {
+        self.channels.contains_key(name).then(|| self.spatial_transforms.get(name).copied().unwrap_or(IDENTITY_MATRIX))
+    }
+
+    pub fn set_channel_transform(&mut self, name: &str, matrix: Matrix3) -> Result<(), String> {
+        if !self.channels.contains_key(name) { return Err(format!("unknown spatial channel: {name}")); }
+        if matrix.iter().flatten().any(|value| !value.is_finite()) { return Err("non-finite transform matrix".into()); }
+        if matrix == IDENTITY_MATRIX { self.spatial_transforms.remove(name); } else { self.spatial_transforms.insert(name.into(), matrix); }
+        Ok(())
+    }
+
+    pub fn append_channel_transform(&mut self, name: &str, operation: Matrix3) -> Result<(), String> {
+        let previous = self.channel_transform(name).ok_or_else(|| format!("unknown channel: {name}"))?;
+        self.set_channel_transform(name, matrix_multiply(operation, previous))
+    }
+
+    pub fn object_transform(&self, channel: &str, object: &str) -> Option<Matrix3> {
+        let base = self.channel_transform(channel)?;
+        Some(self.object_transforms.get(channel).and_then(|items| items.get(object)).copied().unwrap_or(base))
+    }
+
+    pub fn set_object_transform(&mut self, channel: &str, object: &str, matrix: Matrix3) -> Result<(), String> {
+        if !self.channels.contains_key(channel) { return Err(format!("unknown channel: {channel}")); }
+        if matrix.iter().flatten().any(|value| !value.is_finite()) { return Err("non-finite object transform".into()); }
+        self.object_transforms.entry(channel.into()).or_default().insert(object.into(), matrix);
+        Ok(())
+    }
+
+    pub fn append_object_transform(&mut self, channel: &str, object: &str, operation: Matrix3) -> Result<(), String> {
+        let previous = self.object_transform(channel, object).ok_or_else(|| format!("unknown channel: {channel}"))?;
+        let next = matrix_multiply(operation, previous);
+        if next.iter().flatten().any(|value| !value.is_finite()) { return Err("non-finite object transform".into()); }
+        self.object_transforms.entry(channel.into()).or_default().insert(object.into(), next);
+        Ok(())
+    }
+
+    pub fn copy_transform_from(&mut self, target: &str, upstream: &Packet, name: &str) -> Result<(), String> {
+        if let Some(matrix) = upstream.channel_transform(name) { self.set_channel_transform(target, matrix)?; }
+        if let Some(items) = upstream.object_transforms.get(name) { self.object_transforms.insert(target.into(), items.clone()); }
+        else { self.object_transforms.remove(target); }
+        Ok(())
+    }
+
+    pub fn copy_channel_from(&mut self, target: &str, upstream: &Packet, name: &str) -> Result<(), String> {
+        let channel = upstream.channel(name).ok_or_else(|| format!("unknown source channel: {name}"))?.clone();
+        self.upsert(target, channel)?;
+        self.copy_transform_from(target, upstream, name)?;
+        self.clear_channel_origin(target);
+        if let Some(origin) = upstream.channel_origin(name) { self.set_channel_origin(target, origin.clone())?; }
+        if let Some(modification) = upstream.channel_last_modified(name) { self.set_channel_last_modified(target, modification.clone())?; }
         Ok(())
     }
 
@@ -336,6 +394,8 @@ impl Packet {
             if let Some(value) = previous { self.channels.insert(name, value); }
             return Err(error);
         }
+        self.spatial_transforms.remove(&name);
+        self.object_transforms.remove(&name);
         Ok(())
     }
 
@@ -361,6 +421,8 @@ impl Packet {
         for (name, channel) in upstream.channels() {
             if matches!(channel, Channel::Point(_) | Channel::PointRgba { .. } | Channel::Matrix(_) | Channel::Particles(_)) && !self.channels.contains_key(name) {
                 self.insert(name.clone(), channel.clone())?;
+                if let Some(matrix) = upstream.channel_transform(name) { self.set_channel_transform(name, matrix)?; }
+                if let Some(items) = upstream.object_transforms.get(name) { self.object_transforms.insert(name.clone(), items.clone()); }
                 if let Some(origin) = upstream.channel_origin(name) { self.set_channel_origin(name, origin.clone())?; }
             }
         }
@@ -419,7 +481,7 @@ impl Packet {
         let mut changed = Vec::new();
         for (name, value) in &self.channels {
             if name == DIRTY_CHANNEL { continue; }
-            if !input.and_then(|packet| packet.channel(name)).is_some_and(|previous| value.same_data(previous)) {
+            if !input.and_then(|packet| packet.channel(name)).is_some_and(|previous| value.same_data(previous) && self.channel_transform(name) == input.and_then(|packet| packet.channel_transform(name)) && self.object_transforms.get(name) == input.and_then(|packet| packet.object_transforms.get(name))) {
                 changed.push(name.clone());
             }
         }
@@ -456,7 +518,7 @@ impl Packet {
                 Channel::Dirty(names) => names.iter().map(String::len).sum::<usize>(),
             };
             name.len().saturating_add(content)
-        }).sum::<usize>().saturating_add(self.origins.iter().map(|(name, _)| name.len() + std::mem::size_of::<ChannelOrigin>()).sum::<usize>()).saturating_add(self.modifications.len().saturating_mul(std::mem::size_of::<ChannelModification>()))
+        }).sum::<usize>().saturating_add(self.origins.iter().map(|(name, _)| name.len() + std::mem::size_of::<ChannelOrigin>()).sum::<usize>()).saturating_add(self.modifications.len().saturating_mul(std::mem::size_of::<ChannelModification>())).saturating_add(self.spatial_transforms.len().saturating_mul(std::mem::size_of::<Matrix3>() + 24)).saturating_add(self.object_transforms.values().map(|values| values.len().saturating_mul(std::mem::size_of::<Matrix3>() + 32)).sum::<usize>())
     }
 }
 

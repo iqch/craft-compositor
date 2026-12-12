@@ -13,7 +13,7 @@ pub mod io_pipeline;
 pub use composition_core::{ContextFields, ContextNode};
 
 // Keep a string literal here: the local publishing script parses this declaration before Cargo runs.
-pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R77";
+pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R78";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectSettings {
@@ -609,7 +609,7 @@ mod tests {
     fn remote_and_embedded_pan_merge_crop_share_native_pixels() {
         let mut script = template(8, 6).unwrap();
         let (mut prepared, boundary) = validate_script(&script).unwrap();
-        let pan = prepared.graph.add(NodeOp::Pan { zoom_origin: [0.0,0.0], zoom: 1.0, zoom_neutral: 1.0, move_by: [1.25,0.5] }, "Pan").unwrap();
+        let pan = prepared.graph.add(NodeOp::Pan { zoom_origin: [0.0,0.0], zoom: 1.0, zoom_neutral: 1.0, move_by: [1.25,0.5], targets: composition_core::TransformTargets::default() }, "Pan").unwrap();
         let background = prepared.graph.add(NodeOp::Background { rgba: [0.0,0.0,0.0,1.0], width: 5, height: 4 }, "Small B").unwrap();
         let merge = prepared.graph.add(NodeOp::merge_default(), "Merge").unwrap();
         let crop = prepared.graph.add(NodeOp::Crop { x: 1, y: 1, width: 3, height: 2 }, "Crop").unwrap();
