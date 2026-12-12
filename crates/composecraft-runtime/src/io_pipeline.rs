@@ -110,7 +110,7 @@ fn node_output_size(graph: &Graph, node_id: NodeId, describe_reader: &dyn Fn(Nod
                 }
                 result
             },
-            NodeOp::ParticleSimulate { .. } | NodeOp::Point { .. } | NodeOp::DataFilter { .. } => {
+            NodeOp::ParticleSimulate { .. } | NodeOp::ParticleModify { .. } | NodeOp::Point { .. } | NodeOp::DataFilter { .. } => {
                 if let Some(source) = node.inputs.first().copied().flatten() { node_output_size(graph, source, describe_reader, project, frame, context, seen) } else { Err("no raster input".into()) }
             },
             NodeOp::DataMerge { .. } => {

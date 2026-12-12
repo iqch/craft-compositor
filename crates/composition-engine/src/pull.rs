@@ -445,7 +445,7 @@ impl PacketExecutor {
                     scope = None;
                 }
             }
-            if self.prepared.graph.node(current).is_some_and(|entry| matches!(&entry.op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. })) { scope = None; }
+            if self.prepared.graph.node(current).is_some_and(|entry| matches!(&entry.op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. } | NodeOp::ParticleModify { .. })) { scope = None; }
             cache.invalidate_node(current, port, frame, scope);
             if let Some(index) = port { stamps.insert((current, index), stamp); }
             notifications.push(OutputDirty { node: current, output: port, frame, region: scope, revision, timestamp_unix_ns: stamp.timestamp_unix_ns });
@@ -622,7 +622,7 @@ impl PacketExecutor {
                     primary.channels.retain(|channel| channel.name != RASTER_CHANNEL && channel.name != composition_node_api::RASTER_INFO_CHANNEL);
                 }
             }
-        } else if matches!(&instance.op, NodeOp::Point { .. }) {
+        } else if matches!(&instance.op, NodeOp::Point { .. } | NodeOp::ParticleModify { .. }) {
             if let Some(source) = instance.inputs.first().and_then(|value| *value) {
                 let port = instance.input_outputs.first().copied().unwrap_or(0);
                 let upstream = self.output_descriptions(source)?;
@@ -1141,13 +1141,14 @@ impl PacketExecutor {
         }
         let request = if !instance.disabled && output == 1 && matches!(&instance.op, NodeOp::PolyCurve { .. } | NodeOp::SdfMeta { .. }) { RenderRequest { region: Region { x: 0, y: 0, width: 1, height: 1 }, canvas: (self.prepared.render.width, self.prepared.render.height), ..request } } else { request };
         let key = CacheKey { node, output, frame: request.frame, region: request.region, canvas: request.canvas };
-        let particle_data_key = matches!(&instance.op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. }).then(|| CacheKey { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..key });
+        let particle_data_key = matches!(&instance.op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. } | NodeOp::ParticleModify { .. }).then(|| CacheKey { region: Region { x: 0, y: 0, width: 1, height: 1 }, ..key });
+        let flight_key = if matches!(&instance.op, NodeOp::ParticleModify { .. }) { particle_data_key.unwrap_or(key) } else { key };
         let flight = {
             let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
             if flights.len() >= DEFAULT_CACHE_ENTRIES { flights.retain(|_, value| value.strong_count() != 0); }
-            if let Some(existing) = flights.get(&key).and_then(Weak::upgrade) { existing } else {
+            if let Some(existing) = flights.get(&flight_key).and_then(Weak::upgrade) { existing } else {
                 let created = Arc::new(Mutex::new(()));
-                flights.insert(key, Arc::downgrade(&created));
+                flights.insert(flight_key, Arc::downgrade(&created));
                 created
             }
         };
@@ -2640,6 +2641,27 @@ mod temporal_contract_tests {
         assert_eq!(report.get(&(1, rendered)).unwrap().executions, 1);
         assert_eq!(executor.render_raster_frame(viewer, 0, 2, region, false).unwrap().0.len(), 12);
         assert_eq!(executor.node_diagnostics().get(&(2, push)).unwrap().executions, 1);
+    }
+
+    #[test]
+    fn particle_modifier_uses_full_sample_raster_across_stripes() {
+        use composition_core::{ParticleAttribute, ParticleModifyOperation, ParticleSampleChannel};
+        let mut graph = Graph::new();
+        let point = graph.add(NodeOp::Point { points: vec![composition_core::NamedPoint { name: "test".into(), position: [1.5, 3.5], rgba: [1.0; 4] }] }, "Point").unwrap();
+        let emitter = graph.add(NodeOp::particle_emit_default(), "Emit").unwrap();
+        let field = graph.add(NodeOp::Background { rgba: [0.5, 0.0, 0.0, 1.0], width: 4, height: 4 }, "Field").unwrap();
+        let modify = graph.add(NodeOp::ParticleModify { activate: true, attribute: ParticleAttribute::Mass, channel: ParticleSampleChannel::Red, scale: 4.0, operation: ParticleModifyOperation::Replace }, "Modify").unwrap();
+        graph.connect(point, emitter, 0).unwrap();
+        graph.connect(emitter, modify, 0).unwrap();
+        graph.connect(field, modify, 1).unwrap();
+        let prepared = Arc::new(PreparedGraph::new(graph, RenderSettings::for_output(modify, 4, 4)).unwrap());
+        let runtime = PacketExecutor::new(prepared, Arc::new(composition_node_api::EmptySource)).unwrap().with_node_diagnostics(true);
+        let first = runtime.request_frame(modify, 0, 1, Region { x: 0, y: 0, width: 4, height: 1 }).unwrap();
+        let second = runtime.request_frame(modify, 0, 1, Region { x: 0, y: 3, width: 4, height: 1 }).unwrap();
+        assert!(!first.particles().unwrap().particles.is_empty());
+        assert!(first.particles().unwrap().particles.iter().all(|p| p.mass == 2.0));
+        assert_eq!(first.particles(), second.particles());
+        assert_eq!(runtime.node_diagnostics().get(&(1, modify)).unwrap().executions, 1);
     }
 
     #[test]

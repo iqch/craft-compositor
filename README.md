@@ -1,3 +1,5 @@
+**CORE-R79 source candidate (2026-12-12):** Particle Modify samples a raster and updates particle attributes; mass influences force acceleration.
+
 **CORE-R78 source candidate (2026-12-12):** Per-channel 3×3 spatial matrices in Packet, Transform and metadata-only Pan nodes; unchanged raster buffers and source coordinates.
 
 # Craft Compositor — shared engine and independent CLI client

@@ -182,6 +182,18 @@ pub enum ParticleDensity { Alpha, Luminance }
 #[serde(rename_all = "snake_case")]
 pub enum ParticleRenderMode { Points, Circles, Streaks }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticleAttribute { Position, Velocity, Acceleration, Color, Mass, Size, Lifetime }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticleSampleChannel { Rgba, Red, Green, Blue, Alpha, Luminance }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticleModifyOperation { Add, Subtract, Multiply, Divide, Replace }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NamedPoint {
     pub name: String,
@@ -230,6 +242,7 @@ pub enum NodeOp {
     Transform { #[serde(default = "default_transform_basis")] basis: [[f32; 2]; 3], #[serde(default = "default_transform_pivot")] rotate_pivot: [f32; 2], #[serde(default = "default_transform_pivot")] scale_pivot: [f32; 2], #[serde(default)] targets: TransformTargets },
     ParticleEmit { source: ParticleEmitterSource, source_name: String, #[serde(default)] system_name: String, rate: u32, seed: u64, speed: f32, direction: f32, spread: f32, lifetime: f32, size: f32, acceleration: [f32; 2], color: [f32; 4], transform: [[f32; 3]; 3], region: [u32; 4], density: ParticleDensity },
     ParticleSimulate { time_step: f32, substeps: u32, acceleration: [f32; 2] },
+    ParticleModify { activate: bool, attribute: ParticleAttribute, channel: ParticleSampleChannel, scale: f32, operation: ParticleModifyOperation },
     DataFilter { #[serde(default)] excluded: Vec<String> },
     DataMerge { #[serde(default = "default_data_merge_inputs")] inputs: usize },
     Point { #[serde(default)] points: Vec<NamedPoint> },
@@ -319,6 +332,7 @@ impl NodeOp {
         }
         if matches!(self, Self::ParticleEmit { .. }) { return match index { 0 => "Particle system / source".into(), 1 => "Geometry source (optional)".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::ParticleRender { .. }) { return match index { 0 => "Particles / source".into(), 1 => "Background raster (optional)".into(), _ => format!("Input {}", index + 1) }; }
+        if matches!(self, Self::ParticleModify { .. }) { return match index { 0 => "Particles".into(), 1 => "Sample raster".into(), _ => format!("Input {}", index + 1) }; }
         if matches!(self, Self::ParticleSimulate { .. }) { return "Source".into(); }
         if matches!(self, Self::DataMerge { .. }) { return format!("Input {}", index + 1); }
         if matches!(self, Self::Push { .. }) { return match index { 0 => "Source".into(), 1 => "Fallback".into(), _ => format!("Input {}", index + 1) }; }
@@ -350,6 +364,7 @@ impl NodeOp {
 
     pub fn curve_select_default() -> Self { Self::CurveSelect { excluded: Vec::new() } }
     pub fn particle_emit_default() -> Self { Self::ParticleEmit { source: ParticleEmitterSource::Point, source_name: String::new(), system_name: String::new(), rate: 16, seed: 1, speed: 3.0, direction: 0.0, spread: std::f32::consts::FRAC_PI_4, lifetime: 48.0, size: 3.0, acceleration: [0.0, 0.0], color: [1.0, 1.0, 1.0, 1.0], transform: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], region: [0, 0, 64, 64], density: ParticleDensity::Alpha } }
+    pub fn particle_modify_default() -> Self { Self::ParticleModify { activate: true, attribute: ParticleAttribute::Velocity, channel: ParticleSampleChannel::Rgba, scale: 1.0, operation: ParticleModifyOperation::Add } }
     pub fn particle_simulate_default() -> Self { Self::ParticleSimulate { time_step: 1.0, substeps: 1, acceleration: [0.0, 0.0] } }
     pub fn data_filter_default() -> Self { Self::DataFilter { excluded: Vec::new() } }
     pub fn data_merge_default() -> Self { Self::DataMerge { inputs: 2 } }
@@ -452,7 +467,7 @@ impl NodeOp {
             Self::Background { .. } | Self::Checkerboard { .. } => 1,
             Self::ChannelMath { .. } | Self::RasterMix { .. } => 3,
             Self::DataMerge { inputs } => *inputs,
-            Self::ParticleEmit { .. } | Self::ParticleRender { .. } | Self::Push { .. } | Self::Displace { .. } | Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
+            Self::ParticleEmit { .. } | Self::ParticleModify { .. } | Self::ParticleRender { .. } | Self::Push { .. } | Self::Displace { .. } | Self::Fit { .. } | Self::Over | Self::Merge { .. } | Self::CurveRegion { .. } | Self::PolyCurve { .. } | Self::Grade { .. } | Self::ColorCorrect { .. } => 2,
             Self::Placeholder { inputs, .. } | Self::Container { inputs, .. } | Self::Ofx { inputs, .. } | Self::SdfMeta { inputs, .. } => *inputs,
             _ => 1,
         }
@@ -482,6 +497,7 @@ impl NodeOp {
             Self::ParticleEmit { source_name, system_name, rate, speed, direction, spread, lifetime, size, acceleration, color, transform, region, .. } => {
                 if source_name.len() > 1024 || system_name.len() > 1024 || system_name.chars().any(char::is_control) || *rate > 100_000 || !speed.is_finite() || !direction.is_finite() || !spread.is_finite() || *spread < 0.0 || *spread > std::f32::consts::TAU || !lifetime.is_finite() || *lifetime <= 0.0 || !size.is_finite() || *size < 0.0 || acceleration.iter().chain(color.iter()).chain(transform.iter().flatten()).any(|v| !v.is_finite()) || region[2] == 0 || region[3] == 0 || region[2] > 256 || region[3] > 256 { return Err(Error::Invalid("invalid particle emitter parameters".into())); }
             }
+            Self::ParticleModify { scale, .. } if !scale.is_finite() => return Err(Error::Invalid("invalid particle sample scale".into())),
             Self::ParticleSimulate { time_step, substeps, acceleration } => {
                 if !time_step.is_finite() || *time_step < 0.0 || *time_step > 1_000.0 || !(1..=128).contains(substeps) || acceleration.iter().any(|v| !v.is_finite()) { return Err(Error::Invalid("invalid particle simulation parameters".into())); }
             }
@@ -642,7 +658,7 @@ fn ensure_drawing_output(op: &NodeOp, outputs: &mut Vec<OutputPort>) {
         *outputs = vec![OutputPort { name: "data".into(), kind: OutputKind::Image }];
         return;
     }
-    if matches!(op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. }) {
+    if matches!(op, NodeOp::ParticleEmit { .. } | NodeOp::ParticleSimulate { .. } | NodeOp::ParticleModify { .. }) {
         *outputs = vec![OutputPort { name: "particles".into(), kind: OutputKind::Geometry }];
         return;
     }
@@ -1506,6 +1522,22 @@ impl std::error::Error for Error {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn particle_modify_graph_roundtrip() {
+        let mut graph = Graph::new();
+        let particles = graph.add(NodeOp::particle_emit_default(), "Particles").unwrap();
+        let raster = graph.add(NodeOp::Solid { rgba: [0.5; 4] }, "Raster").unwrap();
+        let modifier = graph.add(NodeOp::particle_modify_default(), "Modify").unwrap();
+        graph.connect(particles, modifier, 0).unwrap();
+        graph.connect(raster, modifier, 1).unwrap();
+        graph.validate().unwrap();
+        let loaded: Graph = serde_json::from_str(&serde_json::to_string(&graph).unwrap()).unwrap();
+        let node = loaded.node(modifier).unwrap();
+        assert_eq!(node.op, NodeOp::particle_modify_default());
+        assert_eq!(node.inputs, vec![Some(particles), Some(raster)]);
+        assert_eq!(node.outputs[0].kind, OutputKind::Geometry);
+    }
 
     #[test]
     fn particle_graph_roundtrip_and_ports() {

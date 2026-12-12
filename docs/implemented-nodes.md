@@ -8,7 +8,7 @@ This list is derived from the **current Rust `composition_core::NodeOp` enum**, 
 | Procedural/curve sources | `Pattern`, `VectorField`, `Shape`, `Ramp`, `PolyCurve`, `CurveRegion`, `SdfMeta`, `AnimCurve`, `Point` | `PolyCurve` can emit geometry without raster. `AnimCurve` provides parameter animation, not a raster image. |
 | Image processing and composite | `Displace`, `Fit`, `Crop`, `Pan`, `Exposure`, `Invert`, `Grade`, `ColorCorrect`, `Over`, `Merge`, `ChannelMath`, `RasterMix`, `ChannelShuffle`, `AlphaMult`, `Flip`, `FourPoints`, `Symmetry`, `Line` | Blend/alpha/crop behavior is defined by individual kernels. `Merge` includes `Transient`. |
 | Packet/geometry routing | `DataFilter`, `DataMerge`, `CurveSelect` | Named packet/geometry channels can travel independently of pixels. |
-| Particles and feedback | `ParticleEmit`, `ParticleSimulate`, `ParticleRender`, `Push`, `Pull` | Temporal packets and frame-global particle-data caching have special ROI contracts. |
+| Particles and feedback | `ParticleEmit`, `ParticleSimulate`, `ParticleModify`, `ParticleRender`, `Push`, `Pull` | Temporal packets and frame-global particle-data caching have special ROI contracts. |
 | Output and graph structure | `Viewer`, `Output`, `Write`, `Placeholder`, `Container`, `ContainerInput`, `ContainerOutput` | `Write` has two **internal execution contexts** for disk and memory export; this is not an extra node type. |
 | Plugin host | `Ofx` | External plugin identity and compatibility are controlled by the native OFX host. |
 

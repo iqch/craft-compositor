@@ -164,6 +164,7 @@ pub struct Particle {
     pub position: [f32; 2],
     pub velocity: [f32; 2],
     pub acceleration: [f32; 2],
+    pub mass: f32,
     pub size: f32,
     pub age: f32,
     pub born: f32,
@@ -187,7 +188,7 @@ impl ParticleSystem {
         if self.name.len() > 1024 || self.transform.iter().flatten().any(|value| !value.is_finite()) || self.particles.len() > 1_000_000 { return Err("invalid particle system name, transform or count".into()); }
         let mut ids = std::collections::HashSet::new();
         for particle in &self.particles {
-            if !ids.insert(particle.id) || particle.name.len() > 1024 || !particle.size.is_finite() || particle.size < 0.0 || !particle.age.is_finite() || !particle.born.is_finite() || !particle.lifetime.is_finite() || particle.lifetime <= 0.0 || particle.position.iter().chain(particle.velocity.iter()).chain(particle.acceleration.iter()).chain(particle.color.iter()).any(|value| !value.is_finite()) {
+            if !ids.insert(particle.id) || particle.name.len() > 1024 || !particle.mass.is_finite() || particle.mass <= 0.0 || !particle.size.is_finite() || particle.size < 0.0 || !particle.age.is_finite() || !particle.born.is_finite() || !particle.lifetime.is_finite() || particle.lifetime <= 0.0 || particle.position.iter().chain(particle.velocity.iter()).chain(particle.acceleration.iter()).chain(particle.color.iter()).any(|value| !value.is_finite()) {
                 return Err("invalid particle fields or duplicate ID".into());
             }
         }
@@ -786,7 +787,7 @@ mod particle_packet_tests {
     #[test]
     fn particles_are_validated_and_counted() {
         let mut system = ParticleSystem::empty("System");
-        system.particles.push(Particle { id: 7, name: "Spark".into(), position: [1.0, 2.0], velocity: [3.0, 4.0], acceleration: [0.0, 0.1], size: 5.0, age: 1.0, born: 4.0, lifetime: 48.0, color: [1.0, 0.5, 0.0, 1.0] });
+        system.particles.push(Particle { mass: 1.0, id: 7, name: "Spark".into(), position: [1.0, 2.0], velocity: [3.0, 4.0], acceleration: [0.0, 0.1], size: 5.0, age: 1.0, born: 4.0, lifetime: 48.0, color: [1.0, 0.5, 0.0, 1.0] });
         let mut packet = Packet::new();
         packet.set_particles(Arc::new(system.clone())).unwrap();
         assert_eq!(packet.particles(), Some(&system));

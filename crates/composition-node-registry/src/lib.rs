@@ -44,7 +44,7 @@ impl NodeRegistry {
         for kind in ["read", "image_input", "container_input"] {
             registry.register(kind, Arc::clone(&read));
         }
-        for kind in ["background", "checkerboard", "pattern", "vector_field", "displace", "solid", "fit", "crop", "shape", "ramp", "poly_curve", "curve_region", "sdf_meta", "placeholder", "container", "particle_emit", "particle_simulate", "particle_render", "data_filter", "data_merge", "point"] {
+        for kind in ["background", "checkerboard", "pattern", "vector_field", "displace", "solid", "fit", "crop", "shape", "ramp", "poly_curve", "curve_region", "sdf_meta", "placeholder", "container", "particle_emit", "particle_simulate", "particle_modify", "particle_render", "data_filter", "data_merge", "point"] {
             registry.register(kind, Arc::clone(&basic));
         }
         registry.register("external_source", Arc::new(ExternalSourceKernel));
@@ -136,6 +136,7 @@ pub fn kind(op: &NodeOp) -> &'static str {
         NodeOp::Point { .. } => "point",
         NodeOp::ParticleEmit { .. } => "particle_emit",
         NodeOp::ParticleSimulate { .. } => "particle_simulate",
+        NodeOp::ParticleModify { .. } => "particle_modify",
         NodeOp::ParticleRender { .. } => "particle_render",
         NodeOp::Push { .. } => "push",
         NodeOp::Pull { .. } => "pull",
@@ -196,6 +197,7 @@ mod particle_registry_tests {
                 region: [0, 0, 1, 1], density: ParticleDensity::Alpha,
             }, "particle_emit"),
             (NodeOp::ParticleSimulate { time_step: 1.0, substeps: 1, acceleration: [0.0; 2] }, "particle_simulate"),
+            (NodeOp::particle_modify_default(), "particle_modify"),
             (NodeOp::ParticleRender { mode: ParticleRenderMode::Points, size_scale: 1.0, velocity_scale: 1.0, circle_falloff: 0.0, streak_falloff: 0.0, streak_center: 0.75, operation: composition_core::MergeOperation::Over, apply_to_input: true, fallback_width: 1920, fallback_height: 1080 }, "particle_render"),
         ];
         let registry = NodeRegistry::builtin();
