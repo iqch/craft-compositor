@@ -1,3 +1,7 @@
+**CRAFT-COMPOSITOR-CORE-R84 source candidate (2026-12-13):** Solid declares project canvas dimensions during format discovery, preserving its raster contract through deferred transforms and raster FX. R83 diagnostics regression retained and extended. Cargo verification pending.
+
+**CRAFT-COMPOSITOR-CORE-R83 source candidate (2026-12-13):** Diagnostics for deferred and materialized nodes, fused transforms, direct curve rendering, parameter bindings, scoped containers and consumer endpoints. Cargo verification pending.
+
 **CRAFT-COMPOSITOR-CORE-R82 source candidate (2026-12-12):** PolyCurve coordinate/ROI fixes and GUI Timeline work range. Cargo verification pending.
 
 **CRAFT-COMPOSITOR-CORE-R81 source candidate (2026-12-12):** Deferred output Crop metadata, Writer preservation, and corrected Pan regression expectations. Cargo verification pending.

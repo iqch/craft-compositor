@@ -4,12 +4,16 @@ use composition_core::{AlphaMultiplyMode, ContextNode, FitBorderMode, Interpolat
 const CLEAR: Pixel = Pixel { rgba: [0.0;4] };
 const BATCH: usize = 4096;
 type Coord = [f32;2];
+type Owner = (Vec<NodeId>, NodeId);
+type StageTimes = HashMap<Owner, u128>;
 
 #[derive(Clone)]
 struct Plan {
     size: [u32;2],
     active: bool,
     kind: Arc<Kind>,
+    // Logical graph nodes represented by this stage, including fused transforms and aliases.
+    owners: Vec<Owner>,
 }
 
 #[derive(Clone)]
@@ -23,7 +27,7 @@ enum Kind {
 }
 
 impl Plan {
-    fn new(size: [u32;2], active: bool, kind: Kind) -> Self { Self { size,active,kind:Arc::new(kind) } }
+    fn new(size: [u32;2], active: bool, kind: Kind) -> Self { Self { size,active,kind:Arc::new(kind),owners:Vec::new() } }
     fn output_crop(&self) -> Option<[u32;4]> {
         match self.kind.as_ref() {
             Kind::Crop(bounds,input) => {
@@ -48,7 +52,9 @@ impl Plan {
         let inverse=matrix_inverse(forward);
         if let Kind::Spatial(previous,base)=input.kind.as_ref() {
             let combined=previous.and_then(|a|inverse.map(|b|matrix_multiply(a,b)));
-            return Self::new(input.size,true,Kind::Spatial(combined,base.clone()));
+            let mut fused=Self::new(input.size,true,Kind::Spatial(combined,base.clone()));
+            fused.owners=input.owners.clone();
+            return fused;
         }
         Self::new(input.size,true,Kind::Spatial(inverse,Box::new(input)))
     }
@@ -85,13 +91,28 @@ struct Builder<'a> {
     generation: u64,
     project: [u32;2],
     memo: RefCell<HashMap<(Vec<NodeId>,NodeId,usize),Option<Plan>>>,
+    planning_times: RefCell<StageTimes>,
+    binding_times: RefCell<HashMap<Owner,Vec<(NodeId,u128)>>>,
 }
 
 impl Builder<'_> {
     fn build(&self, graph: &Graph, node: NodeId, output: usize, bindings: Option<&[Option<Plan>]>, scope: &[NodeId], depth: usize) -> Result<Option<Plan>,String> {
         let key=(scope.to_vec(),node,output);
         if let Some(hit)=self.memo.borrow().get(&key) {return Ok(hit.clone());}
-        let result=self.build_inner(graph,node,output,bindings,scope,depth)?;
+        let start=self.executor.diagnostics_enabled.then(Instant::now);
+        let mut result=self.build_inner(graph,node,output,bindings,scope,depth)?;
+        if let (Some(start),Some(plan))=(start,result.as_mut()) {
+            // Real raster leaves are already measured by PacketExecutor::evaluate.
+            let native_leaf=scope.is_empty() && matches!(plan.kind.as_ref(),Kind::Leaf(id,port) if *id==node && *port==output);
+            if native_leaf { self.binding_times.borrow_mut().remove(&(scope.to_vec(),node)); }
+            if !native_leaf {
+                let owner=(scope.to_vec(),node);
+                if !plan.owners.contains(&owner) {plan.owners.push(owner.clone());}
+                let mut times=self.planning_times.borrow_mut();
+                let elapsed=times.entry(owner).or_default();
+                *elapsed=elapsed.saturating_add(start.elapsed().as_nanos());
+            }
+        }
         self.memo.borrow_mut().insert(key,result.clone());
         Ok(result)
     }
@@ -99,7 +120,11 @@ impl Builder<'_> {
         if depth > 256 { return Err("deferred graph exceeds maximum depth".into()); }
         let instance = graph.node(node).ok_or_else(|| format!("missing node {node}"))?;
         let root = bindings.is_none();
-        let op = graph.resolved_operation(node,self.frame,&self.context)?;
+        let op = if self.executor.diagnostics_enabled {
+            let (op,timings)=graph.resolved_operation_profiled(node,self.frame,&self.context)?;
+            if !timings.is_empty() { self.binding_times.borrow_mut().insert((scope.to_vec(),node),timings); }
+            op
+        } else { graph.resolved_operation(node,self.frame,&self.context)? };
         let input = |slot: usize| -> Result<Option<Plan>,String> {
             let Some(id) = instance.inputs.get(slot).copied().flatten() else { return Ok(None); };
             self.build(graph,id,instance.input_outputs.get(slot).copied().unwrap_or(0),bindings,scope,depth+1)
@@ -202,7 +227,7 @@ impl Builder<'_> {
     }
 }
 
-struct Sampler<'a> { executor: &'a PacketExecutor, frame:i32, generation:u64, interpolation:InterpolationMode }
+struct Sampler<'a> { executor: &'a PacketExecutor, frame:i32, generation:u64, interpolation:InterpolationMode, times:RefCell<StageTimes> }
 
 fn valid(p:Coord)->bool { p.iter().all(|v|v.is_finite() && v.abs()<1.0e8) }
 fn inside(p:Coord,b:[f32;4])->bool { valid(p) && p[0]>=b[0] && p[1]>=b[1] && p[0]<b[2] && p[1]<b[3] }
@@ -224,9 +249,23 @@ fn raster_sample(raster:&Raster, p:Coord, crop:Option<[u32;4]>,mode:Interpolatio
 }
 
 impl Sampler<'_> {
+    fn record(&self,plan:&Plan,elapsed:u128) {
+        let mut times=self.times.borrow_mut();
+        for owner in &plan.owners {
+            let total=times.entry(owner.clone()).or_default();
+            *total=total.saturating_add(elapsed);
+        }
+    }
     fn sample(&self,plan:&Plan,points:&[Coord])->Result<Vec<Pixel>,String> {
         if self.executor.generation.load(Ordering::Acquire)!=self.generation {return Err("render invalidated while sampling".into());}
         if points.len()>BATCH { let mut result=Vec::with_capacity(points.len()); for chunk in points.chunks(BATCH) {result.extend(self.sample(plan,chunk)?);} return Ok(result); }
+        if points.is_empty() {return Ok(Vec::new());}
+        let start=(!plan.owners.is_empty()).then(Instant::now);
+        let result=self.sample_stage(plan,points);
+        if let Some(start)=start {self.record(plan,start.elapsed().as_nanos());}
+        result
+    }
+    fn sample_stage(&self,plan:&Plan,points:&[Coord])->Result<Vec<Pixel>,String> {
         match plan.kind.as_ref() {
             Kind::Leaf(node,port)=>self.leaf(*node,*port,plan.size,points),
             Kind::Constant(pixel)=>Ok(points.iter().map(|p| if inside(*p,[0.0,0.0,plan.size[0] as f32,plan.size[1] as f32]) {*pixel} else {CLEAR}).collect()),
@@ -377,48 +416,65 @@ impl PacketExecutor {
     // Fast path for a directly transformed authored curve on a constant source.
     // Keep the conservative coordinate sampler for textures, nonconstant inputs,
     // projective matrices, and intervening color/other operations.
-    fn direct_curve_tile(&self,plan:&Plan,request:RenderRequest,scale:[f32;2],generation:u64)->Result<Option<Vec<Pixel>>,String> {
+    fn direct_curve_tile(&self,plan:&Plan,request:RenderRequest,scale:[f32;2],generation:u64,sampler:&Sampler<'_>)->Result<Option<Vec<Pixel>>,String> {
         let Kind::Spatial(Some(inverse),input)=plan.kind.as_ref() else {return Ok(None);};
         let Kind::Leaf(node,0)=input.kind.as_ref() else {return Ok(None);};
         let graph=&self.prepared.graph;
         let Some(instance)=graph.node(*node).filter(|n|!n.disabled && matches!(&n.op,NodeOp::PolyCurve{..})) else {return Ok(None);};
         let context=self.context_node_at(request.frame)?;
-        let op=graph.resolved_operation(*node,request.frame,&context)?;
+        let (op,curve_bindings)=if self.diagnostics_enabled {graph.resolved_operation_profiled(*node,request.frame,&context)?} else {(graph.resolved_operation(*node,request.frame,&context)?,Vec::new())};
         let NodeOp::PolyCurve{curve_source,options,..}=&op else {return Ok(None);};
         if *curve_source==composition_core::CurveSource::Input || instance.inputs.get(1).copied().flatten().is_some() || (options.apply && options.operation!=MergeOperation::Over) {return Ok(None);}
         let Some(source)=instance.inputs.first().copied().flatten() else {return Ok(None);};
         let Some(source_node)=graph.node(source).filter(|n|!n.disabled && n.inputs.iter().all(Option::is_none)) else {return Ok(None);};
         if instance.input_outputs.first().copied().unwrap_or(0)!=0 {return Ok(None);}
-        let background=match graph.resolved_operation(source_node.id,request.frame,&context)? {
+        let background_start=self.diagnostics_enabled.then(Instant::now);
+        let (background_op,background_bindings)=if self.diagnostics_enabled {graph.resolved_operation_profiled(source_node.id,request.frame,&context)?} else {(graph.resolved_operation(source_node.id,request.frame,&context)?,Vec::new())};
+        let background=match background_op {
             NodeOp::Background{rgba,width,height} if [width,height]==input.size=>Pixel::from_straight(rgba),
             NodeOp::Solid{rgba} if input.size==[self.prepared.render.width,self.prepared.render.height]=>Pixel::from_straight(rgba),
             _=>return Ok(None),
         };
+        let background_setup=background_start.map(|start|start.elapsed().as_nanos()).unwrap_or(0);
         let Some(forward)=matrix_inverse(*inverse) else {return Ok(None);};
         if forward[2]!=[0.0,0.0,1.0] {return Ok(None);}
         let output_matrix=matrix_multiply([[1.0/scale[0],0.0,0.0],[0.0,1.0/scale[1],0.0],[0.0,0.0,1.0]],forward);
+        let start=self.diagnostics_enabled.then(Instant::now);
         let _timer=self.diagnostics_enabled.then(||NodeTimer{executor:self,node:*node,frame:request.frame,start:Instant::now()});
         let mut pixels=composition_node_basic::render_polycurve_affine(&op,request.region,output_matrix)?;
         let bounds=[0.0,0.0,input.size[0] as f32,input.size[1] as f32];
+        let composition_start=self.diagnostics_enabled.then(Instant::now);
+        let mut used_background=false;
         for (i,pixel) in pixels.iter_mut().enumerate() {
             let x=request.region.x+(i%request.region.width as usize) as u32;
             let y=request.region.y+(i/request.region.width as usize) as u32;
             let point=[(x as f32+0.5)*scale[0],(y as f32+0.5)*scale[1]];
             if !matrix_point(*inverse,point).is_some_and(|p|inside(p,bounds)) {*pixel=CLEAR;}
-            else if options.apply {*pixel=merge_pixel(*pixel,background,MergeOperation::Over,1.0);}
+            else if options.apply {used_background=true;*pixel=merge_pixel(*pixel,background,MergeOperation::Over,1.0);}
         }
         if self.generation.load(Ordering::Acquire)!=generation {return Err("render invalidated while rasterizing curves".into());}
+        if let Some(start)=start {
+            let elapsed=start.elapsed().as_nanos();
+            for (id,ns) in curve_bindings.into_iter().chain(background_bindings) { self.note_execution(request.frame,id,ns); }
+            sampler.record(plan,elapsed);
+            sampler.record(input,elapsed);
+            if used_background {
+                // The constant has no raster kernel; include its setup and the fused Over loop.
+                let elapsed=background_setup.saturating_add(composition_start.map(|t|t.elapsed().as_nanos()).unwrap_or(0));
+                self.note_execution(request.frame,source_node.id,elapsed);
+            }
+        }
         Ok(Some(pixels))
     }
     pub(super) fn deferred_packet(&self,node:NodeId,output:usize,request:RenderRequest,generation:u64,writer:Option<InterpolationMode>)->Result<Option<Arc<Packet>>,String> {
         if !self.registry.supports_builtin_parallelism() {return Ok(None);}
         if !self.prepared.graph.nodes().iter().any(|n|matches!(n.op,NodeOp::Pan{..}|NodeOp::Transform{..}|NodeOp::FourPoints{..}|NodeOp::Flip{..}|NodeOp::Blur{..}|NodeOp::Container{..})) {return Ok(None);}
-        let builder=Builder{executor:self,context:self.context_node_at(request.frame)?,frame:request.frame,generation,project:[self.prepared.render.width,self.prepared.render.height],memo:RefCell::new(HashMap::new())};
+        let builder=Builder{executor:self,context:self.context_node_at(request.frame)?,frame:request.frame,generation,project:[self.prepared.render.width,self.prepared.render.height],memo:RefCell::new(HashMap::new()),planning_times:RefCell::new(HashMap::new()),binding_times:RefCell::new(HashMap::new())};
         let Some(plan)=builder.build(&self.prepared.graph,node,output,None,&[],0)? else {return Ok(None);};
         if !plan.active {return Ok(None);}
-        let sampler=Sampler{executor:self,frame:request.frame,generation,interpolation:writer.unwrap_or(InterpolationMode::Bilinear)};
+        let sampler=Sampler{executor:self,frame:request.frame,generation,interpolation:writer.unwrap_or(InterpolationMode::Bilinear),times:RefCell::new(HashMap::new())};
         let scale=if writer.is_some(){[plan.size[0] as f32/request.canvas.0 as f32,plan.size[1] as f32/request.canvas.1 as f32]}else{[1.0,1.0]};
-        let pixels=if let Some(pixels)=self.direct_curve_tile(&plan,request,scale,generation)? {pixels} else {
+        let pixels=if let Some(pixels)=self.direct_curve_tile(&plan,request,scale,generation,&sampler)? {pixels} else {
             let mut pixels=Vec::with_capacity(request.region.width as usize*request.region.height as usize);
             let mut points=Vec::with_capacity(BATCH);
             for y in request.region.y..request.region.y+request.region.height {for x in request.region.x..request.region.x+request.region.width {
@@ -435,6 +491,17 @@ impl PacketExecutor {
         info.crop_bounds=plan.output_crop().and_then(|b|resize_crop(b,plan.size,size));
         packet.set_raster_info(info)?;
         if self.generation.load(Ordering::Acquire)!=generation{return Err("render invalidated while materializing".into());}
+        // One logical execution per visited deferred stage per requested tile/band,
+        // not one execution for every internal coordinate batch or blur tap.
+        let mut bindings=builder.binding_times.into_inner();
+        let planning=builder.planning_times.into_inner();
+        for ((scope,id),elapsed) in sampler.times.into_inner() {
+            if let Some(timings)=bindings.remove(&(scope.clone(),id)) {
+                for (provider,ns) in timings { self.note_scoped_execution(request.frame,&scope,provider,ns); }
+            }
+            let setup=planning.get(&(scope.clone(),id)).copied().unwrap_or(0);
+            self.note_scoped_execution(request.frame,&scope,id,elapsed.saturating_add(setup));
+        }
         Ok(Some(Arc::new(packet)))
     }
 }
@@ -463,13 +530,17 @@ mod tests {
             *curve=composition_core::PolyData::polygon([[4.0,4.0],[12.0,4.0],[12.0,12.0],[4.0,12.0]],true);
             *fill=[1.0,0.0,0.0,1.0];*fill_enabled=true;*stroke_enabled=false;options.width=64;options.height=32;options.apply=true;
         }
-        let curve=graph.add(op,"Curve").unwrap();let t=graph.add(pan(20.0),"Pan").unwrap();
+        let curve=graph.add(op,"Curve").unwrap();let mut transform=NodeOp::transform_default();
+        if let NodeOp::Transform{basis,..}=&mut transform {for point in basis {point[0]+=20.0/64.0;}}
+        let t=graph.add(transform,"Transform").unwrap();
         graph.connect(bg,curve,0).unwrap();graph.connect(curve,t,0).unwrap();
         let e=PacketExecutor::new(Arc::new(PreparedGraph::new(graph,RenderSettings::for_output(t,64,32)).unwrap()),Arc::new(Stripes)).unwrap().with_node_diagnostics(true);
         let pixels=e.rgba_region_frame(t,0,1,Region{x:0,y:0,width:64,height:32}).unwrap();
         assert_eq!(pixels[8*64+8].rgba,[0.0;4]);assert!(pixels[8*64+28].rgba[0]>0.9);
         assert_eq!(e.node_diagnostics().get(&(1,curve)).unwrap().executions,1);
-        assert!(e.node_diagnostics().get(&(1,bg)).is_none());
+        let stats=e.node_diagnostics();
+        assert_eq!(stats.get(&(1,bg)).unwrap().executions,1);
+        assert_eq!(stats.get(&(1,t)).unwrap().executions,1);
     }
     #[test]
     fn polycurve_source_tiles_are_reused_and_match_full_raster_across_boundary() {
@@ -497,6 +568,63 @@ mod tests {
                 for (v,w) in pixels[(y*region.width+x) as usize].rgba.into_iter().zip(expected.rgba) {assert!((v-w).abs()<0.02);}
             }}
         }
+    }
+    #[test]
+    fn deferred_statistics_cover_fused_transforms_colors_constants_and_viewer() {
+        let mut graph=Graph::default();
+        let bg=graph.add(NodeOp::Solid{rgba:[0.5,0.0,0.0,1.0]},"Solid").unwrap();
+        let a=graph.add(pan(0.5),"A").unwrap();
+        let b=graph.add(pan(-0.5),"B").unwrap();
+        let perspective=graph.add(NodeOp::four_points_default(),"4Points").unwrap();
+        let flip=graph.add(NodeOp::Flip{horizontal:true,vertical:false},"Flip").unwrap();
+        let color=graph.add(NodeOp::Exposure{stops:0.0},"Exposure").unwrap();
+        let motion=graph.add(NodeOp::AnimCurve{time:0.0,splines:vec![composition_core::AnimSpline{points:vec![[0.0,0.0]],..Default::default()}]},"Motion").unwrap();
+        graph.set_binding(color,"stops","Motion.value").unwrap();
+        let blur=graph.add(NodeOp::Blur{radius:0.0},"Blur").unwrap();
+        let viewer=graph.add(NodeOp::Viewer,"Viewer").unwrap();
+        let unused=graph.add(NodeOp::Solid{rgba:[1.0;4]},"Unused").unwrap();
+        graph.connect(bg,a,0).unwrap();graph.connect(a,b,0).unwrap();graph.connect(b,perspective,0).unwrap();graph.connect(perspective,flip,0).unwrap();graph.connect(flip,color,0).unwrap();graph.connect(color,blur,0).unwrap();graph.connect(blur,viewer,0).unwrap();
+        let e=executor(graph,viewer).with_node_diagnostics(true);
+        for id in [bg,a,b,perspective,flip,color,blur] {
+            let descriptions=e.output_descriptions(id).unwrap();
+            let format=descriptions[0].channels.iter().find_map(|channel| match &channel.contract {
+                ChannelContract::Raster(format) if channel.name==RASTER_CHANNEL => Some(format),
+                _ => None,
+            }).unwrap();
+            assert_eq!(format.dimensions,Some([8,4]),"node {id} raster dimensions");
+        }
+        let region=Region{x:0,y:0,width:8,height:4};
+        let pixels=e.view_pixels_frame(viewer,1,region).unwrap();
+        assert_eq!(pixels[0].rgba,[0.5,0.0,0.0,1.0]);
+        let stats=e.node_diagnostics();
+        for id in [bg,a,b,perspective,flip,color,motion,blur,viewer] {assert_eq!(stats.get(&(1,id)).unwrap().executions,1);}
+        assert!(!stats.contains_key(&(1,unused)));
+    }
+    #[test]
+    fn flattened_container_statistics_have_instance_paths() {
+        let mut graph=Graph::default();
+        let source=graph.add(NodeOp::Solid{rgba:[0.25,0.0,0.0,1.0]},"Solid").unwrap();
+        let container=graph.add(composition_core::new_container_operation(),"Group").unwrap();
+        graph.connect(source,container,0).unwrap();
+        let mut inside=graph.scoped(&[container]).unwrap();
+        let input=inside.nodes().iter().find(|n|matches!(n.op,NodeOp::ContainerInput{..})).unwrap().id;
+        let output=inside.nodes().iter().find(|n|matches!(n.op,NodeOp::ContainerOutput{..})).unwrap().id;
+        let transform=inside.add(NodeOp::transform_default(),"Transform").unwrap();
+        inside.connect(input,transform,0).unwrap();inside.connect(transform,output,0).unwrap();
+        graph.update_container(&[container],inside).unwrap();
+        let e=executor(graph,container).with_node_diagnostics(true);
+        let pixels=e.rgba_region_frame(container,0,1,Region{x:0,y:0,width:8,height:4}).unwrap();
+        assert_eq!(pixels[0].rgba,[0.25,0.0,0.0,1.0]);
+        let all=e.node_diagnostics.lock().unwrap();
+        for id in [source,container] {assert_eq!(all.get(&(1,vec![],id)).unwrap().executions,1);}
+        for id in [input,transform,output] {assert_eq!(all.get(&(1,vec![container],id)).unwrap().executions,1);}
+    }
+    #[test]
+    fn disabled_diagnostics_do_not_collect_deferred_stages() {
+        let mut graph=Graph::default();let source=graph.add(NodeOp::Solid{rgba:[1.0;4]},"Solid").unwrap();let transform=graph.add(NodeOp::transform_default(),"Transform").unwrap();graph.connect(source,transform,0).unwrap();
+        let e=executor(graph,transform).with_node_diagnostics(false);
+        e.rgba_region_frame(transform,0,1,Region{x:0,y:0,width:8,height:4}).unwrap();
+        assert!(e.node_diagnostics().is_empty());
     }
     #[test] fn opposing_subpixel_transforms_do_not_resample_across_exposure(){
         let mut graph=Graph::default();let source=graph.add(NodeOp::ImageInput,"Source").unwrap();let a=graph.add(pan(0.5),"A").unwrap();let grade=graph.add(NodeOp::Exposure{stops:1.0},"Exposure").unwrap();let b=graph.add(pan(-0.5),"B").unwrap();

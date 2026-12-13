@@ -23,15 +23,28 @@ pub struct NodeExecutionStats {
     pub inclusive_ns: u128,
 }
 
-static GLOBAL_DIAGNOSTICS: OnceLock<Mutex<HashMap<(i32, NodeId), NodeExecutionStats>>> = OnceLock::new();
+// Local node IDs are only unique within a container instance.
+type ScopedStats = HashMap<(i32, Vec<NodeId>, NodeId), NodeExecutionStats>;
+pub type NodeDiagnosticsByScope = HashMap<Vec<NodeId>, HashMap<NodeId, NodeExecutionStats>>;
+static GLOBAL_DIAGNOSTICS: OnceLock<Mutex<ScopedStats>> = OnceLock::new();
+
+pub fn scoped_node_diagnostics_for_frame(frame: i32) -> NodeDiagnosticsByScope {
+    let mut result = NodeDiagnosticsByScope::new();
+    if let Some(store) = GLOBAL_DIAGNOSTICS.get() {
+        for ((observed, scope, node), stats) in store.lock().unwrap_or_else(|error| error.into_inner()).iter() {
+            if *observed == frame { result.entry(scope.clone()).or_default().insert(*node, *stats); }
+        }
+    }
+    result
+}
 
 pub fn node_diagnostics_for_frame(frame: i32) -> HashMap<NodeId, NodeExecutionStats> {
-    GLOBAL_DIAGNOSTICS.get().map(|store| store.lock().unwrap_or_else(|error| error.into_inner()).iter().filter_map(|((found_frame, id), stats)| (*found_frame == frame).then_some((*id, *stats))).collect()).unwrap_or_default()
+    scoped_node_diagnostics_for_frame(frame).remove(&Vec::<NodeId>::new()).unwrap_or_default()
 }
 
 pub fn clear_node_diagnostics_for_frame(frame: i32) {
     if let Some(store) = GLOBAL_DIAGNOSTICS.get() {
-        store.lock().unwrap_or_else(|error| error.into_inner()).retain(|(observed_frame, _), _| *observed_frame != frame);
+        store.lock().unwrap_or_else(|error| error.into_inner()).retain(|(observed_frame, _, _), _| *observed_frame != frame);
     }
 }
 
@@ -312,7 +325,8 @@ pub struct PacketExecutor {
     cms: Arc<cms::Cms>,
     temporal_scopes: Arc<HashMap<NodeId, u64>>,
     diagnostics_enabled: bool,
-    node_diagnostics: Arc<Mutex<HashMap<(i32, NodeId), NodeExecutionStats>>>,
+    node_diagnostics: Arc<Mutex<ScopedStats>>,
+    diagnostics_scope: Vec<NodeId>,
 }
 
 impl PacketExecutor {
@@ -331,11 +345,11 @@ impl PacketExecutor {
     pub fn with_context_registry(prepared: Arc<PreparedGraph>, source: Arc<dyn ExternalSource>, context: ExecutionContext, registry: Arc<NodeRegistry>) -> Result<Self, String> {
         prepared.validate()?;
         let temporal_scopes = prepared.graph.nodes().iter().filter(|node| matches!(node.op, NodeOp::Push { .. })).map(|node| (node.id, super::push_pull::scope(&prepared.graph, node.id))).collect();
-        Ok(Self { prepared, context, registry, source, generation: Arc::new(AtomicU64::new(1)), source_generation: Arc::new(AtomicU64::new(1)), cache: Arc::new(Mutex::new(PacketCache::new(DEFAULT_CACHE_BYTES, DEFAULT_CACHE_ENTRIES))), subscriptions: Arc::new(Mutex::new(DirtyBus::default())), writer_progress: Arc::new(Mutex::new(HashMap::new())), dirty_stamps: Arc::new(Mutex::new(HashMap::new())), publication: Arc::new(Mutex::new(())), writer_job: Arc::new(Mutex::new(())), revision: Arc::new(AtomicU64::new(1)), flights: Arc::new(Mutex::new(HashMap::new())), writer_epoch: Arc::new(AtomicU64::new(0)), cms: cms::active(), temporal_scopes: Arc::new(temporal_scopes), diagnostics_enabled: std::env::var("COMPOSECRAFT_NODE_DIAGNOSTICS").is_ok_and(|value| value.eq_ignore_ascii_case("ON")), node_diagnostics: Arc::new(Mutex::new(HashMap::new())) })
+        Ok(Self { prepared, context, registry, source, generation: Arc::new(AtomicU64::new(1)), source_generation: Arc::new(AtomicU64::new(1)), cache: Arc::new(Mutex::new(PacketCache::new(DEFAULT_CACHE_BYTES, DEFAULT_CACHE_ENTRIES))), subscriptions: Arc::new(Mutex::new(DirtyBus::default())), writer_progress: Arc::new(Mutex::new(HashMap::new())), dirty_stamps: Arc::new(Mutex::new(HashMap::new())), publication: Arc::new(Mutex::new(())), writer_job: Arc::new(Mutex::new(())), revision: Arc::new(AtomicU64::new(1)), flights: Arc::new(Mutex::new(HashMap::new())), writer_epoch: Arc::new(AtomicU64::new(0)), cms: cms::active(), temporal_scopes: Arc::new(temporal_scopes), diagnostics_enabled: std::env::var("COMPOSECRAFT_NODE_DIAGNOSTICS").is_ok_and(|value| value.eq_ignore_ascii_case("ON")), node_diagnostics: Arc::new(Mutex::new(HashMap::new())), diagnostics_scope: Vec::new() })
     }
 
     fn shared_worker(&self) -> Self {
-        Self { context: self.context, prepared: self.prepared.clone(), registry: self.registry.clone(), source: self.source.clone(), generation: self.generation.clone(), source_generation: self.source_generation.clone(), cache: self.cache.clone(), subscriptions: self.subscriptions.clone(), writer_progress: self.writer_progress.clone(), dirty_stamps: self.dirty_stamps.clone(), publication: self.publication.clone(), writer_job: self.writer_job.clone(), revision: self.revision.clone(), flights: self.flights.clone(), writer_epoch: self.writer_epoch.clone(), cms: self.cms.clone(), temporal_scopes: self.temporal_scopes.clone(), diagnostics_enabled: self.diagnostics_enabled, node_diagnostics: self.node_diagnostics.clone() }
+        Self { context: self.context, prepared: self.prepared.clone(), registry: self.registry.clone(), source: self.source.clone(), generation: self.generation.clone(), source_generation: self.source_generation.clone(), cache: self.cache.clone(), subscriptions: self.subscriptions.clone(), writer_progress: self.writer_progress.clone(), dirty_stamps: self.dirty_stamps.clone(), publication: self.publication.clone(), writer_job: self.writer_job.clone(), revision: self.revision.clone(), flights: self.flights.clone(), writer_epoch: self.writer_epoch.clone(), cms: self.cms.clone(), temporal_scopes: self.temporal_scopes.clone(), diagnostics_enabled: self.diagnostics_enabled, node_diagnostics: self.node_diagnostics.clone(), diagnostics_scope: self.diagnostics_scope.clone() }
     }
 
     pub fn with_node_diagnostics(mut self, enabled: bool) -> Self {
@@ -343,8 +357,15 @@ impl PacketExecutor {
         self
     }
 
+    pub fn node_diagnostics_enabled(&self) -> bool { self.diagnostics_enabled }
+
+    /// Record a terminal consumer handled by an embedding runtime outside the executor.
+    pub fn record_consumer_execution(&self,frame:i32,node:NodeId,elapsed_ns:u128) {
+        self.note_execution(frame,node,elapsed_ns);
+    }
+
     pub fn node_diagnostics(&self) -> HashMap<(i32, NodeId), NodeExecutionStats> {
-        self.node_diagnostics.lock().unwrap_or_else(|error| error.into_inner()).clone()
+        self.node_diagnostics.lock().unwrap_or_else(|error| error.into_inner()).iter().filter_map(|((frame, scope, node), stats)| (scope == &self.diagnostics_scope).then_some(((*frame, *node), *stats))).collect()
     }
 
     pub fn clear_node_diagnostics(&self) {
@@ -352,27 +373,42 @@ impl PacketExecutor {
     }
 
     fn note_execution(&self, frame: i32, node: NodeId, elapsed_ns: u128) {
+        self.note_scoped_execution(frame, &[], node, elapsed_ns);
+    }
+
+    fn note_scoped_execution(&self, frame: i32, scope: &[NodeId], node: NodeId, elapsed_ns: u128) {
         if !self.diagnostics_enabled { return; }
+        let mut path = self.diagnostics_scope.clone();
+        path.extend_from_slice(scope);
+        let key = (frame, path, node);
         let mut store = self.node_diagnostics.lock().unwrap_or_else(|error| error.into_inner());
-        let entry = store.entry((frame, node)).or_default();
+        let entry = store.entry(key.clone()).or_default();
         entry.executions += 1;
         entry.inclusive_ns = entry.inclusive_ns.saturating_add(elapsed_ns);
         if std::env::var("COMPOSECRAFT_NODE_DIAGNOSTICS").is_ok_and(|value| value.eq_ignore_ascii_case("ON")) {
             let mut global = GLOBAL_DIAGNOSTICS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|error| error.into_inner());
-            let entry = global.entry((frame, node)).or_default();
+            let entry = global.entry(key).or_default();
             entry.executions += 1;
             entry.inclusive_ns = entry.inclusive_ns.saturating_add(elapsed_ns);
-            if global.len() > 4096 { global.retain(|(observed_frame, _), _| *observed_frame >= frame - 4); }
+            if global.len() > 4096 { global.retain(|(observed_frame, _, _), _| *observed_frame >= frame.saturating_sub(4)); }
         }
     }
 
     fn note_cache_hit(&self, frame: i32, node: NodeId) {
         if !self.diagnostics_enabled { return; }
+        let key = (frame, self.diagnostics_scope.clone(), node);
         let mut store = self.node_diagnostics.lock().unwrap_or_else(|error| error.into_inner());
-        store.entry((frame, node)).or_default().cache_hits += 1;
+        store.entry(key.clone()).or_default().cache_hits += 1;
         if std::env::var("COMPOSECRAFT_NODE_DIAGNOSTICS").is_ok_and(|value| value.eq_ignore_ascii_case("ON")) {
-            GLOBAL_DIAGNOSTICS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|error| error.into_inner()).entry((frame, node)).or_default().cache_hits += 1;
+            GLOBAL_DIAGNOSTICS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|error| error.into_inner()).entry(key).or_default().cache_hits += 1;
         }
+    }
+
+    fn resolved_render_op(&self,graph:&Graph,node:NodeId,frame:i32,context:&ContextNode,scope:&[NodeId])->Result<NodeOp,String> {
+        if !self.diagnostics_enabled { return graph.resolved_operation(node,frame,context); }
+        let (op,timings)=graph.resolved_operation_profiled(node,frame,context)?;
+        for (id,ns) in timings { self.note_scoped_execution(frame,scope,id,ns); }
+        Ok(op)
     }
 
     fn temporal_scope(&self, node: NodeId) -> u64 {
@@ -515,7 +551,11 @@ impl PacketExecutor {
         let external = self.source.for_graph(Arc::new(nested_graph.resolved_reader_snapshot(request.frame, &context)?));
         let prepared = Arc::new(PreparedGraph::new((*nested_graph).clone(), render)?.with_context_node(context));
         let source = Arc::new(ContainerSource { canvas: request.canvas, images, external });
-        let executor = PacketExecutor::with_context_registry(prepared, source, self.context, Arc::new(self.registry.fresh_scope()))?;
+        let mut executor = PacketExecutor::with_context_registry(prepared, source, self.context, Arc::new(self.registry.fresh_scope()))?;
+        executor.diagnostics_enabled = self.diagnostics_enabled;
+        executor.node_diagnostics = self.node_diagnostics.clone();
+        executor.diagnostics_scope = self.diagnostics_scope.clone();
+        executor.diagnostics_scope.push(instance.id);
         executor.request_frame(endpoint, 0, request.frame, request.region)
     }
 
@@ -575,7 +615,18 @@ impl PacketExecutor {
                 }
             }
         }
-        if matches!(&instance.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ExternalSource { .. } | NodeOp::ContainerInput { .. }) {
+        if matches!(&instance.op, NodeOp::Solid { .. }) {
+            for description in &mut descriptions {
+                for channel in &mut description.channels {
+                    if channel.name == RASTER_CHANNEL {
+                        if let ChannelContract::Raster(format) = &mut channel.contract {
+                            format.dimensions = Some([self.prepared.render.width, self.prepared.render.height]);
+                            format.validate()?;
+                        }
+                    }
+                }
+            }
+        } else if matches!(&instance.op, NodeOp::Read { .. } | NodeOp::ImageInput | NodeOp::ExternalSource { .. } | NodeOp::ContainerInput { .. }) {
             if let Some(format) = self.source.describe_raster(node)? {
                 format.validate()?;
                 for description in &mut descriptions {
@@ -836,6 +887,7 @@ impl PacketExecutor {
         }
         let request = RenderRequest { region, frame, canvas: (self.prepared.render.width, self.prepared.render.height) };
         self.validate_request(request)?;
+        let _timer = self.diagnostics_enabled.then(|| NodeTimer { executor: self, node, frame, start: Instant::now() });
         let source = instance.inputs.first().copied().flatten().ok_or_else(||format!("Viewer {node} has no input"))?;
         let port = instance.input_outputs.first().copied().unwrap_or(0);
         let packet = self.image_packet(source,port,request,generation)?;
@@ -875,8 +927,9 @@ impl PacketExecutor {
     }
 
     fn writer_source_region(&self, node: NodeId, request: RenderRequest, generation: u64) -> Result<Packet, String> {
+        let _timer = self.diagnostics_enabled.then(|| NodeTimer { executor: self, node, frame: request.frame, start: Instant::now() });
         let instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing Writer node {node}"))?;
-        let evaluated = self.prepared.graph.resolved_operation(node, request.frame, &self.context_node_at(request.frame)?)?;
+        let evaluated = self.resolved_render_op(&self.prepared.graph,node,request.frame,&self.context_node_at(request.frame)?,&[])?;
         let NodeOp::Write { border, interpolation, .. } = &evaluated else {
             return Err(format!("node {node} is not a Writer"));
         };
@@ -1171,7 +1224,7 @@ impl PacketExecutor {
         }
         let source_instance = self.prepared.graph.node(node).ok_or_else(|| format!("missing node {node}"))?;
         let mut animated_instance = source_instance.clone();
-        animated_instance.op = self.prepared.graph.resolved_operation(source_instance.id, request.frame, &self.context_node_at(request.frame)?)?;
+        animated_instance.op = self.resolved_render_op(&self.prepared.graph,source_instance.id,request.frame,&self.context_node_at(request.frame)?,&[])?;
         let instance = &animated_instance;
         if output >= instance.outputs.len() {
             return Err(format!("node {node} has no output {output}"));
@@ -1208,7 +1261,7 @@ impl PacketExecutor {
             drop(cache);
             (self.ensure_dirty_stamp(node, output), self.source_generation.load(Ordering::Acquire))
         };
-        let _node_timer = self.diagnostics_enabled.then(|| NodeTimer { executor: self, node, frame: request.frame, start: Instant::now() });
+        let _node_timer = (self.diagnostics_enabled && !(!instance.disabled && matches!(&instance.op, NodeOp::Blur { .. }) && self.registry.supports_builtin_parallelism())).then(|| NodeTimer { executor: self, node, frame: request.frame, start: Instant::now() });
         if matches!(instance.op, NodeOp::Viewer) {
             return Err(format!("Viewer {node} has no output ports"));
         }
@@ -1747,6 +1800,19 @@ mod node_contract_tests {
         let b = std::thread::spawn(move || second.request_frame(input, 0, 1, region).unwrap());
         assert!(Arc::ptr_eq(&a.join().unwrap(), &b.join().unwrap()));
         assert_eq!(source.reads.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn writer_and_viewer_endpoints_report_their_own_execution() {
+        let (executor, reader, viewer, writer, _prepared)=setup();
+        let executor=executor.with_node_diagnostics(true);
+        let sink=Writer(Mutex::new(Vec::new()));
+        assert_eq!(executor.write_frame_at(writer,1,&sink).unwrap(),3);
+        executor.view_pixels_frame(viewer,1,Region{x:0,y:0,width:4,height:2}).unwrap();
+        let stats=executor.node_diagnostics();
+        assert_eq!(stats.get(&(1,writer)).unwrap().executions,3);
+        assert_eq!(stats.get(&(1,viewer)).unwrap().executions,1);
+        assert!(stats.get(&(1,reader)).unwrap().executions>0);
     }
 
     #[test]

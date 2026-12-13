@@ -161,6 +161,8 @@ struct Resolver<'a> {
     context: &'a ContextNode,
     active: HashSet<(NodeId, String)>,
     cache: BTreeMap<(NodeId, String), Option<Value>>,
+    profile: bool,
+    timings: Vec<(NodeId, u128)>,
 }
 
 impl Resolver<'_> {
@@ -209,7 +211,10 @@ impl Resolver<'_> {
         if let NodeOp::AnimCurve { splines, .. } = &node.op {
             if let Some(spline) = splines.iter().find(|s| s.name == name).cloned() {
                 let time = self.resolve(id, "time").and_then(|v| numeric(&v))?;
-                return Some(Value::from(spline.evaluate(time)));
+                let start=self.profile.then(std::time::Instant::now);
+                let value=spline.evaluate(time);
+                if let Some(start)=start { self.timings.push((id,start.elapsed().as_nanos())); }
+                return Some(Value::from(value));
             }
         }
         let raw = node.parameter_values_at(self.frame).remove(name)?;
@@ -241,16 +246,25 @@ impl Graph {
     pub fn resolved_parameter(&self, id: NodeId, name: &str, frame: i32, context: &ContextNode) -> Option<Value> {
         let node = self.node(id)?;
         let raw = node.parameter_values_at(frame).remove(name).or_else(|| match &node.op { NodeOp::AnimCurve { splines, .. } if splines.iter().any(|s| s.name == name) => Some(Value::from(0.0)), _ => None })?;
-        let mut resolver = Resolver { graph: self, frame, context, active: HashSet::new(), cache: BTreeMap::new() };
+        let mut resolver = Resolver { graph: self, frame, context, active: HashSet::new(), cache: BTreeMap::new(), profile:false, timings:Vec::new() };
         Some(resolver.resolve(id, name).unwrap_or_else(|| zero(&raw)))
     }
 
     pub fn resolved_operation(&self, id: NodeId, frame: i32, context: &ContextNode) -> Result<NodeOp, String> {
+        self.resolve_operation_impl(id,frame,context,false).map(|(operation,_)|operation)
+    }
+
+    /// Report actual spline evaluations, including bindings without raster ports.
+    pub fn resolved_operation_profiled(&self,id:NodeId,frame:i32,context:&ContextNode)->Result<(NodeOp,Vec<(NodeId,u128)>),String> {
+        self.resolve_operation_impl(id,frame,context,true)
+    }
+
+    fn resolve_operation_impl(&self,id:NodeId,frame:i32,context:&ContextNode,profile:bool)->Result<(NodeOp,Vec<(NodeId,u128)>),String> {
         let node = self.node(id).ok_or_else(|| format!("missing node {id}"))?;
         let operation = node.operation_at(frame);
-        if node.bindings.is_empty() { return Ok(operation); }
+        if node.bindings.is_empty() { return Ok((operation,Vec::new())); }
         let fields = parameter_fields(&operation);
-        let mut resolver = Resolver { graph: self, frame, context, active: HashSet::new(), cache: BTreeMap::new() };
+        let mut resolver = Resolver { graph: self, frame, context, active: HashSet::new(), cache: BTreeMap::new(), profile, timings:Vec::new() };
         let mut values = BTreeMap::new();
         for name in node.bindings.keys() {
             let Some(raw) = fields.get(name) else { continue; };
@@ -265,7 +279,7 @@ impl Graph {
         }
         let resolved = override_operation(&operation, &applied).map_err(|e| format!("node {} binding: {e}", node.name))?;
         resolved.validate().map_err(|e| format!("node {} resolved parameters: {e}", node.name))?;
-        Ok(resolved)
+        Ok((resolved,resolver.timings))
     }
 }
 

@@ -13,7 +13,7 @@ pub mod io_pipeline;
 pub use composition_core::{ContextFields, ContextNode};
 
 // Keep a string literal here: the local publishing script parses this declaration before Cargo runs.
-pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R82";
+pub const SOURCE_REVISION: &str = "CRAFT-COMPOSITOR-CORE-R84";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectSettings {
@@ -187,19 +187,36 @@ pub fn render_branch(graph: &Graph, output: NodeId, width: u32, height: u32, fra
 }
 
 pub fn render_branch_with_native_curves(graph: &Graph, output: NodeId, width: u32, height: u32, frame: i32, premultiplied_rgba: &[[f32; 4]], native_curves: &[CurveFile]) -> Result<BranchOutput, String> {
+    render_branch_impl(graph,output,width,height,frame,premultiplied_rgba,native_curves,None)
+}
+
+/// Thumbnail computations must not pollute the actual composition's profiling results.
+pub fn render_branch_thumbnail(graph:&Graph,output:NodeId,width:u32,height:u32,frame:i32,premultiplied_rgba:&[[f32;4]],native_curves:&[CurveFile])->Result<BranchOutput,String> {
+    render_branch_impl(graph,output,width,height,frame,premultiplied_rgba,native_curves,Some(false))
+}
+
+fn render_branch_impl(graph:&Graph,output:NodeId,width:u32,height:u32,frame:i32,premultiplied_rgba:&[[f32;4]],native_curves:&[CurveFile],diagnostics:Option<bool>)->Result<BranchOutput,String> {
     let mut node = output;
     let mut port = 0;
+    let mut consumers=Vec::new();
     loop {
         let instance = graph.node(node).ok_or("preview output is missing")?;
         if !matches!(instance.op, NodeOp::Viewer) && !(instance.name == OUTPUT_NAME && matches!(instance.op, NodeOp::Write { .. } | NodeOp::Output)) { break; }
+        consumers.push(node);
         node = instance.inputs.first().copied().flatten().ok_or("preview output has no input")?;
         port = instance.input_outputs.first().copied().unwrap_or(0);
     }
-    let executor = layer_executor_with_native_curves(graph, node, width, height, frame, premultiplied_rgba, native_curves)?;
+    let mut executor = layer_executor_with_native_curves(graph, node, width, height, frame, premultiplied_rgba, native_curves)?;
+    if let Some(enabled)=diagnostics {executor=executor.with_node_diagnostics(enabled);}
+    let timer=executor.node_diagnostics_enabled().then(std::time::Instant::now);
     let [w,h] = executor.native_raster_size(node, port)?;
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 67_108_864 { return Err("branch raster exceeds pixel limit".into()); }
     let region = Region { x: 0, y: 0, width: w, height: h };
     let (pixels, crop_bounds) = executor.render_raster_frame(node, port, frame, region, true)?;
+    if let Some(timer)=timer {
+        let elapsed=timer.elapsed().as_nanos();
+        for id in consumers {executor.record_consumer_execution(frame,id,elapsed);}
+    }
     Ok(BranchOutput { image: Frame { width: w, height: h, pixels }, crop_bounds })
 }
 
