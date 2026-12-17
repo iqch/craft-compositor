@@ -957,7 +957,7 @@ impl PacketExecutor {
             width: request.canvas.0,
             height: request.canvas.1,
         };
-        let resolver = InputResolver { executor: self, node, generation, source_generation: self.source_generation.load(Ordering::Acquire), requested: request, observed: Mutex::new(BTreeMap::new()) };
+        let resolver = InputResolver { executor: self, node, generation, source_generation: self.source_generation.load(Ordering::Acquire), observed: Mutex::new(BTreeMap::new()) };
         let mut packet = BasicKernel.evaluate(&adapter, 0, request, &resolver)?;
         let info = self.output_descriptions(node)?.into_iter().next().and_then(|description| description.channels.into_iter().find_map(|channel| match channel.contract {
             ChannelContract::Raster(format) if channel.name == RASTER_CHANNEL => Some(format),
@@ -1310,7 +1310,7 @@ impl PacketExecutor {
             self.evaluate_container(instance, output, request, generation)?
         } else {
             let kernel = self.registry.get(&instance.op).ok_or_else(|| format!("node {} has no registered kernel", instance.id))?;
-            let resolver = InputResolver { executor: self, node, generation, source_generation, requested: request, observed: Mutex::new(BTreeMap::new()) };
+            let resolver = InputResolver { executor: self, node, generation, source_generation, observed: Mutex::new(BTreeMap::new()) };
             let packet = Arc::new(kernel.evaluate(instance, output, request, &resolver)?);
             let seen = resolver.observed.lock().unwrap_or_else(|error| error.into_inner());
             baseline = seen.get(&0).or_else(|| seen.values().next()).cloned();
@@ -1409,7 +1409,6 @@ struct InputResolver<'a> {
     node: NodeId,
     generation: u64,
     source_generation: u64,
-    requested: RenderRequest,
     observed: Mutex<BTreeMap<usize, Arc<Packet>>>,
 }
 

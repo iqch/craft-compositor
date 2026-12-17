@@ -17,7 +17,7 @@ pub fn evaluate(node: &Node, request: RenderRequest, upstream: &dyn UpstreamRequ
         NodeOp::DataFilter { excluded } => {
             let input = if node.inputs[0].is_some() { upstream.input(0, request)? } else { return Ok(Packet::new()); };
             let mut output = Packet::new();
-            for (name, channel) in input.channels() {
+            for (name, _) in input.channels() {
                 if !excluded.iter().any(|blocked| blocked == name) {
                     output.copy_channel_from(name, &input, name)?;
                 }

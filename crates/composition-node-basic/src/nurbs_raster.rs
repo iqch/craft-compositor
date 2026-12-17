@@ -103,6 +103,7 @@ fn cached_prepare(storage: &PreparedCache, key: PreparationKey) -> Result<Arc<Pr
     Ok(prepared)
 }
 
+#[cfg(test)]
 pub(crate) fn render(curve: &PolyData, fill: [f32; 4], stroke: [f32; 4], stroke_width: f32, join: StrokeJoin, cap: StrokeCap, quality: Option<[f64; 2]>, region: Region, texture: Option<&Raster>) -> Result<Vec<Pixel>, String> {
     render_transformed(curve,fill,stroke,stroke_width,join,cap,quality,region,texture,Affine::IDENTITY)
 }

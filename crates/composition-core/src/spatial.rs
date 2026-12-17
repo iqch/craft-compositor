@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub type Matrix3 = [[f32; 3]; 3];
+#[cfg(test)]
 pub const IDENTITY: Matrix3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

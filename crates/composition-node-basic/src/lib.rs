@@ -54,7 +54,7 @@ fn small_probe_request(frame: i32, canvas: (u32, u32)) -> RenderRequest {
 }
 
 fn copy_metadata_from(source: &Packet, target: &mut Packet) -> Result<(), String> {
-    for (name, value) in source.channels() {
+    for (name, _) in source.channels() {
         if name == RASTER_CHANNEL || name == composition_node_api::SIZE_CHANNEL || name == composition_node_api::RASTER_INFO_CHANNEL || name == composition_node_api::DIRTY_CHANNEL {
             continue;
         }

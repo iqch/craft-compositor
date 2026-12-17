@@ -1,4 +1,6 @@
-use composition_core::{merge_pixel, MergeOperation, NodeOp, Pixel, PolyData, StrokeCap, StrokeJoin};
+use composition_core::{merge_pixel, MergeOperation, NodeOp, Pixel, PolyData};
+#[cfg(test)]
+use composition_core::{StrokeCap, StrokeJoin};
 use composition_node_api::{Raster, Region};
 use craft_nurbs::{CurveFile, DebrisBinding, DebrisDisplay, DebrisPhase, NodeId, color::{Color, Paint}, model::{Curve, StrokeStyle}, nurbs::debris::DebrisFrames, prepare::PreparedCurve, raster::Request, geom::Affine};
 
@@ -151,6 +153,7 @@ pub(super) fn render_native_bundles(files: &[CurveFile], region: Region) -> Resu
     Ok(result)
 }
 
+#[cfg(test)]
 fn plain_image(curve: &PolyData, fill: [f32; 4], stroke: [f32; 4], width: f32, join: StrokeJoin, cap: StrokeCap, quality: Option<[f64; 2]>, region: Region, texture: Option<&Raster>) -> Result<Vec<Pixel>, String> {
     crate::nurbs_raster::render(curve, fill, stroke, width, join, cap, quality, region, texture)
 }
@@ -214,7 +217,7 @@ mod tests {
         let second = NodeId(2);
         let original = file.curve(root).expect("root").clone();
         file.curves.push(CurveRecord { id: second, name: "shared-source".into(), curve: original.clone() });
-        file.debris.push(DebrisBinding { id: NodeId(3), name: "attached".into(), base: root, phases: vec![DebrisPhase { key: 0.0, source: second, reference: original.path.clone(), bind_scale: 1.0, bind_offset: 0.0, bind_map: [0.0, 1.0], anchors: vec![], signature: 0 }], blend: 0.0, scale: 1.0, offset: 0.0, map: [0.0, 1.0], display: DebrisDisplay::Normal });
+        file.debris.push(DebrisBinding { cutout: false, id: NodeId(3), name: "attached".into(), base: root, phases: vec![DebrisPhase { key: 0.0, source: second, reference: original.path.clone(), bind_scale: 1.0, bind_offset: 0.0, bind_map: [0.0, 1.0], anchors: vec![], signature: 0 }], blend: 0.0, scale: 1.0, offset: 0.0, map: [0.0, 1.0], display: DebrisDisplay::Normal });
         file.validate().expect("valid Debris graph");
         let json = file.to_json().expect("Debris JSON");
         let (_, reloaded) = composition_core::parse_polycurve_bundle_json(&json).expect("read full Debris");
@@ -245,7 +248,7 @@ mod tests {
         let source = NodeId(2);
         file.curves.push(CurveRecord { id: source, name: "hidden source".into(), curve: filled_curve(rectangle(0.0, 0.0, 20.0, 20.0), Affine::translate((80.0, 80.0)), false) });
         let anchors = [(0.2, 10.0), (0.4, 10.0), (0.4, 30.0), (0.2, 30.0)].into_iter().map(|(u, normal)| DebrisAnchor { u, tangent: 0.0, normal }).collect();
-        file.debris.push(DebrisBinding { id: NodeId(3), name: "attached".into(), base: file.root, phases: vec![DebrisPhase { key: 0.0, source, reference: guide, bind_scale: 1.0, bind_offset: 0.0, bind_map: [0.0, 1.0], anchors, signature: 0 }], blend: 0.0, scale: 1.0, offset: 0.0, map: [0.0, 1.0], display: DebrisDisplay::Normal });
+        file.debris.push(DebrisBinding { cutout: false, id: NodeId(3), name: "attached".into(), base: file.root, phases: vec![DebrisPhase { key: 0.0, source, reference: guide, bind_scale: 1.0, bind_offset: 0.0, bind_map: [0.0, 1.0], anchors, signature: 0 }], blend: 0.0, scale: 1.0, offset: 0.0, map: [0.0, 1.0], display: DebrisDisplay::Normal });
         file.validate().unwrap();
         file
     }

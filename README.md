@@ -1,3 +1,5 @@
+**CRAFT-COMPOSITOR-CORE-R85 (2026-12-17)** Explicit Debris cutout defaults in CN.015 test fixtures and compiler warning cleanup. Build pending.
+
 **CRAFT-COMPOSITOR-CORE-R84 source candidate (2026-12-13):** Solid declares project canvas dimensions during format discovery, preserving its raster contract through deferred transforms and raster FX. R83 diagnostics regression retained and extended. Cargo verification pending.
 
 **CRAFT-COMPOSITOR-CORE-R83 source candidate (2026-12-13):** Diagnostics for deferred and materialized nodes, fused transforms, direct curve rendering, parameter bindings, scoped containers and consumer endpoints. Cargo verification pending.
